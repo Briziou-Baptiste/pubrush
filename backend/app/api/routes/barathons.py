@@ -492,7 +492,7 @@ async def remove_participant_from_barathon(
     except Exception:
         pass
 
-    # Purge participant location and close their barathon socket
+    # Purge participant location, close their barathon socket, and notify remaining clients
     ws_manager.clear_user_location(barathon_id, user_id)
     user_ws_set = list(ws_manager.barathon_user_sockets.get(barathon_id, {}).pop(user_id, set()))
     for ws in user_ws_set:
@@ -502,6 +502,15 @@ async def remove_participant_from_barathon(
             await ws.close(code=1008, reason="Removed from barathon")
         except Exception:
             pass
+
+    await ws_manager.broadcast_to_barathon(
+        barathon_id,
+        {
+            "type": "FRIEND_LOCATION_EXPIRED",
+            "barathon_id": barathon_id,
+            "payload": {"user_id": user_id},
+        },
+    )
 
     updated_barathon = db.scalar(
         select(Barathon)

@@ -1,72 +1,82 @@
 "use client";
 
-import React, { useEffect, useState, useRef, useMemo } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import dynamic from "next/dynamic";
 import { useParams } from "next/navigation";
 import Link from "next/link";
 import {
-  Beer,
-  Users,
-  MapPin,
-  CheckCircle2,
-  Navigation,
-  Sparkles,
-  ExternalLink,
-  Radio,
-  Clock,
   AlertCircle,
-  Smartphone,
+  Beer,
+  CheckCircle2,
+  ExternalLink,
+  Flag,
+  List,
+  LocateFixed,
+  LocateOff,
+  Map as MapIcon,
+  MapPin,
+  Navigation,
   PartyPopper,
+  Radio,
+  RefreshCw,
+  ShieldAlert,
+  Smartphone,
+  Sparkles,
+  Users,
+  WifiOff,
 } from "lucide-react";
+import {
+  BarathonDetail,
+  BarathonPreviewByCode,
+  BarathonStop,
+  BarathonWSMessage,
+  FriendLocation,
+  GuestSession,
+  ReconcileOutcome,
+  ReconcileReason,
+  WsConnectionStatus,
+  applyNextStepToStops,
+  findCurrentStop,
+  formatRelativeFreshness,
+  getExternalDirectionsUrl,
+  isTerminalBarathonStatus,
+  isValidCoordinate,
+  normalizeJoinCode,
+  pruneStaleFriendLocations,
+  sanitizeGuestSessionForStorage,
+  sortStops,
+} from "@/lib/barathon/types";
+import { BarathonWsClient } from "@/lib/barathon/wsClient";
+import { useGuestGeolocation } from "@/lib/barathon/useGuestGeolocation";
 
-interface BarathonStop {
-  id: number;
-  name: string;
-  address?: string | null;
-  latitude: number;
-  longitude: number;
-  stop_order: number;
-  is_completed: boolean;
-  is_active?: boolean;
-}
-
-interface BarathonPreview {
-  id: number;
-  name: string;
-  join_code: string;
-  status: string;
-  creator_username: string;
-  stops_count: number;
-  participants_count: number;
-  current_stop?: BarathonStop | null;
-  all_stops: BarathonStop[];
-}
-
-interface GuestSession {
-  token: string;
-  user_id: number;
-  username: string;
-  barathon_id: number;
-  barathon_name: string;
-  assigned_role?: string | null;
-}
-
-interface FriendLocation {
-  user_id: number;
-  username: string;
-  latitude: number;
-  longitude: number;
-  is_guest?: boolean;
-}
+const GuestBarathonMap = dynamic(
+  () => import("@/components/barathon/GuestBarathonMap"),
+  {
+    ssr: false,
+    loading: () => (
+      <div className="rounded-3xl bg-slate-900/70 border border-slate-800/80 h-[340px] flex items-center justify-center text-xs text-slate-400">
+        Chargement de la carte…
+      </div>
+    ),
+  }
+);
 
 const API_BASE_URL =
   process.env.NEXT_PUBLIC_API_URL || "https://api.pubrush.com";
 
+const QUIET_POLL_INTERVAL_MS = 35_000;
+const FRESHNESS_TICK_INTERVAL_MS = 10_000;
+
+function getGuestStorageKey(code: string): string {
+  return `pubrush_guest_${code}`;
+}
+
 export default function JoinBarathonPage() {
   const params = useParams<{ code?: string }>();
   const rawCode = params?.code ? decodeURIComponent(params.code) : "";
-  const code = rawCode.trim().toUpperCase();
+  const code = normalizeJoinCode(rawCode);
 
-  const [preview, setPreview] = useState<BarathonPreview | null>(null);
+  const [preview, setPreview] = useState<BarathonPreviewByCode | null>(null);
   const [loading, setLoading] = useState(true);
   const [fetchError, setFetchError] = useState<string | null>(null);
 
@@ -77,194 +87,553 @@ export default function JoinBarathonPage() {
   const [session, setSession] = useState<GuestSession | null>(null);
   const [stops, setStops] = useState<BarathonStop[]>([]);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
-  const [wsConnected, setWsConnected] = useState(false);
-  const [isSousSolMode, setIsSousSolMode] = useState(false);
-  const [friendsLocations, setFriendsLocations] = useState<Record<number, FriendLocation>>({});
-  const socketRef = useRef<WebSocket | null>(null);
+  const [wsStatus, setWsStatus] = useState<WsConnectionStatus>("idle");
+  const [revokedMessage, setRevokedMessage] = useState<string | null>(null);
+  const [lastSyncAt, setLastSyncAt] = useState<number | null>(null);
+  const [reconciling, setReconciling] = useState(false);
+  const [activeView, setActiveView] = useState<"route" | "map">("route");
+  const [friendsLocations, setFriendsLocations] = useState<
+    Record<number, FriendLocation>
+  >({});
+  const [nowMs, setNowMs] = useState<number>(() => Date.now());
 
-  // Restore guest session from localStorage on mount
+  const wsClientRef = useRef<BarathonWsClient | null>(null);
+  const reconcileAbortRef = useRef<AbortController | null>(null);
+  const reconcileSeqRef = useRef(0);
+  const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const sessionRef = useRef<GuestSession | null>(null);
+  const previewRef = useRef<BarathonPreviewByCode | null>(null);
+
+  useEffect(() => {
+    sessionRef.current = session;
+  }, [session]);
+
+  useEffect(() => {
+    previewRef.current = preview;
+  }, [preview]);
+
+  const isTerminal = isTerminalBarathonStatus(preview?.status);
+  const isRevoked = revokedMessage !== null || wsStatus === "revoked";
+  const wsConnected = wsStatus === "connected" && !isTerminal && !isRevoked;
+  const isDegradedNetwork =
+    !isTerminal &&
+    !isRevoked &&
+    (wsStatus === "offline" || wsStatus === "reconnecting");
+
+  const showToast = useCallback((msg: string) => {
+    setToastMessage(msg);
+    if (toastTimerRef.current) {
+      clearTimeout(toastTimerRef.current);
+    }
+    toastTimerRef.current = setTimeout(() => {
+      setToastMessage((current) => (current === msg ? null : current));
+      toastTimerRef.current = null;
+    }, 4500);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (toastTimerRef.current) {
+        clearTimeout(toastTimerRef.current);
+      }
+      reconcileAbortRef.current?.abort();
+    };
+  }, []);
+
+  const clearStoredSession = useCallback((targetCode: string) => {
+    if (!targetCode) return;
+    try {
+      localStorage.removeItem(getGuestStorageKey(targetCode));
+    } catch {
+      // Ignore storage removal errors
+    }
+  }, []);
+
+  // Restore guest session from localStorage on mount (isolated per join code)
   useEffect(() => {
     if (!code) return;
     try {
-      const saved = localStorage.getItem(`pubrush_guest_${code}`);
-      if (saved) {
-        const parsed = JSON.parse(saved) as GuestSession;
-        if (parsed?.token && parsed?.username) {
-          setSession(parsed);
-        }
+      const saved = localStorage.getItem(getGuestStorageKey(code));
+      if (!saved) return;
+      const parsed = JSON.parse(saved) as Partial<GuestSession>;
+      if (
+        typeof parsed?.token === "string" &&
+        parsed.token.length > 0 &&
+        typeof parsed?.username === "string" &&
+        parsed.username.length > 0 &&
+        typeof parsed?.user_id === "number" &&
+        typeof parsed?.barathon_id === "number"
+      ) {
+        setSession(
+          sanitizeGuestSessionForStorage({
+            token: parsed.token,
+            user_id: parsed.user_id,
+            username: parsed.username,
+            barathon_id: parsed.barathon_id,
+            barathon_name: parsed.barathon_name || "",
+            assigned_role: parsed.assigned_role ?? null,
+          })
+        );
       }
     } catch {
-      // Ignore localStorage read errors
+      // Ignore malformed localStorage entries
     }
   }, [code]);
 
-  // Load barathon preview by join code
-  async function loadPreview(silent = false) {
-    if (!code) return;
-    try {
-      if (!silent) setLoading(true);
-      const res = await fetch(`${API_BASE_URL}/barathons/by-code/${code}`);
-      if (!res.ok) {
-        const errJson = await res.json().catch(() => ({}));
-        throw new Error(errJson.detail || "Ce barathon n'existe pas ou est introuvable.");
+  // Load public barathon preview by join code
+  const loadPreview = useCallback(
+    async (silent = false) => {
+      if (!code) {
+        setFetchError("Code d'invitation manquant.");
+        setLoading(false);
+        return;
       }
-      const data = (await res.json()) as BarathonPreview;
-      setPreview({ ...data, all_stops: Array.isArray(data.all_stops) ? data.all_stops : [] });
-      setFetchError(null);
-      setIsSousSolMode(false);
       try {
-        localStorage.setItem(`pubrush_preview_cache_${code}`, JSON.stringify(data));
-      } catch {
-        // Ignore
-      }
-    } catch (err: unknown) {
-      try {
-        const cached = localStorage.getItem(`pubrush_preview_cache_${code}`);
-        if (cached) {
-          const cachedPreview = JSON.parse(cached) as BarathonPreview;
-          setPreview({ ...cachedPreview, all_stops: Array.isArray(cachedPreview.all_stops) ? cachedPreview.all_stops : [] });
-          setIsSousSolMode(true);
-          setFetchError(null);
-          return;
+        if (!silent) setLoading(true);
+        const res = await fetch(
+          `${API_BASE_URL}/barathons/by-code/${encodeURIComponent(code)}`,
+          { cache: "no-store" }
+        );
+        if (!res.ok) {
+          const errJson = await res.json().catch(() => ({}));
+          if (res.status === 404) {
+            throw new Error(
+              errJson.detail ||
+                "Ce barathon n'existe pas ou ce code d'invitation est invalide."
+            );
+          }
+          throw new Error(
+            errJson.detail || "Impossible de charger les informations du barathon."
+          );
         }
-      } catch {
-        // Ignore
+        const data = (await res.json()) as BarathonPreviewByCode;
+        setPreview(data);
+        setFetchError(null);
+        setLastSyncAt(Date.now());
+
+        // Enforce strict per-barathon session isolation
+        const currentSession = sessionRef.current;
+        if (currentSession && currentSession.barathon_id !== data.id) {
+          clearStoredSession(code);
+          setSession(null);
+        }
+      } catch (err: unknown) {
+        if (!silent && !previewRef.current) {
+          setFetchError(
+            err instanceof Error
+              ? err.message
+              : "Impossible de joindre le serveur. Vérifie ta connexion."
+          );
+        }
+      } finally {
+        if (!silent) setLoading(false);
       }
-      if (!silent) {
-        setFetchError(err instanceof Error ? err.message : "Erreur de connexion.");
-      }
-    } finally {
-      if (!silent) setLoading(false);
-    }
-  }
+    },
+    [code, clearStoredSession]
+  );
 
   useEffect(() => {
-    if (code) {
-      void loadPreview();
-    }
-  }, [code]);
+    void loadPreview(false);
+  }, [loadPreview]);
 
-  async function loadStops(token: string, barathonId: number) {
-    try {
-      const res = await fetch(`${API_BASE_URL}/barathons/${barathonId}`, {
-        headers: { Authorization: `Bearer ${token}` },
-      });
-      if (res.ok) {
-        const data = await res.json();
-        if (Array.isArray(data.stops)) setStops(data.stops);
+  // Full authenticated REST reconciliation with AbortController + stale response guard
+  const reconcileBarathonState = useCallback(
+    async (
+      _reason: ReconcileReason,
+      overrideSession?: GuestSession,
+      overrideBarathonId?: number
+    ): Promise<ReconcileOutcome> => {
+      const activeSession = overrideSession ?? sessionRef.current;
+      const targetBarathonId =
+        overrideBarathonId ?? activeSession?.barathon_id ?? previewRef.current?.id;
+
+      if (!activeSession?.token || !targetBarathonId) {
+        return "active";
       }
-    } catch {
-      // Keep the last known route when the network is unavailable.
-    }
-  }
 
-  useEffect(() => {
-    if (session?.token && preview?.id) void loadStops(session.token, preview.id);
-  }, [session?.token, preview?.id]);
+      reconcileAbortRef.current?.abort();
+      const controller = new AbortController();
+      reconcileAbortRef.current = controller;
+      const seq = ++reconcileSeqRef.current;
 
-  // WebSocket real-time connection for active guests
-  useEffect(() => {
-    if (!session?.token || !preview?.id) return;
+      setReconciling(true);
+      try {
+        const res = await fetch(
+          `${API_BASE_URL}/barathons/${targetBarathonId}`,
+          {
+            headers: {
+              Authorization: `Bearer ${activeSession.token}`,
+            },
+            cache: "no-store",
+            signal: controller.signal,
+          }
+        );
 
-    const barathonId = preview.id;
-    const wsBaseUrl = API_BASE_URL.replace(/^http/, "ws");
-    const wsUrl = `${wsBaseUrl}/ws/barathons/${barathonId}?token=${encodeURIComponent(
-      session.token
-    )}`;
+        if (seq !== reconcileSeqRef.current) {
+          return "active";
+        }
 
-    let ws: WebSocket;
-    try {
-      ws = new WebSocket(wsUrl);
-      socketRef.current = ws;
+        if (res.status === 401 || res.status === 403 || res.status === 404) {
+          const msg =
+            res.status === 404
+              ? "Ce barathon a été supprimé ou n'existe plus."
+              : "Ta session a expiré ou tu as été retiré de ce barathon par l'organisateur.";
+          setRevokedMessage(msg);
+          setFriendsLocations({});
+          setWsStatus("revoked");
+          clearStoredSession(code);
+          wsClientRef.current?.stopPermanent("revoked");
+          return "revoked";
+        }
 
-      ws.onopen = () => {
-        setWsConnected(true);
-        setIsSousSolMode(false);
-      };
+        if (!res.ok) {
+          return "network_error";
+        }
 
-      ws.onclose = () => {
-        setWsConnected(false);
-        setIsSousSolMode(true);
-      };
+        const detail = (await res.json()) as BarathonDetail;
+        if (seq !== reconcileSeqRef.current) {
+          return "active";
+        }
 
-      ws.onerror = () => {
-        setWsConnected(false);
-        setIsSousSolMode(true);
-      };
+        const orderedStops = sortStops(
+          Array.isArray(detail.stops) ? detail.stops : []
+        );
+        setStops(orderedStops);
+        setLastSyncAt(Date.now());
 
-      ws.onmessage = (event) => {
+        setPreview((prev) => ({
+          id: detail.id,
+          name: detail.name || prev?.name || activeSession.barathon_name,
+          join_code: detail.join_code || prev?.join_code || code,
+          status: detail.status || prev?.status || "planned",
+          start_datetime: detail.start_datetime ?? prev?.start_datetime ?? null,
+          creator_username: prev?.creator_username || "Organisateur",
+          stops_count: orderedStops.length,
+          participants_count: Array.isArray(detail.participants)
+            ? detail.participants.length
+            : prev?.participants_count ?? 1,
+        }));
+
+        if (isTerminalBarathonStatus(detail.status)) {
+          setFriendsLocations({});
+          setWsStatus("closed_terminal");
+          wsClientRef.current?.stopPermanent("closed_terminal");
+          return "terminal";
+        }
+
+        // Fetch assigned role best-effort (never blocks core reconciliation)
         try {
-          const msg = JSON.parse(event.data);
-          if (msg.type === "BARATHON_NEXT_STEP" || msg.type === "BARATHON_STOP_COMPLETED") {
-            void loadPreview(true);
-            showToast("Nouvelle étape en cours ! 🚀");
-          } else if (msg.type === "BARATHON_STOP_REPLACED") {
-            void loadPreview(true);
-            const { new_name, old_name } = msg.payload || {};
-            showToast(`L'étape "${old_name}" a été remplacée par "${new_name}" ! 🔄`);
-          } else if (msg.type === "BARATHON_STOP_ADDED") {
-            void loadPreview(true);
-            const { added_stop } = msg.payload || {};
-            showToast(`Nouvelle étape ajoutée : ${added_stop?.name || "Nouveau bar"} ➕`);
-          } else if (msg.type === "BARATHON_PARTICIPANT_JOINED") {
-            void loadPreview(true);
-            const user = msg.payload?.user;
-            if (user && user.username !== session.username) {
-              showToast(`${user.username} vient de rejoindre le barathon ! 🎉`);
+          const roleRes = await fetch(
+            `${API_BASE_URL}/barathons/${targetBarathonId}/my-role`,
+            {
+              headers: {
+                Authorization: `Bearer ${activeSession.token}`,
+              },
+              cache: "no-store",
+              signal: controller.signal,
             }
-          } else if (msg.type === "FRIEND_LOCATION_UPDATE") {
-            const loc = msg.payload;
-            if (loc && loc.user_id !== session?.user_id) {
-              setFriendsLocations((prev) => ({ ...prev, [loc.user_id]: loc }));
-            }
-          } else if (msg.type === "FRIENDS_LOCATIONS_SNAPSHOT") {
-            const list = msg.payload?.locations || [];
-            const map: Record<number, FriendLocation> = {};
-            for (const loc of list) {
-              if (loc.user_id !== session?.user_id) {
-                map[loc.user_id] = loc;
+          );
+          if (roleRes.ok && seq === reconcileSeqRef.current) {
+            const roleData = (await roleRes.json()) as { role?: string | null };
+            const nextRole = roleData?.role ?? null;
+            if (nextRole !== (activeSession.assigned_role ?? null)) {
+              const updatedSession = sanitizeGuestSessionForStorage({
+                ...activeSession,
+                assigned_role: nextRole,
+              });
+              setSession(updatedSession);
+              try {
+                localStorage.setItem(
+                  getGuestStorageKey(code),
+                  JSON.stringify(updatedSession)
+                );
+              } catch {
+                // Ignore storage write errors
               }
             }
-            setFriendsLocations((prev) => ({ ...prev, ...map }));
-          } else if (msg.type === "BARATHON_STOPPED" || msg.type === "BARATHON_FINISHED") {
-            void loadPreview(true);
-            showToast("Le barathon est terminé ! 🏁");
           }
         } catch {
-          // Ignore malformed WS payloads
+          // Ignore best-effort role fetch failures
         }
-      };
-    } catch {
-      // WS connection failure fallback
+
+        return "active";
+      } catch (err: unknown) {
+        if (err instanceof Error && err.name === "AbortError") {
+          return "active";
+        }
+        return "network_error";
+      } finally {
+        if (seq === reconcileSeqRef.current) {
+          setReconciling(false);
+        }
+      }
+    },
+    [code, clearStoredSession]
+  );
+
+  // Transmit GPS coordinate over active WebSocket only
+  const transmitLocation = useCallback(
+    (latitude: number, longitude: number): boolean => {
+      if (!wsClientRef.current) return false;
+      return wsClientRef.current.sendLocation(latitude, longitude);
+    },
+    []
+  );
+
+  const gps = useGuestGeolocation({
+    barathonStatus: preview?.status,
+    wsConnected,
+    isTerminal,
+    isRevoked,
+    onTransmit: transmitLocation,
+  });
+
+  // Handle incoming WebSocket messages
+  const handleWsMessage = useCallback(
+    (msg: BarathonWSMessage) => {
+      const currentSession = sessionRef.current;
+
+      switch (msg.type) {
+        case "BARATHON_STARTED": {
+          setPreview((prev) => (prev ? { ...prev, status: "started" } : prev));
+          showToast("Le barathon vient de démarrer ! C'est parti 🍻");
+          void reconcileBarathonState("event");
+          break;
+        }
+        case "BARATHON_NEXT_STEP": {
+          const completedId = msg.payload?.completed_stop_id;
+          if (completedId) {
+            setStops((prev) => applyNextStepToStops(prev, completedId));
+          }
+          showToast("Nouvelle étape en cours ! 🚀");
+          void reconcileBarathonState("event");
+          break;
+        }
+        case "BARATHON_STOP_COMPLETED": {
+          const completedId =
+            msg.payload?.stop_id ?? msg.payload?.completed_stop_id;
+          if (completedId) {
+            setStops((prev) => applyNextStepToStops(prev, completedId));
+          }
+          showToast("Étape validée ! Direction la suivante 🚀");
+          void reconcileBarathonState("event");
+          break;
+        }
+        case "BARATHON_STOP_REPLACED": {
+          const { new_name, old_name, stops: payloadStops } = msg.payload || {};
+          if (Array.isArray(payloadStops) && payloadStops.length > 0) {
+            setStops(sortStops(payloadStops));
+            setLastSyncAt(Date.now());
+          } else {
+            void reconcileBarathonState("event");
+          }
+          showToast(
+            old_name && new_name
+              ? `Étape modifiée : "${old_name}" remplacé par "${new_name}" 🔄`
+              : "Une étape du parcours a été remplacée 🔄"
+          );
+          break;
+        }
+        case "BARATHON_STOP_ADDED": {
+          const { added_stop, stops: payloadStops } = msg.payload || {};
+          if (Array.isArray(payloadStops) && payloadStops.length > 0) {
+            setStops(sortStops(payloadStops));
+            setPreview((prev) =>
+              prev ? { ...prev, stops_count: payloadStops.length } : prev
+            );
+            setLastSyncAt(Date.now());
+          } else {
+            void reconcileBarathonState("event");
+          }
+          showToast(
+            `Nouvelle étape ajoutée : ${added_stop?.name || "Nouveau bar"} ➕`
+          );
+          break;
+        }
+        case "BARATHON_PARTICIPANT_JOINED": {
+          const joinedUser = msg.payload?.user;
+          const count = msg.payload?.participants_count;
+          if (typeof count === "number") {
+            setPreview((prev) =>
+              prev ? { ...prev, participants_count: count } : prev
+            );
+          }
+          if (
+            joinedUser &&
+            currentSession &&
+            joinedUser.id !== currentSession.user_id &&
+            joinedUser.username !== currentSession.username
+          ) {
+            showToast(`${joinedUser.username} vient de rejoindre le barathon ! 🎉`);
+          }
+          break;
+        }
+        case "FRIEND_LOCATION_UPDATE": {
+          const loc = msg.payload;
+          if (
+            loc &&
+            typeof loc.user_id === "number" &&
+            loc.user_id !== currentSession?.user_id &&
+            isValidCoordinate(loc.latitude, loc.longitude)
+          ) {
+            const receivedAt = Date.now();
+            setNowMs(receivedAt);
+            setFriendsLocations((prev) => ({
+              ...prev,
+              [loc.user_id]: { ...loc, receivedAt },
+            }));
+          }
+          break;
+        }
+        case "FRIENDS_LOCATIONS_SNAPSHOT": {
+          // Always REPLACE (never merge) to eliminate disconnected or expired participants
+          const list = Array.isArray(msg.payload?.locations)
+            ? msg.payload.locations
+            : [];
+          const receivedAt = Date.now();
+          setNowMs(receivedAt);
+          const nextMap: Record<number, FriendLocation> = {};
+          for (const loc of list) {
+            if (
+              loc &&
+              typeof loc.user_id === "number" &&
+              loc.user_id !== currentSession?.user_id &&
+              isValidCoordinate(loc.latitude, loc.longitude)
+            ) {
+              nextMap[loc.user_id] = { ...loc, receivedAt };
+            }
+          }
+          setFriendsLocations(nextMap);
+          break;
+        }
+        case "FRIEND_LOCATION_EXPIRED": {
+          const expiredId = msg.payload?.user_id;
+          if (typeof expiredId === "number") {
+            setFriendsLocations((prev) => {
+              if (!(expiredId in prev)) return prev;
+              const next = { ...prev };
+              delete next[expiredId];
+              return next;
+            });
+          }
+          break;
+        }
+        case "BARATHON_STOPPED":
+        case "BARATHON_FINISHED": {
+          const nextStatus =
+            msg.type === "BARATHON_FINISHED" ? "completed" : "stopped";
+          setFriendsLocations({});
+          setPreview((prev) => (prev ? { ...prev, status: nextStatus } : prev));
+          setWsStatus("closed_terminal");
+          wsClientRef.current?.stopPermanent("closed_terminal");
+          showToast("Le barathon est terminé ! Merci pour la soirée 🏁");
+          // One final REST read to align exact completed stops count
+          void reconcileBarathonState("close_1000");
+          break;
+        }
+        default:
+          break;
+      }
+    },
+    [reconcileBarathonState, showToast]
+  );
+
+  // Initial authenticated REST reconciliation when session & preview are available
+  useEffect(() => {
+    if (!session?.token || !preview?.id) return;
+    void reconcileBarathonState("open", session, preview.id);
+  }, [session?.token, preview?.id, reconcileBarathonState]);
+
+  // Resilient WebSocket lifecycle (strictly one active client; never started if terminal/revoked)
+  useEffect(() => {
+    if (!session?.token || !preview?.id) return;
+    if (isTerminalBarathonStatus(preview.status)) {
+      setFriendsLocations({});
+      setWsStatus("closed_terminal");
+      return;
+    }
+    if (revokedMessage) {
+      setFriendsLocations({});
+      setWsStatus("revoked");
+      return;
     }
 
-    // Quiet 15s polling fallback to keep synced
-    const interval = setInterval(() => {
-      void loadPreview(true);
-      void loadStops(session.token, barathonId);
-    }, 15000);
+    const client = new BarathonWsClient({
+      apiBaseUrl: API_BASE_URL,
+      barathonId: preview.id,
+      token: session.token,
+      onMessage: handleWsMessage,
+      onStatusChange: (nextStatus) => {
+        setWsStatus(nextStatus);
+        if (nextStatus === "closed_terminal" || nextStatus === "revoked") {
+          setFriendsLocations({});
+        }
+      },
+      onOpen: () => {
+        // Clear stale pins immediately on reconnect; server sends fresh snapshot only if non-empty
+        setFriendsLocations({});
+      },
+      onReconcile: (reason) => reconcileBarathonState(reason),
+    });
+
+    wsClientRef.current = client;
+    client.start();
 
     return () => {
-      clearInterval(interval);
-      if (ws) {
-        ws.close();
+      client.dispose();
+      if (wsClientRef.current === client) {
+        wsClientRef.current = null;
       }
     };
-  }, [session?.token, preview?.id, session?.username]);
+  }, [
+    session?.token,
+    preview?.id,
+    // Re-evaluate only if we transition into terminal/revoked
+    isTerminal,
+    revokedMessage,
+    handleWsMessage,
+    reconcileBarathonState,
+  ]);
 
-  function showToast(msg: string) {
-    setToastMessage(msg);
-    setTimeout(() => {
-      setToastMessage((current) => (current === msg ? null : current));
-    }, 4500);
-  }
+  // Quiet REST fallback polling (>= 35s) ONLY while WebSocket is connected and barathon is active
+  useEffect(() => {
+    if (!session?.token || !preview?.id || isTerminal || isRevoked) return;
+    if (wsStatus !== "connected") return;
+
+    const timer = setInterval(() => {
+      void reconcileBarathonState("poll");
+    }, QUIET_POLL_INTERVAL_MS);
+
+    return () => clearInterval(timer);
+  }, [
+    session?.token,
+    preview?.id,
+    isTerminal,
+    isRevoked,
+    wsStatus,
+    reconcileBarathonState,
+  ]);
+
+  // Defensive client-side freshness ticker & stale friend pin cleanup
+  const friendCount = Object.keys(friendsLocations).length;
+  useEffect(() => {
+    if (friendCount === 0) return;
+
+    const timer = setInterval(() => {
+      const now = Date.now();
+      setNowMs(now);
+      setFriendsLocations((prev) => pruneStaleFriendLocations(prev, now));
+    }, FRESHNESS_TICK_INTERVAL_MS);
+
+    return () => clearInterval(timer);
+  }, [friendCount]);
 
   // Handle guest join submission
   async function handleJoinSubmit(e: React.FormEvent) {
     e.preventDefault();
     const cleanUsername = usernameInput.trim();
-    if (!cleanUsername) {
-      setJoinError("Merci d'indiquer ton prénom ou pseudo !");
+    if (cleanUsername.length < 2) {
+      setJoinError("Merci d'indiquer un prénom ou pseudo (au moins 2 caractères).");
       return;
     }
 
@@ -283,57 +652,112 @@ export default function JoinBarathonPage() {
 
       if (!res.ok) {
         const errJson = await res.json().catch(() => ({}));
-        throw new Error(errJson.detail || "Impossible de rejoindre ce barathon.");
+        const errCode = res.headers?.get?.("X-Error-Code");
+        if (res.status === 409 || errCode === "GUEST_USERNAME_TAKEN") {
+          throw new Error(
+            "Ce pseudo est déjà utilisé dans ce barathon. Choisis-en un autre ou ajoute ton initiale."
+          );
+        }
+        if (res.status === 404) {
+          throw new Error("Code d'invitation invalide ou introuvable.");
+        }
+        if (res.status === 400) {
+          throw new Error(
+            errJson.detail || "Impossible de rejoindre ce barathon."
+          );
+        }
+        throw new Error(
+          errJson.detail || "Impossible de rejoindre ce barathon pour le moment."
+        );
       }
 
       const joinData = await res.json();
-      const newSession: GuestSession = {
+      const newSession = sanitizeGuestSessionForStorage({
         token: joinData.access_token,
         user_id: joinData.user.id,
         username: joinData.user.username,
         barathon_id: joinData.barathon.id,
         barathon_name: joinData.barathon.name,
-      };
+        assigned_role: null,
+      });
 
-      try { localStorage.setItem(`pubrush_guest_${code}`, JSON.stringify(newSession)); } catch {}
-      setStops(joinData.barathon.stops || []);
+      try {
+        localStorage.setItem(
+          getGuestStorageKey(code),
+          JSON.stringify(newSession)
+        );
+      } catch {
+        // Ignore storage write errors (e.g. private browsing quota)
+      }
+
+      const initialStops = sortStops(
+        Array.isArray(joinData.barathon?.stops) ? joinData.barathon.stops : []
+      );
+      setStops(initialStops);
+      setRevokedMessage(null);
       setSession(newSession);
-      showToast(`Bienvenue dans le barathon, ${cleanUsername} ! 🍻`);
+      setLastSyncAt(Date.now());
+      if (joinData.barathon?.status) {
+        setPreview((prev) =>
+          prev
+            ? {
+                ...prev,
+                status: joinData.barathon.status,
+                stops_count: initialStops.length || prev.stops_count,
+              }
+            : prev
+        );
+      }
+      showToast(`Bienvenue dans le barathon, ${newSession.username} ! 🍻`);
       void loadPreview(true);
     } catch (err: unknown) {
-      setJoinError(err instanceof Error ? err.message : "Erreur de connexion.");
+      setJoinError(
+        err instanceof Error
+          ? err.message
+          : "Erreur de connexion. Vérifie ton réseau et réessaie."
+      );
     } finally {
       setJoining(false);
     }
   }
 
-  // Current active stop
-  const currentStop = useMemo(() => {
-    if (!preview) return null;
-    if (preview.current_stop) return preview.current_stop;
-    return stops.find((s) => s.is_active) || stops.find((s) => !s.is_completed) || null;
-  }, [preview, stops]);
-
-  const currentStopIndex = useMemo(() => {
-    if (!preview || !currentStop) return 0;
-    const idx = stops.findIndex((s) => s.id === currentStop.id);
-    return idx >= 0 ? idx : 0;
-  }, [preview, currentStop, stops]);
-
-  function getGoogleMapsUrl(stop: BarathonStop) {
-    const query = encodeURIComponent(`${stop.name} ${stop.address || ""}`);
-    return `https://www.google.com/maps/search/?api=1&query=${query}`;
+  function handleResetRevokedSession() {
+    clearStoredSession(code);
+    setRevokedMessage(null);
+    setSession(null);
+    setFriendsLocations({});
+    setWsStatus("idle");
+    void loadPreview(false);
   }
+
+  const orderedStops = useMemo(() => sortStops(stops), [stops]);
+  const currentStop = useMemo(
+    () => findCurrentStop(orderedStops),
+    [orderedStops]
+  );
+  const currentStopIndex = useMemo(() => {
+    if (!currentStop) return 0;
+    const idx = orderedStops.findIndex((s) => s.id === currentStop.id);
+    return idx >= 0 ? idx : 0;
+  }, [currentStop, orderedStops]);
+  const completedCount = useMemo(
+    () => orderedStops.filter((s) => s.is_completed).length,
+    [orderedStops]
+  );
+  const friendsList = useMemo(
+    () => Object.values(friendsLocations),
+    [friendsLocations]
+  );
 
   // Loading state
   if (loading) {
     return (
       <div className="min-h-screen bg-slate-950 flex flex-col items-center justify-center p-4">
         <div className="w-16 h-16 rounded-2xl bg-amber-500/10 border border-amber-500/20 flex items-center justify-center animate-bounce mb-4">
-          <Beer className="w-8 h-8 text-amber-400" />
+          <Beer className="w-8 h-8 text-amber-400" aria-hidden="true" />
         </div>
         <p className="text-slate-400 text-sm font-medium animate-pulse">
-          Chargement du barathon...
+          Chargement du barathon…
         </p>
       </div>
     );
@@ -344,39 +768,119 @@ export default function JoinBarathonPage() {
     return (
       <div className="min-h-screen bg-slate-950 flex flex-col items-center justify-center p-6 text-center">
         <div className="w-16 h-16 rounded-2xl bg-red-500/10 border border-red-500/20 flex items-center justify-center mb-4">
-          <AlertCircle className="w-8 h-8 text-red-400" />
+          <AlertCircle className="w-8 h-8 text-red-400" aria-hidden="true" />
         </div>
-        <h1 className="text-xl font-bold text-white mb-2">Barathon introuvable</h1>
-        <p className="text-slate-400 text-sm max-w-xs mb-6">
+        <h1 className="text-xl font-bold text-white text-balance mb-2">
+          Barathon introuvable
+        </h1>
+        <p className="text-slate-400 text-sm text-pretty max-w-xs mb-6">
           {fetchError || "Le code d'invitation n'est pas valide ou a expiré."}
         </p>
-        <Link
-          href="/"
-          className="px-5 py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 text-sm font-medium transition"
-        >
-          Retourner à l&apos;accueil
-        </Link>
+        <div className="flex flex-wrap items-center justify-center gap-3">
+          <Link
+            href="/join"
+            className="min-h-[44px] px-5 py-2.5 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 text-sm font-bold inline-flex items-center transition"
+          >
+            Saisir un autre code
+          </Link>
+          <Link
+            href="/"
+            className="min-h-[44px] px-5 py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 text-sm font-medium inline-flex items-center transition"
+          >
+            Accueil
+          </Link>
+        </div>
       </div>
     );
   }
 
+  const connectionBadge = (() => {
+    if (isTerminal) {
+      return {
+        label: "Terminé",
+        className:
+          "bg-slate-800 text-slate-300 border border-slate-700",
+        pulse: false,
+      };
+    }
+    if (isRevoked) {
+      return {
+        label: "Session close",
+        className:
+          "bg-red-500/10 text-red-300 border border-red-500/30",
+        pulse: false,
+      };
+    }
+    if (wsConnected) {
+      return {
+        label: "En direct",
+        className:
+          "bg-emerald-500/10 text-emerald-400 border border-emerald-500/20",
+        pulse: true,
+      };
+    }
+    if (wsStatus === "offline") {
+      return {
+        label: "Hors ligne",
+        className:
+          "bg-amber-500/10 text-amber-300 border border-amber-500/30",
+        pulse: false,
+      };
+    }
+    return {
+      label: "Reconnexion…",
+      className:
+        "bg-amber-500/10 text-amber-300 border border-amber-500/20",
+      pulse: false,
+    };
+  })();
+
+  const gpsStatusLabel = (() => {
+    switch (gps.status) {
+      case "active":
+        return gps.localPosition?.accuracy
+          ? `Position partagée en direct (±${gps.localPosition.accuracy} m)`
+          : "Position partagée en direct";
+      case "prompt":
+        return "Demande d'autorisation GPS en cours…";
+      case "denied":
+        return "GPS refusé — parcours et itinéraires 100 % accessibles";
+      case "unavailable":
+        return "Géolocalisation indisponible sur cet appareil";
+      case "paused_background":
+        return preview.status !== "started"
+          ? "Partage prêt — démarrera dès le lancement du barathon"
+          : "Partage en pause (arrière-plan ou hors ligne)";
+      case "error":
+        return "Signal GPS faible (intérieur / sous-sol)";
+      case "stopped_terminal":
+        return "Partage GPS arrêté";
+      default:
+        return "Partage GPS désactivé (facultatif)";
+    }
+  })();
+
   return (
-    <div className="min-h-screen bg-slate-950 text-slate-100 flex flex-col items-center selection:bg-amber-500 selection:text-slate-950">
+    <div className="min-h-screen bg-slate-950 text-slate-100 flex flex-col items-center selection:bg-amber-500 selection:text-slate-950 pb-[max(1.5rem,env(safe-area-inset-bottom,0px))]">
       {/* Toast Notification Banner */}
       {toastMessage && (
-        <div className="fixed top-4 z-50 px-4 w-full max-w-md animate-in fade-in slide-in-from-top-4 duration-300">
+        <div
+          role="status"
+          aria-live="polite"
+          className="fixed top-4 z-50 px-4 w-full max-w-md"
+        >
           <div className="bg-gradient-to-r from-amber-600 to-amber-500 text-slate-950 font-semibold px-4 py-3 rounded-2xl shadow-xl shadow-amber-500/20 flex items-center gap-3">
-            <Sparkles className="w-5 h-5 shrink-0" />
+            <Sparkles className="w-5 h-5 shrink-0" aria-hidden="true" />
             <span className="text-sm flex-1">{toastMessage}</span>
           </div>
         </div>
       )}
 
       {/* Main Top Header */}
-      <header className="w-full max-w-md px-6 py-4 flex items-center justify-between border-b border-slate-900/60">
-        <Link href="/" className="flex items-center gap-2 group">
+      <header className="w-full max-w-md px-5 py-3.5 flex items-center justify-between border-b border-slate-900/60">
+        <Link href="/" className="flex items-center gap-2 group min-h-[44px]">
           <div className="w-8 h-8 rounded-xl bg-gradient-to-tr from-amber-600 to-amber-400 flex items-center justify-center shadow-lg shadow-amber-500/20 group-hover:scale-105 transition-transform">
-            <Beer className="w-4 h-4 text-slate-950 font-bold" />
+            <Beer className="w-4 h-4 text-slate-950" aria-hidden="true" />
           </div>
           <span className="text-lg font-bold tracking-tight text-white">
             Pub<span className="text-amber-400">Rush</span>
@@ -386,21 +890,24 @@ export default function JoinBarathonPage() {
         <div className="flex items-center gap-2">
           {session && (
             <span
-              className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-semibold ${
-                wsConnected
-                  ? "bg-emerald-500/10 text-emerald-400 border border-emerald-500/20"
-                  : "bg-slate-800 text-slate-400 border border-slate-700"
-              }`}
+              role="status"
+              aria-live="polite"
+              className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-semibold ${connectionBadge.className}`}
             >
-              <Radio className={`w-3 h-3 ${wsConnected ? "animate-pulse text-emerald-400" : ""}`} />
-              {wsConnected ? "En direct" : "Synchronisé"}
+              <Radio
+                className={`w-3 h-3 ${
+                  connectionBadge.pulse ? "animate-pulse text-emerald-400" : ""
+                }`}
+                aria-hidden="true"
+              />
+              {connectionBadge.label}
             </span>
           )}
         </div>
       </header>
 
       {/* Main Content Area */}
-      <main className="w-full max-w-md px-4 py-6 flex-1 flex flex-col">
+      <main className="w-full max-w-md px-4 py-5 flex-1 flex flex-col">
         {!session ? (
           /* ==================================================================== */
           /* STATE A: PRE-JOIN INVITATION                                         */
@@ -410,12 +917,29 @@ export default function JoinBarathonPage() {
             <div className="relative overflow-hidden rounded-3xl bg-gradient-to-b from-slate-900 via-slate-900/90 to-slate-950 border border-slate-800/80 p-6 shadow-2xl">
               <div className="absolute top-0 right-0 w-36 h-36 bg-amber-500/10 rounded-full blur-2xl pointer-events-none" />
 
-              <div className="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-amber-500/10 border border-amber-500/20 text-amber-400 text-xs font-semibold mb-4">
-                <PartyPopper className="w-3.5 h-3.5" />
-                <span>Invitation à rejoindre</span>
+              <div className="flex flex-wrap items-center justify-between gap-2 mb-4">
+                <div className="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-amber-500/10 border border-amber-500/20 text-amber-400 text-xs font-semibold">
+                  <PartyPopper className="w-3.5 h-3.5" aria-hidden="true" />
+                  <span>Invitation à rejoindre</span>
+                </div>
+                <span
+                  className={`text-[11px] font-bold px-2.5 py-1 rounded-full border ${
+                    preview.status === "started"
+                      ? "bg-emerald-500/10 text-emerald-400 border-emerald-500/20"
+                      : isTerminal
+                      ? "bg-slate-800 text-slate-300 border-slate-700"
+                      : "bg-blue-500/10 text-blue-300 border-blue-500/20"
+                  }`}
+                >
+                  {preview.status === "started"
+                    ? "En cours"
+                    : isTerminal
+                    ? "Terminé"
+                    : "Planifié"}
+                </span>
               </div>
 
-              <h1 className="text-2xl font-black text-white tracking-tight mb-2">
+              <h1 className="text-2xl font-black text-white tracking-tight text-balance mb-2">
                 {preview.name}
               </h1>
 
@@ -430,7 +954,7 @@ export default function JoinBarathonPage() {
               <div className="grid grid-cols-2 gap-3 pt-3 border-t border-slate-800/80">
                 <div className="flex items-center gap-3 bg-slate-950/60 p-3 rounded-xl border border-slate-800/50">
                   <div className="w-8 h-8 rounded-lg bg-amber-500/10 flex items-center justify-center text-amber-400">
-                    <Beer className="w-4 h-4" />
+                    <Beer className="w-4 h-4" aria-hidden="true" />
                   </div>
                   <div>
                     <div className="text-base font-bold text-white">
@@ -442,7 +966,7 @@ export default function JoinBarathonPage() {
 
                 <div className="flex items-center gap-3 bg-slate-950/60 p-3 rounded-xl border border-slate-800/50">
                   <div className="w-8 h-8 rounded-lg bg-blue-500/10 flex items-center justify-center text-blue-400">
-                    <Users className="w-4 h-4" />
+                    <Users className="w-4 h-4" aria-hidden="true" />
                   </div>
                   <div>
                     <div className="text-base font-bold text-white">
@@ -454,64 +978,103 @@ export default function JoinBarathonPage() {
               </div>
             </div>
 
-            {/* Quick Guest Join Form */}
-            <div className="rounded-3xl bg-slate-900/70 border border-slate-800/80 p-6 shadow-xl backdrop-blur-md">
-              <h2 className="text-base font-bold text-white mb-1">
-                Rejoins la fête en 1 seconde !
-              </h2>
-              <p className="text-xs text-slate-400 mb-4">
-                Aucun compte ni mot de passe requis. Donne juste ton prénom pour que tes amis te reconnaissent.
-              </p>
-
-              <form onSubmit={handleJoinSubmit} className="flex flex-col gap-3">
-                <div>
-                  <label
-                    htmlFor="username"
-                    className="block text-xs font-semibold text-slate-300 mb-1.5"
-                  >
-                    Ton prénom ou pseudo
-                  </label>
-                  <input
-                    id="username"
-                    type="text"
-                    required
-                    maxLength={30}
-                    placeholder="Ex: Sophie, Thomas, Alex..."
-                    value={usernameInput}
-                    onChange={(e) => setUsernameInput(e.target.value)}
-                    className="w-full px-4 py-3 rounded-xl bg-slate-950 border border-slate-700/80 text-white placeholder-slate-500 focus:outline-none focus:border-amber-400 focus:ring-1 focus:ring-amber-400 text-sm transition"
-                    autoFocus
-                  />
-                </div>
-
-                {joinError && (
-                  <p className="text-xs text-red-400 font-medium">
-                    {joinError}
-                  </p>
-                )}
-
-                <button
-                  type="submit"
-                  disabled={joining || !usernameInput.trim()}
-                  className="w-full mt-2 py-3.5 px-4 rounded-xl bg-gradient-to-r from-amber-500 to-amber-600 hover:from-amber-400 hover:to-amber-500 text-slate-950 font-bold text-sm shadow-lg shadow-amber-500/25 transition disabled:opacity-50 disabled:cursor-not-allowed flex items-center justify-center gap-2 cursor-pointer active:scale-98"
+            {isTerminal ? (
+              <div className="rounded-3xl bg-slate-900/80 border border-slate-800 p-6 text-center">
+                <Flag
+                  className="w-8 h-8 text-amber-400 mx-auto mb-3"
+                  aria-hidden="true"
+                />
+                <h2 className="text-base font-bold text-white mb-1">
+                  Ce barathon est terminé
+                </h2>
+                <p className="text-xs text-slate-400 text-pretty mb-4">
+                  Les inscriptions invitées sont closes pour cette soirée.
+                </p>
+                <Link
+                  href="/join"
+                  className="min-h-[44px] px-4 py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-semibold inline-flex items-center transition"
                 >
-                  {joining ? (
-                    <span>Connexion...</span>
-                  ) : (
-                    <>
-                      <span>Rejoindre la fête !</span>
-                      <Beer className="w-4 h-4" />
-                    </>
+                  Rejoindre un autre barathon
+                </Link>
+              </div>
+            ) : (
+              /* Quick Guest Join Form */
+              <div className="rounded-3xl bg-slate-900/70 border border-slate-800/80 p-6 shadow-xl backdrop-blur-md">
+                <h2 className="text-base font-bold text-white mb-1">
+                  Rejoins la fête en 1 seconde !
+                </h2>
+                <p className="text-xs text-slate-400 text-pretty mb-4">
+                  Aucun compte ni application requis. Indique juste ton prénom ou pseudo pour jouer avec le groupe.
+                </p>
+
+                <form
+                  onSubmit={handleJoinSubmit}
+                  className="flex flex-col gap-3"
+                  noValidate
+                >
+                  <div>
+                    <label
+                      htmlFor="username"
+                      className="block text-xs font-semibold text-slate-300 mb-1.5"
+                    >
+                      Ton prénom ou pseudo
+                    </label>
+                    <input
+                      id="username"
+                      name="username"
+                      type="text"
+                      required
+                      minLength={2}
+                      maxLength={30}
+                      autoComplete="nickname"
+                      placeholder="Ex : Sophie, Thomas, Alex…"
+                      value={usernameInput}
+                      onChange={(e) => {
+                        setUsernameInput(e.target.value);
+                        if (joinError) setJoinError(null);
+                      }}
+                      aria-invalid={joinError ? "true" : "false"}
+                      aria-describedby={joinError ? "join-error" : undefined}
+                      className="w-full min-h-[48px] px-4 py-3 rounded-xl bg-slate-950 border border-slate-700/80 text-white placeholder-slate-500 focus:outline-none focus:border-amber-400 focus:ring-1 focus:ring-amber-400 text-base transition"
+                    />
+                  </div>
+
+                  {joinError && (
+                    <p
+                      id="join-error"
+                      role="alert"
+                      className="text-xs text-red-400 font-medium"
+                    >
+                      {joinError}
+                    </p>
                   )}
-                </button>
-              </form>
-            </div>
+
+                  <button
+                    type="submit"
+                    disabled={joining || usernameInput.trim().length < 2}
+                    className="w-full min-h-[48px] mt-1 py-3.5 px-4 rounded-xl bg-gradient-to-r from-amber-500 to-amber-600 hover:from-amber-400 hover:to-amber-500 text-slate-950 font-bold text-sm shadow-lg shadow-amber-500/25 transition disabled:opacity-50 disabled:cursor-not-allowed flex items-center justify-center gap-2 cursor-pointer"
+                  >
+                    {joining ? (
+                      <span>Connexion…</span>
+                    ) : (
+                      <>
+                        <span>Rejoindre la fête !</span>
+                        <Beer className="w-4 h-4" aria-hidden="true" />
+                      </>
+                    )}
+                  </button>
+                </form>
+              </div>
+            )}
 
             {/* Deep link app button for users with the native app installed */}
-            <div className="p-4 rounded-2xl bg-slate-900/40 border border-slate-800/40 flex items-center justify-between">
-              <div className="flex items-center gap-3">
-                <Smartphone className="w-5 h-5 text-slate-400" />
-                <div>
+            <div className="p-4 rounded-2xl bg-slate-900/40 border border-slate-800/40 flex items-center justify-between gap-3">
+              <div className="flex items-center gap-3 min-w-0">
+                <Smartphone
+                  className="w-5 h-5 text-slate-400 shrink-0"
+                  aria-hidden="true"
+                />
+                <div className="min-w-0">
                   <div className="text-xs font-semibold text-slate-300">
                     Tu as l&apos;application mobile ?
                   </div>
@@ -522,8 +1085,8 @@ export default function JoinBarathonPage() {
               </div>
 
               <a
-                href={`pubrush://join/${code}`}
-                className="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-amber-400 text-xs font-semibold transition"
+                href={`pubrush://join/${encodeURIComponent(code)}`}
+                className="min-h-[44px] px-3.5 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-amber-400 text-xs font-semibold inline-flex items-center shrink-0 transition"
               >
                 Ouvrir l&apos;app
               </a>
@@ -533,21 +1096,24 @@ export default function JoinBarathonPage() {
           /* ==================================================================== */
           /* STATE B: ACTIVE LIVE COMPANION (POST-JOIN)                           */
           /* ==================================================================== */
-          <div className="flex flex-col gap-5">
+          <div className="flex flex-col gap-4">
             {/* Identity & Barathon Header */}
-            <div className="flex items-center justify-between bg-slate-900/80 border border-slate-800/80 px-4 py-3 rounded-2xl">
-              <div>
-                <div className="text-xs text-slate-400">Connecté en tant que</div>
-                <div className="text-sm font-bold text-white flex items-center gap-1.5">
-                  <span>{session.username}</span>
-                  <span className="text-[10px] px-1.5 py-0.5 rounded bg-amber-500/10 text-amber-400 font-semibold border border-amber-500/20">
+            <div className="flex items-center justify-between gap-3 bg-slate-900/80 border border-slate-800/80 px-4 py-3 rounded-2xl">
+              <div className="min-w-0">
+                <div className="text-[11px] text-slate-400 truncate">
+                  {preview.name} · {preview.participants_count} participant
+                  {preview.participants_count > 1 ? "s" : ""}
+                </div>
+                <div className="text-sm font-bold text-white flex items-center gap-1.5 mt-0.5">
+                  <span className="truncate">{session.username}</span>
+                  <span className="text-[10px] px-1.5 py-0.5 rounded bg-amber-500/10 text-amber-400 font-semibold border border-amber-500/20 shrink-0">
                     Invité
                   </span>
                 </div>
               </div>
 
               {session.assigned_role && (
-                <div className="text-right">
+                <div className="text-right shrink-0">
                   <div className="text-[10px] text-slate-400 uppercase font-semibold">
                     Ton rôle
                   </div>
@@ -558,208 +1124,528 @@ export default function JoinBarathonPage() {
               )}
             </div>
 
-            {/* Mode Sous-sol / Offline banner */}
-            {isSousSolMode && (
-              <div className="flex items-center gap-3 p-3.5 rounded-2xl bg-amber-500/10 border border-amber-500/30 text-amber-300 text-xs">
-                <span className="text-xl">🔦</span>
-                <div>
-                  <div className="font-bold text-white mb-0.5">Mode Sous-sol actif</div>
-                  <div>Réseau indisponible. La page fonctionne en mode local et se synchronisera dès que le signal sera rétabli.</div>
+            {/* Revocation / Session Invalid Banner */}
+            {isRevoked && (
+              <div
+                role="alert"
+                className="rounded-3xl bg-red-500/10 border border-red-500/30 p-5 flex flex-col gap-3"
+              >
+                <div className="flex items-start gap-3">
+                  <ShieldAlert
+                    className="w-5 h-5 text-red-400 shrink-0 mt-0.5"
+                    aria-hidden="true"
+                  />
+                  <div>
+                    <h2 className="text-sm font-bold text-white mb-1">
+                      Accès interrompu
+                    </h2>
+                    <p className="text-xs text-red-200/90 text-pretty">
+                      {revokedMessage ||
+                        "Ta session invité n'est plus valide pour ce barathon."}
+                    </p>
+                  </div>
+                </div>
+                <div className="flex flex-wrap gap-2 pt-1">
+                  <button
+                    type="button"
+                    onClick={handleResetRevokedSession}
+                    className="min-h-[44px] px-4 py-2 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 text-xs font-bold cursor-pointer transition"
+                  >
+                    Rejoindre à nouveau
+                  </button>
+                  <Link
+                    href="/"
+                    className="min-h-[44px] px-4 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-semibold inline-flex items-center transition"
+                  >
+                    Retour accueil
+                  </Link>
                 </div>
               </div>
             )}
 
-            {/* Hero Current Stop Card */}
-            {currentStop ? (
-              <div className="relative overflow-hidden rounded-3xl bg-gradient-to-b from-slate-900 via-slate-900/95 to-slate-950 border border-amber-500/30 p-6 shadow-2xl shadow-amber-500/5">
-                <div className="absolute top-0 right-0 w-36 h-36 bg-amber-500/15 rounded-full blur-3xl pointer-events-none" />
-
-                <div className="flex items-center justify-between mb-3">
-                  <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-amber-500/10 text-amber-400 text-xs font-bold border border-amber-500/20">
-                    <span className="w-1.5 h-1.5 rounded-full bg-amber-400 animate-ping" />
-                    Étape {currentStopIndex + 1} sur {stops.length}
-                  </span>
-
-                  <span className="text-xs text-slate-400">
-                    {preview.status === "started" ? "En cours 🍻" : "À venir"}
-                  </span>
+            {/* Degraded Network / Reconnection Banner (NEVER shown on terminal or revoked state) */}
+            {isDegradedNetwork && (
+              <div
+                role="status"
+                aria-live="polite"
+                className="flex items-center justify-between gap-3 p-3.5 rounded-2xl bg-amber-500/10 border border-amber-500/30 text-amber-200 text-xs"
+              >
+                <div className="flex items-start gap-2.5 min-w-0">
+                  <WifiOff
+                    className="w-4 h-4 text-amber-400 shrink-0 mt-0.5"
+                    aria-hidden="true"
+                  />
+                  <div className="min-w-0">
+                    <div className="font-bold text-white mb-0.5">
+                      {wsStatus === "offline"
+                        ? "Connexion réseau perdue"
+                        : "Reconnexion en cours…"}
+                    </div>
+                    <div className="text-pretty text-amber-200/90">
+                      La liste des bars reste consultable. Synchronisation automatique dès le retour du réseau.
+                    </div>
+                  </div>
                 </div>
-
-                <h2 className="text-2xl font-black text-white tracking-tight mb-1">
-                  {currentStop.name}
-                </h2>
-
-                {currentStop.address && (
-                  <p className="text-xs text-slate-400 flex items-center gap-1.5 mb-5">
-                    <MapPin className="w-3.5 h-3.5 text-amber-400 shrink-0" />
-                    <span>{currentStop.address}</span>
-                  </p>
-                )}
-
-                {/* Google Maps CTA */}
-                <a
-                  href={getGoogleMapsUrl(currentStop)}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="w-full py-3 px-4 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold text-sm shadow-lg shadow-amber-500/25 transition flex items-center justify-center gap-2 cursor-pointer active:scale-98"
+                <button
+                  type="button"
+                  onClick={() => {
+                    wsClientRef.current?.triggerForegroundRecovery();
+                    void reconcileBarathonState("manual");
+                  }}
+                  disabled={reconciling}
+                  aria-label="Réessayer la synchronisation"
+                  className="min-h-[44px] min-w-[44px] px-3 rounded-xl bg-amber-500/20 hover:bg-amber-500/30 text-amber-300 border border-amber-500/30 font-semibold shrink-0 inline-flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50"
                 >
-                  <Navigation className="w-4 h-4" />
-                  <span>Itinéraire Google Maps</span>
-                  <ExternalLink className="w-3.5 h-3.5 opacity-70" />
-                </a>
-              </div>
-            ) : (
-              <div className="p-6 rounded-3xl bg-slate-900/60 border border-slate-800 text-center">
-                <Beer className="w-8 h-8 text-slate-500 mx-auto mb-2" />
-                <p className="text-sm text-slate-400">Aucune étape active actuellement.</p>
+                  <RefreshCw
+                    className={`w-3.5 h-3.5 ${reconciling ? "animate-spin" : ""}`}
+                    aria-hidden="true"
+                  />
+                  <span>Sync</span>
+                </button>
               </div>
             )}
 
-            {/* Timeline Route Progression */}
-            <div className="rounded-3xl bg-slate-900/60 border border-slate-800/80 p-5">
-              <div className="flex items-center justify-between mb-4">
-                <h3 className="text-sm font-bold text-white flex items-center gap-2">
-                  <Beer className="w-4 h-4 text-amber-400" />
-                  <span>Parcours du barathon</span>
-                </h3>
-                <span className="text-xs text-slate-400">
-                  {stops.filter((s) => s.is_completed).length} / {stops.length} validés
-                </span>
-              </div>
+            {/* ================================================================== */}
+            /* TERMINAL VIEW: BARATHON COMPLETED / STOPPED                        */
+            /* ================================================================== */
+            {isTerminal ? (
+              <div className="flex flex-col gap-4">
+                <div className="relative overflow-hidden rounded-3xl bg-gradient-to-b from-slate-900 via-slate-900/95 to-slate-950 border border-emerald-500/30 p-6 text-center shadow-2xl">
+                  <div className="w-14 h-14 rounded-2xl bg-emerald-500/15 border border-emerald-500/30 flex items-center justify-center mx-auto mb-3">
+                    <Flag
+                      className="w-7 h-7 text-emerald-400"
+                      aria-hidden="true"
+                    />
+                  </div>
+                  <h1 className="text-2xl font-black text-white text-balance mb-1">
+                    Barathon terminé !
+                  </h1>
+                  <p className="text-sm text-slate-300 text-pretty mb-4">
+                    Le partage GPS et la connexion temps réel ont été arrêtés automatiquement.
+                  </p>
+                  <div className="inline-flex items-center gap-2 px-4 py-2 rounded-2xl bg-slate-950/70 border border-slate-800 text-xs font-semibold text-amber-300">
+                    <CheckCircle2 className="w-4 h-4 text-emerald-400" aria-hidden="true" />
+                    <span>
+                      {completedCount} / {orderedStops.length} étape
+                      {orderedStops.length > 1 ? "s" : ""} validée
+                      {completedCount > 1 ? "s" : ""}
+                    </span>
+                  </div>
+                </div>
 
-              <div className="flex flex-col gap-3">
-                {stops.map((stop, idx) => {
-                  const isCurrent = currentStop?.id === stop.id;
-                  const isDone = stop.is_completed;
-
-                  return (
-                    <div
-                      key={stop.id}
-                      className={`flex items-start gap-3 p-3 rounded-2xl transition border ${
-                        isCurrent
-                          ? "bg-amber-500/10 border-amber-500/40"
-                          : isDone
-                          ? "bg-slate-950/40 border-slate-800/40 opacity-70"
-                          : "bg-slate-950/60 border-slate-800/60"
-                      }`}
-                    >
-                      {/* Step Indicator */}
-                      <div
-                        className={`w-7 h-7 rounded-xl shrink-0 flex items-center justify-center text-xs font-bold ${
-                          isDone
-                            ? "bg-emerald-500/20 text-emerald-400 border border-emerald-500/30"
-                            : isCurrent
-                            ? "bg-amber-500 text-slate-950 shadow-md shadow-amber-500/30"
-                            : "bg-slate-800 text-slate-400"
-                        }`}
-                      >
-                        {isDone ? <CheckCircle2 className="w-4 h-4" /> : idx + 1}
-                      </div>
-
-                      {/* Info */}
-                      <div className="flex-1 min-w-0">
-                        <div className="flex items-center gap-2">
+                {/* Final read-only route recap */}
+                {orderedStops.length > 0 && (
+                  <div className="rounded-3xl bg-slate-900/60 border border-slate-800/80 p-5">
+                    <h2 className="text-sm font-bold text-white mb-3 flex items-center gap-2">
+                      <Beer className="w-4 h-4 text-amber-400" aria-hidden="true" />
+                      <span>Récapitulatif du parcours</span>
+                    </h2>
+                    <div className="flex flex-col gap-2.5">
+                      {orderedStops.map((stop, idx) => (
+                        <div
+                          key={stop.id}
+                          className="flex items-center gap-3 p-3 rounded-2xl bg-slate-950/60 border border-slate-800/60"
+                        >
+                          <div
+                            className={`w-7 h-7 rounded-xl shrink-0 flex items-center justify-center text-xs font-bold ${
+                              stop.is_completed
+                                ? "bg-emerald-500/20 text-emerald-400 border border-emerald-500/30"
+                                : "bg-slate-800 text-slate-400"
+                            }`}
+                          >
+                            {stop.is_completed ? (
+                              <CheckCircle2 className="w-4 h-4" aria-hidden="true" />
+                            ) : (
+                              idx + 1
+                            )}
+                          </div>
                           <span
                             className={`text-sm font-semibold truncate ${
-                              isCurrent
-                                ? "text-amber-300 font-bold"
-                                : isDone
-                                ? "text-slate-400 line-through"
-                                : "text-slate-200"
+                              stop.is_completed ? "text-slate-200" : "text-slate-400"
                             }`}
                           >
                             {stop.name}
                           </span>
-                          {isCurrent && (
-                            <span className="px-1.5 py-0.5 rounded text-[10px] font-bold bg-amber-500 text-slate-950">
-                              Actuel
-                            </span>
-                          )}
                         </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
 
-                        {stop.address && (
-                          <div className="text-xs text-slate-500 truncate mt-0.5">
-                            {stop.address}
-                          </div>
+                <Link
+                  href="/"
+                  className="min-h-[48px] w-full py-3 rounded-2xl bg-slate-800 hover:bg-slate-700 text-slate-200 text-sm font-semibold flex items-center justify-center transition"
+                >
+                  Retourner à l&apos;accueil PubRush
+                </Link>
+              </div>
+            ) : !isRevoked ? (
+              /* ================================================================ */
+              /* ACTIVE / PLANNED VIEW                                            */
+              /* ================================================================ */
+              <>
+                {/* Hero Current Stop Card */}
+                {currentStop ? (
+                  <div className="relative overflow-hidden rounded-3xl bg-gradient-to-b from-slate-900 via-slate-900/95 to-slate-950 border border-amber-500/30 p-5 shadow-2xl shadow-amber-500/5">
+                    <div className="absolute top-0 right-0 w-36 h-36 bg-amber-500/15 rounded-full blur-3xl pointer-events-none" />
+
+                    <div className="flex items-center justify-between gap-2 mb-2.5">
+                      <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-amber-500/10 text-amber-400 text-xs font-bold border border-amber-500/20">
+                        <span className="w-1.5 h-1.5 rounded-full bg-amber-400 animate-ping" />
+                        Étape {currentStopIndex + 1} sur {orderedStops.length}
+                      </span>
+
+                      <span className="text-xs font-medium text-slate-300">
+                        {preview.status === "started"
+                          ? "En cours 🍻"
+                          : "En attente du départ ⏳"}
+                      </span>
+                    </div>
+
+                    <h1 className="text-2xl font-black text-white tracking-tight text-balance mb-1">
+                      {currentStop.name}
+                    </h1>
+
+                    {currentStop.address && (
+                      <p className="text-xs text-slate-400 flex items-center gap-1.5 mb-4">
+                        <MapPin
+                          className="w-3.5 h-3.5 text-amber-400 shrink-0"
+                          aria-hidden="true"
+                        />
+                        <span>{currentStop.address}</span>
+                      </p>
+                    )}
+
+                    <a
+                      href={getExternalDirectionsUrl(currentStop)}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="w-full min-h-[48px] mt-3 py-3 px-4 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold text-sm shadow-lg shadow-amber-500/25 transition flex items-center justify-center gap-2 cursor-pointer"
+                    >
+                      <Navigation className="w-4 h-4" aria-hidden="true" />
+                      <span>Itinéraire piéton</span>
+                      <ExternalLink
+                        className="w-3.5 h-3.5 opacity-70"
+                        aria-hidden="true"
+                      />
+                    </a>
+                  </div>
+                ) : (
+                  <div className="p-6 rounded-3xl bg-slate-900/60 border border-slate-800 text-center">
+                    <Beer
+                      className="w-8 h-8 text-slate-500 mx-auto mb-2"
+                      aria-hidden="true"
+                    />
+                    <p className="text-sm text-slate-300 font-semibold">
+                      {orderedStops.length > 0 &&
+                      completedCount === orderedStops.length
+                        ? "Toutes les étapes du parcours sont validées ! 🎉"
+                        : "En attente des étapes du barathon…"}
+                    </p>
+                  </div>
+                )}
+
+                {/* Opt-in GPS Sharing Card (strictly optional, never auto-enabled) */}
+                <div className="rounded-2xl bg-slate-900/75 border border-slate-800/80 p-4 flex flex-col gap-2.5">
+                  <div className="flex items-center justify-between gap-3">
+                    <div className="flex items-center gap-2.5 min-w-0">
+                      <div
+                        className={`w-9 h-9 rounded-xl flex items-center justify-center shrink-0 ${
+                          gps.status === "active"
+                            ? "bg-emerald-500/15 text-emerald-400 border border-emerald-500/30"
+                            : "bg-slate-800 text-slate-400 border border-slate-700"
+                        }`}
+                      >
+                        {gps.optIn ? (
+                          <LocateFixed className="w-4 h-4" aria-hidden="true" />
+                        ) : (
+                          <LocateOff className="w-4 h-4" aria-hidden="true" />
                         )}
                       </div>
-
-                      {/* Link to maps */}
-                      <a
-                        href={getGoogleMapsUrl(stop)}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800 transition"
-                        title="Ouvrir dans Google Maps"
-                      >
-                        <MapPin className="w-4 h-4" />
-                      </a>
-                    </div>
-                  );
-                })}
-              </div>
-            </div>
-
-            {/* Friends Live Location Widget */}
-            {Object.keys(friendsLocations).length > 0 && (
-              <div className="rounded-3xl bg-slate-900/60 border border-slate-800/80 p-5">
-                <div className="flex items-center justify-between mb-3">
-                  <h3 className="text-sm font-bold text-white flex items-center gap-2">
-                    <Users className="w-4 h-4 text-amber-400" />
-                    <span>Amis connectés ({Object.keys(friendsLocations).length})</span>
-                  </h3>
-                  <span className="text-[10px] text-emerald-400 font-semibold flex items-center gap-1">
-                    <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" />
-                    En direct
-                  </span>
-                </div>
-
-                <div className="flex flex-col gap-2">
-                  {Object.values(friendsLocations).map((friend) => (
-                    <div
-                      key={friend.user_id}
-                      className="flex items-center justify-between p-2.5 rounded-xl bg-slate-950/60 border border-slate-800/60"
-                    >
-                      <div className="flex items-center gap-2.5">
-                        <div className="w-7 h-7 rounded-lg bg-amber-500/20 text-amber-400 border border-amber-500/30 flex items-center justify-center font-bold text-xs">
-                          {friend.username.slice(0, 2).toUpperCase()}
+                      <div className="min-w-0">
+                        <div className="text-xs font-bold text-white">
+                          Partage de position en direct
                         </div>
-                        <div>
-                          <div className="text-xs font-bold text-white flex items-center gap-1.5">
-                            <span>{friend.username}</span>
-                            {friend.is_guest && (
-                              <span className="text-[9px] px-1 py-0.5 rounded bg-blue-500/10 text-blue-400 border border-blue-500/20">
-                                Invité
-                              </span>
-                            )}
-                          </div>
-                          <div className="text-[10px] text-slate-400">Position partagée</div>
+                        <div className="text-[11px] text-slate-400">
+                          {gpsStatusLabel}
                         </div>
                       </div>
-
-                      <a
-                        href={`https://www.google.com/maps/search/?api=1&query=${friend.latitude},${friend.longitude}`}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-amber-400 text-xs font-semibold flex items-center gap-1 transition"
-                      >
-                        <MapPin className="w-3 h-3" />
-                        <span>Carte</span>
-                      </a>
                     </div>
-                  ))}
-                </div>
-              </div>
-            )}
 
-            {/* Bottom info banner */}
-            <div className="text-center py-4">
-              <p className="text-xs text-slate-500">
-                Tu es connecté au barathon via le Web Companion PubRush.
-                <br />
-                La page se synchronise automatiquement en direct ! ⚡
-              </p>
-            </div>
+                    <button
+                      type="button"
+                      onClick={gps.toggleGps}
+                      aria-pressed={gps.optIn}
+                      className={`min-h-[44px] px-3.5 rounded-xl text-xs font-bold shrink-0 transition cursor-pointer ${
+                        gps.optIn
+                          ? "bg-emerald-500/20 hover:bg-emerald-500/30 text-emerald-300 border border-emerald-500/40"
+                          : "bg-slate-800 hover:bg-slate-700 text-amber-400 border border-slate-700"
+                      }`}
+                    >
+                      {gps.optIn ? "Désactiver" : "Activer GPS"}
+                    </button>
+                  </div>
+
+                  <p className="text-[11px] text-slate-400 text-pretty leading-relaxed">
+                    Facultatif : ta position est partagée uniquement avec ce groupe quand cette page est ouverte et n&apos;est jamais enregistrée.
+                  </p>
+
+                  {gps.errorMessage && (
+                    <p
+                      role="status"
+                      className="text-[11px] text-amber-300 bg-amber-500/10 border border-amber-500/20 rounded-xl px-3 py-2"
+                    >
+                      {gps.errorMessage}
+                    </p>
+                  )}
+                </div>
+
+                {/* Accessible View Switcher: Parcours (List) vs Carte (Leaflet) */}
+                <div
+                  role="tablist"
+                  aria-label="Mode d'affichage du barathon"
+                  className="grid grid-cols-2 gap-1.5 p-1 rounded-2xl bg-slate-900/90 border border-slate-800/80"
+                >
+                  <button
+                    type="button"
+                    role="tab"
+                    id="tab-route"
+                    aria-selected={activeView === "route"}
+                    aria-controls="panel-route"
+                    onClick={() => setActiveView("route")}
+                    className={`min-h-[44px] rounded-xl text-xs font-bold flex items-center justify-center gap-2 transition cursor-pointer ${
+                      activeView === "route"
+                        ? "bg-amber-500 text-slate-950 shadow-md shadow-amber-500/20"
+                        : "text-slate-300 hover:bg-slate-800/70"
+                    }`}
+                  >
+                    <List className="w-4 h-4" aria-hidden="true" />
+                    <span>Parcours ({completedCount}/{orderedStops.length})</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    role="tab"
+                    id="tab-map"
+                    aria-selected={activeView === "map"}
+                    aria-controls="panel-map"
+                    onClick={() => setActiveView("map")}
+                    className={`min-h-[44px] rounded-xl text-xs font-bold flex items-center justify-center gap-2 transition cursor-pointer ${
+                      activeView === "map"
+                        ? "bg-amber-500 text-slate-950 shadow-md shadow-amber-500/20"
+                        : "text-slate-300 hover:bg-slate-800/70"
+                    }`}
+                  >
+                    <MapIcon className="w-4 h-4" aria-hidden="true" />
+                    <span>
+                      Carte{friendsList.length > 0 ? ` (${friendsList.length})` : ""}
+                    </span>
+                  </button>
+                </div>
+
+                {/* Panel: Interactive Leaflet Map with instant fallback to List */}
+                {activeView === "map" && (
+                  <div id="panel-map" role="tabpanel" aria-labelledby="tab-map">
+                    <GuestBarathonMap
+                      stops={orderedStops}
+                      currentStopId={currentStop?.id ?? null}
+                      friendsLocations={friendsLocations}
+                      localPosition={gps.localPosition}
+                      onFallbackToList={() => setActiveView("route")}
+                      nowMs={nowMs}
+                    />
+                  </div>
+                )}
+
+                {/* Panel: Timeline Route Progression (always usable without map or GPS) */}
+                {activeView === "route" && (
+                  <div
+                    id="panel-route"
+                    role="tabpanel"
+                    aria-labelledby="tab-route"
+                    className="rounded-3xl bg-slate-900/60 border border-slate-800/80 p-5"
+                  >
+                    <div className="flex items-center justify-between mb-4">
+                      <h2 className="text-sm font-bold text-white flex items-center gap-2">
+                        <Beer
+                          className="w-4 h-4 text-amber-400"
+                          aria-hidden="true"
+                        />
+                        <span>Parcours du barathon</span>
+                      </h2>
+                      <span className="text-xs text-slate-400">
+                        {completedCount} / {orderedStops.length} validés
+                      </span>
+                    </div>
+
+                    <div className="flex flex-col gap-3">
+                      {orderedStops.map((stop, idx) => {
+                        const isCurrent = currentStop?.id === stop.id;
+                        const isDone = stop.is_completed;
+
+                        return (
+                          <div
+                            key={stop.id}
+                            className={`flex items-center gap-3 p-3 rounded-2xl transition border ${
+                              isCurrent
+                                ? "bg-amber-500/10 border-amber-500/40"
+                                : isDone
+                                ? "bg-slate-950/40 border-slate-800/40 opacity-75"
+                                : "bg-slate-950/60 border-slate-800/60"
+                            }`}
+                          >
+                            {/* Step Indicator */}
+                            <div
+                              className={`w-8 h-8 rounded-xl shrink-0 flex items-center justify-center text-xs font-bold ${
+                                isDone
+                                  ? "bg-emerald-500/20 text-emerald-400 border border-emerald-500/30"
+                                  : isCurrent
+                                  ? "bg-amber-500 text-slate-950 shadow-md shadow-amber-500/30"
+                                  : "bg-slate-800 text-slate-400"
+                              }`}
+                            >
+                              {isDone ? (
+                                <CheckCircle2
+                                  className="w-4 h-4"
+                                  aria-hidden="true"
+                                />
+                              ) : (
+                                idx + 1
+                              )}
+                            </div>
+
+                            {/* Info */}
+                            <div className="flex-1 min-w-0">
+                              <div className="flex items-center gap-2">
+                                <span
+                                  className={`text-sm font-semibold truncate ${
+                                    isCurrent
+                                      ? "text-amber-300 font-bold"
+                                      : isDone
+                                      ? "text-slate-400 line-through"
+                                      : "text-slate-200"
+                                  }`}
+                                >
+                                  {stop.name}
+                                </span>
+                                {isCurrent && (
+                                  <span className="px-1.5 py-0.5 rounded text-[10px] font-bold bg-amber-500 text-slate-950 shrink-0">
+                                    Actuel
+                                  </span>
+                                )}
+                              </div>
+
+                              {stop.address && (
+                                <div className="text-xs text-slate-500 truncate mt-0.5">
+                                  {stop.address}
+                                </div>
+                              )}
+                            </div>
+
+                            {/* Link to external walking directions */}
+                            <a
+                              href={getExternalDirectionsUrl(stop)}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              aria-label={`Itinéraire vers ${stop.name}`}
+                              className="min-h-[44px] min-w-[44px] rounded-xl text-slate-400 hover:text-white hover:bg-slate-800 inline-flex items-center justify-center transition shrink-0"
+                            >
+                              <MapPin className="w-4 h-4" aria-hidden="true" />
+                            </a>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+
+                {/* Friends Live Location Widget */}
+                <div className="rounded-3xl bg-slate-900/60 border border-slate-800/80 p-5">
+                  <div className="flex items-center justify-between mb-3">
+                    <h2 className="text-sm font-bold text-white flex items-center gap-2">
+                      <Users
+                        className="w-4 h-4 text-amber-400"
+                        aria-hidden="true"
+                      />
+                      <span>Amis localisés ({friendsList.length})</span>
+                    </h2>
+                    {wsConnected && friendsList.length > 0 && (
+                      <span className="text-[10px] text-emerald-400 font-semibold flex items-center gap-1">
+                        <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" />
+                        En direct
+                      </span>
+                    )}
+                  </div>
+
+                  {friendsList.length === 0 ? (
+                    <p className="text-xs text-slate-400 text-pretty">
+                      {preview.status !== "started"
+                        ? "Les positions des participants apparaîtront dès le démarrage du barathon."
+                        : "Aucun autre participant ne partage sa position en ce moment."}
+                    </p>
+                  ) : (
+                    <div className="flex flex-col gap-2">
+                      {friendsList.map((friend) => (
+                        <div
+                          key={friend.user_id}
+                          className="flex items-center justify-between gap-2 p-2.5 rounded-xl bg-slate-950/60 border border-slate-800/60"
+                        >
+                          <div className="flex items-center gap-2.5 min-w-0">
+                            <div
+                              className={`w-8 h-8 rounded-lg border flex items-center justify-center font-bold text-xs shrink-0 ${
+                                friend.is_guest
+                                  ? "bg-sky-500/15 text-sky-300 border-sky-500/30"
+                                  : "bg-amber-500/20 text-amber-400 border-amber-500/30"
+                              }`}
+                            >
+                              {friend.username.slice(0, 2).toUpperCase()}
+                            </div>
+                            <div className="min-w-0">
+                              <div className="text-xs font-bold text-white flex items-center gap-1.5">
+                                <span className="truncate">{friend.username}</span>
+                                <span
+                                  className={`text-[9px] px-1.5 py-0.5 rounded border shrink-0 ${
+                                    friend.is_guest
+                                      ? "bg-sky-500/10 text-sky-300 border-sky-500/20"
+                                      : "bg-orange-500/10 text-orange-300 border-orange-500/20"
+                                  }`}
+                                >
+                                  {friend.is_guest ? "Web" : "Mobile"}
+                                </span>
+                              </div>
+                              <div className="text-[10px] text-slate-400">
+                                {formatRelativeFreshness(friend.receivedAt, nowMs)}
+                              </div>
+                            </div>
+                          </div>
+
+                          <a
+                            href={`https://www.google.com/maps/search/?api=1&query=${friend.latitude},${friend.longitude}`}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            aria-label={`Voir la position de ${friend.username} sur Google Maps`}
+                            className="min-h-[44px] px-3 rounded-xl bg-slate-800 hover:bg-slate-700 text-amber-400 text-xs font-semibold inline-flex items-center gap-1 shrink-0 transition"
+                          >
+                            <MapPin className="w-3.5 h-3.5" aria-hidden="true" />
+                            <span>Voir</span>
+                          </a>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+
+                {/* Bottom sync status footer */}
+                <div className="text-center py-2">
+                  <p className="text-[11px] text-slate-500">
+                    PubRush Web · Synchronisation temps réel active
+                    {lastSyncAt
+                      ? ` · Maj ${formatRelativeFreshness(lastSyncAt, nowMs)}`
+                      : ""}
+                  </p>
+                </div>
+              </>
+            ) : null}
           </div>
         )}
       </main>
