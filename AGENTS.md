@@ -1,49 +1,23 @@
-# Instructions pour les Agents IA (Codex, Antigravity, etc.)
+# Instructions Agents — PubRush
 
-Bienvenue sur le dépôt **PubRush**. Ce document résume les règles opérationnelles et pointe vers la documentation détaillée.
+Source commune Codex / Antigravity. Utiliser uniquement des chemins relatifs au dépôt (jamais de liens locaux `file:///...`).
 
----
+## Invariants
+- **Git & Livraison** : Zéro commit sur `main`, merge, push sur `main` ou mutation prod (K8s, EAS, BDD) sans validation explicite. Branche dédiée (`feat/`, `fix/`, `docs/`, Conventional Commits). Sur `main`, `.github/workflows/deploy.yml` exécute uniquement CI + EAS Update `preview` (`@pubrush-tester/mobile`, sans Metro ni Mac ; **zéro deploy K8s auto**). Préserver PR #6 (`feature/web-pilot-001`) et le travail local non commité.
+- **GPS & RGPD** : Jamais de persistance GPS en BDD ou `localStorage` ; diffusion RAM via WebSockets pendant un barathon actif uniquement (TTL 60 s).
+- **Stores & Photo Mystère** : Préserver `DELETE /me` + `/delete-account` autonome. Conserver Photo Mystère derrière `PHOTO_MYSTERY_ENABLED` / `PHOTO_MYSTERY_ALLOWLIST`, `is_guest=false` et `/tmp` RAM chiffré.
+- **Sécurité & Isolation** : Docker non-root (`pubrush` UID 10000, `nextjs` UID 1001), zéro secret commité, isolation prod/recette et K8s monopod `1/1` (`Recreate`).
+- **`web/` (Next.js 16)** : Lire `web/AGENTS.md` avant toute édition dans `web/`.
 
-## 1. Documentation de Référence
-Avant toute tâche d'ampleur, consultez les documents du dossier `docs/` :
-- **[docs/PROJECT.md](file:///Users/baptistebriziou/Projects/pubrush/docs/PROJECT.md)** : Objectifs, fonctionnalités, architecture et composants essentiels.
-- **[docs/CURRENT_STATE.md](file:///Users/baptistebriziou/Projects/pubrush/docs/CURRENT_STATE.md)** : État réel vérifié, services déployés et limitations techniques connues.
-- **[docs/DECISIONS.md](file:///Users/baptistebriziou/Projects/pubrush/docs/DECISIONS.md)** : Choix d'architecture structurants (ADR).
-- **[docs/BACKLOG.md](file:///Users/baptistebriziou/Projects/pubrush/docs/BACKLOG.md)** : Tâches prioritaires et arbitrages en attente.
-- **[docs/store/RELEASE_CHECKLIST.md](file:///Users/baptistebriziou/Projects/pubrush/docs/store/RELEASE_CHECKLIST.md)** : Procédure de soumission et conformité pour les stores.
+## Routage à la demande (ne pas tout lire par défaut)
+- État vérifié (`origin/main`, PR #6, prod, non vérifié) : `docs/CURRENT_STATE.md`
+- Carte documentaire & archives historiques : `docs/INDEX.md`
+- Architecture / ADR / Backlog : `docs/PROJECT.md`, `docs/DECISIONS.md`, `docs/BACKLOG.md`
 
----
-
-## 2. Invariants et Règles Critiques
-
-1. **Aucun commit ou déploiement sans validation explicite** :
-   - Tout push sur la branche `main` déclenche le déploiement continu en production (backend K8s) et une mise à jour EAS preview (mobile). Ne jamais pousser sur `main` sans validation de l'utilisateur.
-2. **Confidentialité et Respect du RGPD** :
-   - Ne jamais persister les positions GPS des utilisateurs en base de données. La diffusion GPS se fait exclusivement par WebSockets et en mémoire vive pendant un barathon actif.
-3. **Conformité Apple & Google** :
-   - La suppression de compte via l'API (`DELETE /me`) et la page web dédiée (`/delete-account`) doit rester opérationnelle et accessible sans l'application mobile.
-4. **Sécurité des Conteneurs** :
-   - Conserver l'exécution non-root sur Docker (`pubrush` UID 10000, `nextjs` UID 1001). Ne jamais commiter de secrets ou de clés API.
-
----
-
-## 3. Commandes de Validation Obligatoires
-
-Avant de proposer ou de valider une modification, exécutez les vérifications associées :
-
-```bash
-# Backend (tous les tests doivent passer)
-cd backend && PYTHONPATH=. .venv/bin/pytest
-
-# Mobile (validation stricte des types TypeScript)
-cd mobile && npx tsc --noEmit
-
-# Web (validation TypeScript)
-cd web && npx tsc --noEmit
-```
-
----
-
-## 4. Conventions Git
-- Travailler sur des branches thématiques (`feat/...`, `fix/...`, `docs/...`).
-- Format des commits : [Conventional Commits](https://www.conventionalcommits.org/) (ex. `feat(mobile): add QR scanner`, `fix(backend): validate join code`).
+## Validation proportionnée
+- Doc seule : vérifier liens relatifs et cohérence factuelle.
+- `backend/` : `cd backend && PYTHONPATH=. .venv/bin/pytest` *(cibler d'abord, suite complète pré-PR)*.
+- `mobile/` : `cd mobile && npx tsc --noEmit` *(en worktree neuf, créer `expo-env.d.ts` si absent)* + `node --test mobile/tests/<cible>.test.cjs`.
+- `web/` : `cd web && npx tsc --noEmit` + `node --test web/tests/join-page.test.cjs` *(+ `npm run build` si routes/SSR/headers modifiés)*.
+- `pubrush-k8s/` : `python3 -m unittest discover -s pubrush-k8s/monopod/tests -v`.
+- Multi-composants / pré-PR : `pytest` + `mobile tsc` + `web tsc` + tests ciblés.
