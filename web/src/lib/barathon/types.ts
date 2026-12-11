@@ -277,6 +277,67 @@ export function findCurrentStop(stops: BarathonStop[]): BarathonStop | null {
   );
 }
 
+/**
+ * Verifies whether an incremental step-completion WS event can be applied
+ * locally without missing prior events (earlier uncompleted stops, unknown
+ * next_stop_id, index mismatch, or missed BARATHON_STARTED).
+ */
+export function isStepEventConsistentLocally(
+  stops: BarathonStop[],
+  payload:
+    | {
+        completed_stop_id?: number;
+        stop_id?: number;
+        next_stop_id?: number | null;
+        next_stop_index?: number;
+      }
+    | undefined,
+  previewStatus?: string | null
+): boolean {
+  if (previewStatus !== "started") {
+    return false;
+  }
+  const completedId = payload?.completed_stop_id ?? payload?.stop_id;
+  if (typeof completedId !== "number") {
+    return false;
+  }
+
+  const ordered = sortStops(stops);
+  const idx = ordered.findIndex((s) => s.id === completedId);
+  if (idx < 0) {
+    return false;
+  }
+
+  // Every preceding stop must already be completed; otherwise an earlier step was missed
+  for (let i = 0; i < idx; i += 1) {
+    if (!ordered[i].is_completed) {
+      return false;
+    }
+  }
+
+  const after = applyNextStepToStops(ordered, completedId);
+  const nextStop = findCurrentStop(after);
+
+  if (payload && "next_stop_id" in payload && payload.next_stop_id !== undefined) {
+    if (payload.next_stop_id === null) {
+      if (nextStop !== null) return false;
+    } else if (typeof payload.next_stop_id === "number") {
+      if (!nextStop || nextStop.id !== payload.next_stop_id) return false;
+    }
+  }
+
+  if (typeof payload?.next_stop_index === "number") {
+    const expectedIdx = nextStop
+      ? after.findIndex((s) => s.id === nextStop.id)
+      : after.length;
+    if (expectedIdx !== payload.next_stop_index) {
+      return false;
+    }
+  }
+
+  return true;
+}
+
 export function isValidCoordinate(lat: unknown, lng: unknown): boolean {
   return (
     typeof lat === "number" &&
@@ -365,6 +426,12 @@ export const GPS_MIN_TRANSMIT_INTERVAL_MS = 15_000;
 export const GPS_MIN_TRANSMIT_DISTANCE_METERS = 10;
 /** Matches backend 60s GPS TTL so stale points are never artificially extended. */
 export const FRIEND_LOCATION_STALE_MS = 60_000;
+/**
+ * Conservative safety margin deducted from remaining GPS TTL to account for
+ * network transit latency, serialization delay, and client/server clock uncertainty.
+ * Guarantees points expire slightly early rather than ever exceeding the 60s TTL.
+ */
+export const GPS_EXPIRATION_SAFETY_MARGIN_MS = 2_000;
 
 export function shouldTransmitLocation(
   prev: { latitude: number; longitude: number; timestamp: number } | null,
@@ -399,33 +466,74 @@ export function shouldTransmitLocation(
 }
 
 /**
- * Computes the effective timestamp of a friend location preserving its real age
- * reported by the server (`age_seconds` or `updated_at`) so snapshots never
- * artificially extend an aging point's TTL. Returns null if already expired.
+ * Computes the conservative effective timestamp of a friend location integrating
+ * server-reported age (`age_seconds`), wall-clock transport delay (`nowMs - updated_at`),
+ * and clock uncertainty (`safetyMarginMs`).
+ *
+ * Never extends the 60 s TTL — always favors conservative (earlier) expiration.
+ * Returns null if the point is already expired at receipt.
  */
 export function computeFriendReceivedAt(
   loc: FriendLocation,
   nowMs: number,
-  maxAgeMs = FRIEND_LOCATION_STALE_MS
+  maxAgeMs = FRIEND_LOCATION_STALE_MS,
+  safetyMarginMs = GPS_EXPIRATION_SAFETY_MARGIN_MS
 ): number | null {
-  if (typeof loc.age_seconds === "number" && Number.isFinite(loc.age_seconds)) {
-    const ageMs = Math.max(0, loc.age_seconds * 1000);
-    if (ageMs >= maxAgeMs) {
-      return null;
-    }
-    return nowMs - ageMs;
-  }
+  const safeMarginMs = Math.max(0, safetyMarginMs);
+
+  const hasAgeSeconds =
+    typeof loc.age_seconds === "number" && Number.isFinite(loc.age_seconds);
+  const ageFromServerMs = hasAgeSeconds
+    ? Math.max(0, loc.age_seconds! * 1000)
+    : null;
+
+  let wallClockAgeMs: number | null = null;
   if (typeof loc.updated_at === "string" && loc.updated_at.length > 0) {
     const parsed = Date.parse(loc.updated_at);
     if (Number.isFinite(parsed)) {
-      const ageMs = Math.max(0, nowMs - parsed);
-      if (ageMs >= maxAgeMs) {
-        return null;
-      }
-      return nowMs - ageMs;
+      wallClockAgeMs = nowMs - parsed;
     }
   }
-  return nowMs;
+
+  let baseAgeMs = 0;
+  if (ageFromServerMs !== null && wallClockAgeMs !== null) {
+    // Take the older (more conservative) estimate:
+    // - If wallClockAgeMs > ageFromServerMs: incorporates real network transit delay (or ahead clock).
+    // - If wallClockAgeMs < ageFromServerMs: client clock lags server; keep ageFromServerMs so TTL is never extended.
+    baseAgeMs = Math.max(ageFromServerMs, wallClockAgeMs);
+  } else if (ageFromServerMs !== null) {
+    baseAgeMs = ageFromServerMs;
+  } else if (wallClockAgeMs !== null) {
+    // Without age_seconds, a future updated_at reveals client clock lag by |wallClockAgeMs|.
+    // Deduct that uncertainty conservatively instead of clamping to 0 and extending TTL.
+    baseAgeMs = wallClockAgeMs >= 0 ? wallClockAgeMs : Math.abs(wallClockAgeMs);
+  }
+
+  const effectiveAgeMs = baseAgeMs + safeMarginMs;
+  if (effectiveAgeMs >= maxAgeMs) {
+    return null;
+  }
+  return nowMs - effectiveAgeMs;
+}
+
+/**
+ * Returns the delay in ms until the earliest friend location expires,
+ * allowing exact deadline pruning instead of waiting for a coarse interval tick.
+ */
+export function getNextFriendExpiryDelayMs(
+  locations: Record<number, FriendLocation>,
+  nowMs: number,
+  maxAgeMs = FRIEND_LOCATION_STALE_MS
+): number | null {
+  let earliestRemainingMs: number | null = null;
+  for (const loc of Object.values(locations)) {
+    const receivedAt = loc.receivedAt ?? nowMs;
+    const remainingMs = Math.max(0, receivedAt + maxAgeMs - nowMs);
+    if (earliestRemainingMs === null || remainingMs < earliestRemainingMs) {
+      earliestRemainingMs = remainingMs;
+    }
+  }
+  return earliestRemainingMs;
 }
 
 /**

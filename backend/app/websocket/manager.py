@@ -1,4 +1,5 @@
 from datetime import datetime, timezone
+import math
 import time
 from collections import defaultdict
 from typing import Optional, Union
@@ -14,9 +15,17 @@ class WSManager:
         self.barathon_locations: dict[int, dict[int, dict]] = defaultdict(dict)
         self.barathon_location_timestamps: dict[int, dict[int, float]] = defaultdict(dict)
 
-    def set_user_location(self, barathon_id: int, user_id: int, location_data: dict):
+    def set_user_location(
+        self,
+        barathon_id: int,
+        user_id: int,
+        location_data: dict,
+        recorded_at: Optional[float] = None,
+    ):
         self.barathon_locations[barathon_id][user_id] = location_data
-        self.barathon_location_timestamps[barathon_id][user_id] = time.time()
+        self.barathon_location_timestamps[barathon_id][user_id] = (
+            recorded_at if recorded_at is not None else time.time()
+        )
 
     def get_barathon_locations(self, barathon_id: int, max_age_seconds: float = 60.0) -> list[dict]:
         now = time.time()
@@ -28,9 +37,10 @@ class WSManager:
         for uid, loc in list(locations.items()):
             ts = timestamps.get(uid, 0.0)
             age_seconds = max(0.0, now - ts)
-            if age_seconds <= max_age_seconds:
+            if age_seconds < max_age_seconds:
                 enriched = dict(loc)
-                enriched["age_seconds"] = round(age_seconds, 1)
+                # Conservative ceiling to 0.1s so reported age never under-estimates elapsed TTL
+                enriched["age_seconds"] = math.ceil(age_seconds * 10.0) / 10.0
                 enriched["updated_at"] = datetime.fromtimestamp(ts, tz=timezone.utc).isoformat()
                 valid_locations.append(enriched)
             else:

@@ -40,6 +40,8 @@ import {
   findCurrentStop,
   formatRelativeFreshness,
   getExternalDirectionsUrl,
+  getNextFriendExpiryDelayMs,
+  isStepEventConsistentLocally,
   isTerminalBarathonStatus,
   isValidCoordinate,
   normalizeJoinCode,
@@ -47,6 +49,11 @@ import {
   sanitizeGuestSessionForStorage,
   sortStops,
 } from "@/lib/barathon/types";
+import {
+  REST_TIMEOUT_MS,
+  fetchJsonWithTimeout,
+  isAbortError,
+} from "@/lib/barathon/http";
 import {
   BarathonWsClient,
   ImmediateCloseInfo,
@@ -71,7 +78,6 @@ const API_BASE_URL =
 /** Steady-state fallback poll interval when WS is healthy (60s +/-15% jitter => ~30 req/min for 30 guests on 1 IP). */
 const QUIET_POLL_BASE_MS = 60_000;
 const FRESHNESS_TICK_INTERVAL_MS = 10_000;
-const REST_TIMEOUT_MS = 8_000;
 
 function getGuestStorageKey(code: string): string {
   return `pubrush_guest_${code}`;
@@ -80,20 +86,6 @@ function getGuestStorageKey(code: string): string {
 function makeSessionKey(session: GuestSession | null): string | null {
   if (!session) return null;
   return `${session.user_id}:${session.barathon_id}:${session.token}`;
-}
-
-function fetchWithTimeout(
-  url: string,
-  init: RequestInit,
-  controller: AbortController,
-  timeoutMs = REST_TIMEOUT_MS
-): Promise<Response> {
-  const timer = setTimeout(() => {
-    controller.abort();
-  }, timeoutMs);
-  return fetch(url, { ...init, signal: controller.signal }).finally(() => {
-    clearTimeout(timer);
-  });
 }
 
 export default function JoinBarathonPage() {
@@ -124,17 +116,25 @@ export default function JoinBarathonPage() {
   const [nowMs, setNowMs] = useState<number>(() => Date.now());
 
   const wsClientRef = useRef<BarathonWsClient | null>(null);
+  const mountedRef = useRef(true);
   const previewAbortRef = useRef<AbortController | null>(null);
   const reconcileAbortRef = useRef<AbortController | null>(null);
+  const roleAbortRef = useRef<AbortController | null>(null);
+  const joinAbortRef = useRef<AbortController | null>(null);
   const inFlightReconcileRef = useRef<{
     seq: number;
     code: string;
     sessionKey: string;
+    sessionEpoch: number;
+    connectionGen: number | undefined;
     stateVersion: number;
     promise: Promise<ReconcileOutcome>;
   } | null>(null);
   const reconcileSeqRef = useRef(0);
   const stateVersionRef = useRef(0);
+  const sessionEpochRef = useRef(0);
+  const needsCatchupReconcileRef = useRef(false);
+  const hasOpenedWsOnceRef = useRef(false);
   const roleFetchedRef = useRef(false);
   const startedReconcileTimerRef = useRef<ReturnType<typeof setTimeout> | null>(
     null
@@ -154,8 +154,10 @@ export default function JoinBarathonPage() {
   sessionKeyRef.current = makeSessionKey(session);
   previewRef.current = preview;
   stopsRef.current = stops;
-  terminalLockedRef.current = terminalLocked;
-  revokedRef.current = revokedMessage !== null || wsStatus === "revoked";
+  terminalLockedRef.current = terminalLockedRef.current || terminalLocked;
+  revokedRef.current =
+    !terminalLockedRef.current &&
+    (revokedRef.current || revokedMessage !== null || wsStatus === "revoked");
 
   // Terminal status is irreversible for this session once reached.
   const isTerminal =
@@ -190,38 +192,72 @@ export default function JoinBarathonPage() {
     }
   }, []);
 
-  const lockTerminalState = useCallback((finalStatus: string = "stopped") => {
-    terminalLockedRef.current = true;
-    setTerminalLocked(true);
-    stateVersionRef.current += 1;
+  const abortInFlightReconcileAndRole = useCallback(() => {
+    reconcileAbortRef.current?.abort();
+    reconcileAbortRef.current = null;
+    roleAbortRef.current?.abort();
+    roleAbortRef.current = null;
+    inFlightReconcileRef.current = null;
+  }, []);
+
+  const abortAllSessionRequests = useCallback(() => {
     previewAbortRef.current?.abort();
     previewAbortRef.current = null;
-    if (startedReconcileTimerRef.current) {
-      clearTimeout(startedReconcileTimerRef.current);
-      startedReconcileTimerRef.current = null;
-    }
-    setRevokedMessage(null);
-    setFriendsLocations({});
-    setWsStatus("closed_terminal");
-    setPreview((prev) =>
-      prev
-        ? {
-            ...prev,
-            status: isTerminalBarathonStatus(finalStatus)
-              ? finalStatus
-              : "stopped",
-          }
-        : prev
-    );
-    wsClientRef.current?.stopPermanent("closed_terminal");
-  }, []);
+    joinAbortRef.current?.abort();
+    joinAbortRef.current = null;
+    abortInFlightReconcileAndRole();
+  }, [abortInFlightReconcileAndRole]);
+
+  const isSessionContextValidForWrite = useCallback(
+    (ctx: { code: string; sessionKey: string; sessionEpoch: number }) =>
+      mountedRef.current &&
+      codeRef.current === ctx.code &&
+      sessionKeyRef.current === ctx.sessionKey &&
+      sessionEpochRef.current === ctx.sessionEpoch &&
+      !terminalLockedRef.current &&
+      !revokedRef.current,
+    []
+  );
+
+  const lockTerminalState = useCallback(
+    (finalStatus: string = "stopped") => {
+      terminalLockedRef.current = true;
+      revokedRef.current = false;
+      setTerminalLocked(true);
+      sessionEpochRef.current += 1;
+      stateVersionRef.current += 1;
+      needsCatchupReconcileRef.current = false;
+      abortAllSessionRequests();
+      if (startedReconcileTimerRef.current) {
+        clearTimeout(startedReconcileTimerRef.current);
+        startedReconcileTimerRef.current = null;
+      }
+      setRevokedMessage(null);
+      setFriendsLocations({});
+      setWsStatus("closed_terminal");
+      setPreview((prev) =>
+        prev
+          ? {
+              ...prev,
+              status: isTerminalBarathonStatus(finalStatus)
+                ? finalStatus
+                : "stopped",
+            }
+          : prev
+      );
+      wsClientRef.current?.stopPermanent("closed_terminal");
+    },
+    [abortAllSessionRequests]
+  );
 
   const lockRevokedState = useCallback(
     (message: string, targetCode?: string) => {
       if (terminalLockedRef.current) return;
+      revokedRef.current = true;
+      sessionEpochRef.current += 1;
       stateVersionRef.current += 1;
-      previewAbortRef.current?.abort();
-      previewAbortRef.current = null;
+      needsCatchupReconcileRef.current = false;
+      abortAllSessionRequests();
       if (startedReconcileTimerRef.current) {
         clearTimeout(startedReconcileTimerRef.current);
         startedReconcileTimerRef.current = null;
@@ -232,31 +268,35 @@ export default function JoinBarathonPage() {
       clearStoredSession(targetCode ?? codeRef.current);
       wsClientRef.current?.stopPermanent("revoked");
     },
-    [clearStoredSession]
+    [abortAllSessionRequests, clearStoredSession]
   );
 
   // Cleanup timers and pending requests on unmount
   useEffect(() => {
+    mountedRef.current = true;
     return () => {
+      mountedRef.current = false;
+      sessionEpochRef.current += 1;
       if (toastTimerRef.current) {
         clearTimeout(toastTimerRef.current);
       }
       if (startedReconcileTimerRef.current) {
         clearTimeout(startedReconcileTimerRef.current);
       }
-      previewAbortRef.current?.abort();
-      reconcileAbortRef.current?.abort();
+      abortAllSessionRequests();
     };
-  }, []);
+  }, [abortAllSessionRequests]);
 
   // Reset per-code state and restore guest session from localStorage on code change
   useEffect(() => {
-    previewAbortRef.current?.abort();
-    reconcileAbortRef.current?.abort();
-    inFlightReconcileRef.current = null;
+    abortAllSessionRequests();
+    sessionEpochRef.current += 1;
     stateVersionRef.current += 1;
+    needsCatchupReconcileRef.current = false;
+    hasOpenedWsOnceRef.current = false;
     roleFetchedRef.current = false;
     terminalLockedRef.current = false;
+    revokedRef.current = false;
     setTerminalLocked(false);
     setRevokedMessage(null);
     setFriendsLocations({});
@@ -298,7 +338,7 @@ export default function JoinBarathonPage() {
     } catch {
       setSession(null);
     }
-  }, [code]);
+  }, [code, abortAllSessionRequests]);
 
   // Load public barathon preview by join code (strictly guarded against late/stale responses)
   const loadPreview = useCallback(
@@ -321,40 +361,45 @@ export default function JoinBarathonPage() {
 
       try {
         if (!silent) setLoading(true);
-        const res = await fetchWithTimeout(
+        const res = await fetchJsonWithTimeout<
+          BarathonPreviewByCode & { detail?: string }
+        >(
           `${API_BASE_URL}/barathons/by-code/${encodeURIComponent(codeAtStart)}`,
           { cache: "no-store" },
           controller,
-          REST_TIMEOUT_MS
+          REST_TIMEOUT_MS,
+          { parseErrorBody: true }
         );
 
-        // Discard if code changed or terminal state locked while request was in flight
-        if (codeRef.current !== codeAtStart || terminalLockedRef.current) {
+        // Discard if unmounted, code changed, or terminal state locked while request + body were in flight
+        if (
+          !mountedRef.current ||
+          codeRef.current !== codeAtStart ||
+          terminalLockedRef.current
+        ) {
           return;
         }
 
-        if (!res.ok) {
-          const errJson = await res.json().catch(() => ({}));
+        if (!res.ok || !res.data) {
+          const detailMsg = res.data?.detail;
           if (res.status === 404) {
             throw new Error(
-              errJson.detail ||
+              detailMsg ||
                 "Ce barathon n'existe pas ou ce code d'invitation est invalide."
             );
           }
           throw new Error(
-            errJson.detail || "Impossible de charger les informations du barathon."
+            detailMsg || "Impossible de charger les informations du barathon."
           );
         }
 
-        const data = (await res.json()) as BarathonPreviewByCode;
-        if (codeRef.current !== codeAtStart) {
-          return;
-        }
+        const data = res.data as BarathonPreviewByCode;
 
         // Enforce strict per-barathon session isolation
         const currentSession = sessionRef.current;
         if (currentSession && currentSession.barathon_id !== data.id) {
           clearStoredSession(codeAtStart);
+          sessionEpochRef.current += 1;
           sessionRef.current = null;
           sessionKeyRef.current = null;
           setSession(null);
@@ -403,10 +448,15 @@ export default function JoinBarathonPage() {
         setFetchError(null);
         setLastSyncAt(Date.now());
       } catch (err: unknown) {
-        if (err instanceof Error && err.name === "AbortError") {
+        if (isAbortError(err)) {
           return;
         }
-        if (!silent && !previewRef.current && codeRef.current === codeAtStart) {
+        if (
+          mountedRef.current &&
+          !silent &&
+          !previewRef.current &&
+          codeRef.current === codeAtStart
+        ) {
           setFetchError(
             err instanceof Error
               ? err.message
@@ -417,7 +467,7 @@ export default function JoinBarathonPage() {
         if (previewAbortRef.current === controller) {
           previewAbortRef.current = null;
         }
-        if (!silent && codeRef.current === codeAtStart) {
+        if (mountedRef.current && !silent && codeRef.current === codeAtStart) {
           setLoading(false);
         }
       }
@@ -429,7 +479,7 @@ export default function JoinBarathonPage() {
     void loadPreview(false);
   }, [code, loadPreview]);
 
-  // Bounded, coalesced, version-guarded authenticated REST reconciliation
+  // Bounded, coalesced, epoch- & version-guarded authenticated REST reconciliation
   const reconcileBarathonState = useCallback(
     async (
       reason: ReconcileReason,
@@ -440,39 +490,63 @@ export default function JoinBarathonPage() {
       const codeAtStart = codeRef.current;
       const activeSession = overrideSession ?? sessionRef.current;
       const sessionKeyAtStart = makeSessionKey(activeSession);
+      const sessionEpochAtStart = sessionEpochRef.current;
       const targetBarathonId =
         overrideBarathonId ?? activeSession?.barathon_id ?? previewRef.current?.id;
 
-      if (!activeSession?.token || !sessionKeyAtStart || !targetBarathonId) {
+      if (
+        !mountedRef.current ||
+        !activeSession?.token ||
+        !sessionKeyAtStart ||
+        !targetBarathonId
+      ) {
         return "active";
+      }
+
+      const isCloseProbe = reason === "close_1000" || reason === "close_1008";
+      if (!isCloseProbe && (terminalLockedRef.current || revokedRef.current)) {
+        return terminalLockedRef.current ? "terminal" : "revoked";
       }
 
       const versionAtStart = stateVersionRef.current;
 
-      // Coalesce redundant concurrent reconciles for the same context & business version
+      // Coalesce redundant concurrent reconciles ONLY for the exact same context,
+      // session epoch, business state version, and compatible WS connection generation
+      // (never coalesce a post-reconnect catch-up onto a pre-disconnect request).
       const existing = inFlightReconcileRef.current;
+      const compatibleGen =
+        existing &&
+        (existing.connectionGen === connectionGen ||
+          (existing.connectionGen === undefined &&
+            !needsCatchupReconcileRef.current));
       if (
         existing &&
+        compatibleGen &&
         reason !== "manual" &&
-        reason !== "close_1000" &&
-        reason !== "close_1008" &&
+        reason !== "event" &&
+        !isCloseProbe &&
         existing.code === codeAtStart &&
         existing.sessionKey === sessionKeyAtStart &&
+        existing.sessionEpoch === sessionEpochAtStart &&
         existing.stateVersion === versionAtStart
       ) {
         return existing.promise;
       }
 
-      reconcileAbortRef.current?.abort();
+      abortInFlightReconcileAndRole();
       const controller = new AbortController();
       reconcileAbortRef.current = controller;
       const seq = ++reconcileSeqRef.current;
-      const isCloseProbe = reason === "close_1000" || reason === "close_1008";
+      const sessionCtx = {
+        code: codeAtStart,
+        sessionKey: sessionKeyAtStart,
+        sessionEpoch: sessionEpochAtStart,
+      };
 
       const runPromise = (async (): Promise<ReconcileOutcome> => {
         setReconciling(true);
         try {
-          const res = await fetchWithTimeout(
+          const res = await fetchJsonWithTimeout<BarathonDetail>(
             `${API_BASE_URL}/barathons/${targetBarathonId}`,
             {
               headers: {
@@ -481,15 +555,22 @@ export default function JoinBarathonPage() {
               cache: "no-store",
             },
             controller,
-            REST_TIMEOUT_MS
+            REST_TIMEOUT_MS,
+            { parseSuccessBody: true, parseErrorBody: false }
           );
 
-          // Discard if context changed (different join code or session switched)
+          // Discard if unmounted, code changed, session switched, or session epoch invalidated
           if (
+            !mountedRef.current ||
             codeRef.current !== codeAtStart ||
-            sessionKeyRef.current !== sessionKeyAtStart
+            sessionKeyRef.current !== sessionKeyAtStart ||
+            sessionEpochRef.current !== sessionEpochAtStart
           ) {
-            return "active";
+            return terminalLockedRef.current
+              ? "terminal"
+              : revokedRef.current
+              ? "revoked"
+              : "active";
           }
 
           if (res.status === 401 || res.status === 403 || res.status === 404) {
@@ -504,25 +585,18 @@ export default function JoinBarathonPage() {
             return "revoked";
           }
 
-          if (!res.ok) {
+          if (!res.ok || !res.data) {
             return "network_error";
           }
 
-          const detail = (await res.json()) as BarathonDetail;
-
-          if (
-            codeRef.current !== codeAtStart ||
-            sessionKeyRef.current !== sessionKeyAtStart
-          ) {
-            return "active";
-          }
-
+          const detail = res.data;
           const orderedStops = sortStops(
             Array.isArray(detail.stops) ? detail.stops : []
           );
 
           // Terminal status from server is monotonic & irreversible: always apply.
           if (isTerminalBarathonStatus(detail.status)) {
+            stopsRef.current = orderedStops;
             setStops(orderedStops);
             setLastSyncAt(Date.now());
             setPreview((prev) => ({
@@ -549,6 +623,11 @@ export default function JoinBarathonPage() {
             return "revoked";
           }
 
+          // Re-verify session validity after awaiting headers + JSON body
+          if (!isSessionContextValidForWrite(sessionCtx)) {
+            return "active";
+          }
+
           // Discard stale REST snapshot if a newer WS business event arrived while in flight,
           // or if a newer REST reconcile superseded it, or if WS connection generation moved on.
           if (
@@ -566,6 +645,8 @@ export default function JoinBarathonPage() {
             return "active";
           }
 
+          stopsRef.current = orderedStops;
+          needsCatchupReconcileRef.current = false;
           setStops(orderedStops);
           setLastSyncAt(Date.now());
           setPreview((prev) => {
@@ -592,10 +673,18 @@ export default function JoinBarathonPage() {
             !roleFetchedRef.current ||
             reason === "started" ||
             reason === "manual";
-          if (shouldFetchRole && !isCloseProbe) {
+          if (
+            shouldFetchRole &&
+            !isCloseProbe &&
+            isSessionContextValidForWrite(sessionCtx)
+          ) {
+            roleAbortRef.current?.abort();
+            const roleController = new AbortController();
+            roleAbortRef.current = roleController;
             try {
-              const roleController = new AbortController();
-              const roleRes = await fetchWithTimeout(
+              const roleRes = await fetchJsonWithTimeout<{
+                role?: string | null;
+              }>(
                 `${API_BASE_URL}/barathons/${targetBarathonId}/my-role`,
                 {
                   headers: {
@@ -604,24 +693,49 @@ export default function JoinBarathonPage() {
                   cache: "no-store",
                 },
                 roleController,
-                REST_TIMEOUT_MS
+                REST_TIMEOUT_MS,
+                { parseSuccessBody: true, parseErrorBody: false }
               );
+
+              // Strict post-await validation AFTER BOTH fetch() AND res.json() complete:
+              // guarantees a revoked/terminated/switched session NEVER rewrites JWT to localStorage.
               if (
-                roleRes.ok &&
-                codeRef.current === codeAtStart &&
-                sessionKeyRef.current === sessionKeyAtStart &&
-                !terminalLockedRef.current
+                roleController.signal.aborted ||
+                !isSessionContextValidForWrite(sessionCtx)
               ) {
+                return terminalLockedRef.current
+                  ? "terminal"
+                  : revokedRef.current
+                  ? "revoked"
+                  : "active";
+              }
+
+              if (
+                roleRes.status === 401 ||
+                roleRes.status === 403 ||
+                roleRes.status === 404
+              ) {
+                const msg =
+                  roleRes.status === 404
+                    ? "Ce barathon a été supprimé ou n'existe plus."
+                    : "Ta session a expiré ou tu as été retiré de ce barathon par l'organisateur.";
+                lockRevokedState(msg, codeAtStart);
+                return "revoked";
+              }
+
+              if (roleRes.ok) {
                 roleFetchedRef.current = true;
-                const roleData = (await roleRes.json()) as {
-                  role?: string | null;
-                };
-                const nextRole = roleData?.role ?? null;
-                if (nextRole !== (activeSession.assigned_role ?? null)) {
+                const nextRole = roleRes.data?.role ?? null;
+                if (
+                  nextRole !== (activeSession.assigned_role ?? null) &&
+                  isSessionContextValidForWrite(sessionCtx)
+                ) {
                   const updatedSession = sanitizeGuestSessionForStorage({
                     ...activeSession,
                     assigned_role: nextRole,
                   });
+                  sessionRef.current = updatedSession;
+                  sessionKeyRef.current = makeSessionKey(updatedSession);
                   setSession(updatedSession);
                   try {
                     localStorage.setItem(
@@ -634,23 +748,31 @@ export default function JoinBarathonPage() {
                 }
               }
             } catch {
-              // Ignore best-effort role fetch failures
+              // Ignore best-effort role fetch failures / aborts
+            } finally {
+              if (roleAbortRef.current === roleController) {
+                roleAbortRef.current = null;
+              }
             }
           }
 
           return "active";
         } catch (err: unknown) {
-          if (err instanceof Error && err.name === "AbortError") {
-            // Distinguish user/timeout abort: if this request was superseded by a newer one, return "active";
-            // if it timed out while still current, report "network_error" so backoff can proceed.
+          if (isAbortError(err)) {
+            if (terminalLockedRef.current) return "terminal";
+            if (revokedRef.current) return "revoked";
+            // Distinguish superseded abort vs timeout abort: if still current, report "network_error"
             return seq === reconcileSeqRef.current ? "network_error" : "active";
           }
           return "network_error";
         } finally {
+          if (reconcileAbortRef.current === controller) {
+            reconcileAbortRef.current = null;
+          }
           if (inFlightReconcileRef.current?.seq === seq) {
             inFlightReconcileRef.current = null;
           }
-          if (seq === reconcileSeqRef.current) {
+          if (mountedRef.current && seq === reconcileSeqRef.current) {
             setReconciling(false);
           }
         }
@@ -660,13 +782,20 @@ export default function JoinBarathonPage() {
         seq,
         code: codeAtStart,
         sessionKey: sessionKeyAtStart,
+        sessionEpoch: sessionEpochAtStart,
+        connectionGen,
         stateVersion: versionAtStart,
         promise: runPromise,
       };
 
       return runPromise;
     },
-    [lockRevokedState, lockTerminalState]
+    [
+      abortInFlightReconcileAndRole,
+      isSessionContextValidForWrite,
+      lockRevokedState,
+      lockTerminalState,
+    ]
   );
 
   // Transmit GPS coordinate over active WebSocket only
@@ -696,7 +825,8 @@ export default function JoinBarathonPage() {
       switch (msg.type) {
         case "BARATHON_STARTED": {
           stateVersionRef.current += 1;
-          reconcileAbortRef.current?.abort();
+          needsCatchupReconcileRef.current = true;
+          abortInFlightReconcileAndRole();
           previewAbortRef.current?.abort();
           setPreview((prev) =>
             prev && !isTerminalBarathonStatus(prev.status)
@@ -722,19 +852,27 @@ export default function JoinBarathonPage() {
           break;
         }
         case "BARATHON_NEXT_STEP": {
-          stateVersionRef.current += 1;
-          reconcileAbortRef.current?.abort();
           const completedId = msg.payload?.completed_stop_id;
-          const knownLocally =
-            typeof completedId === "number" &&
-            stopsRef.current.some((s) => s.id === completedId);
+          const consistentLocally =
+            !needsCatchupReconcileRef.current &&
+            isStepEventConsistentLocally(
+              stopsRef.current,
+              msg.payload,
+              previewRef.current?.status
+            );
+          stateVersionRef.current += 1;
+          abortInFlightReconcileAndRole();
           if (completedId) {
-            setStops((prev) => applyNextStepToStops(prev, completedId));
+            const nextStops = applyNextStepToStops(stopsRef.current, completedId);
+            stopsRef.current = nextStops;
+            setStops(nextStops);
             setLastSyncAt(Date.now());
           }
           showToast("Nouvelle étape en cours ! 🚀");
-          // Avoid 30-guest REST burst when WS payload already matches local stops
-          if (!knownLocally) {
+          // Catch up missed events whenever reconnect sync wasn't completed yet or local state has a gap
+          // (even if completed_stop_id already exists locally); steady-state contiguous steps stay 0-REST.
+          if (!consistentLocally) {
+            needsCatchupReconcileRef.current = true;
             void reconcileBarathonState(
               "event",
               wsClientRef.current?.getConnectionGeneration()
@@ -743,19 +881,26 @@ export default function JoinBarathonPage() {
           break;
         }
         case "BARATHON_STOP_COMPLETED": {
-          stateVersionRef.current += 1;
-          reconcileAbortRef.current?.abort();
           const completedId =
             msg.payload?.stop_id ?? msg.payload?.completed_stop_id;
-          const knownLocally =
-            typeof completedId === "number" &&
-            stopsRef.current.some((s) => s.id === completedId);
+          const consistentLocally =
+            !needsCatchupReconcileRef.current &&
+            isStepEventConsistentLocally(
+              stopsRef.current,
+              msg.payload,
+              previewRef.current?.status
+            );
+          stateVersionRef.current += 1;
+          abortInFlightReconcileAndRole();
           if (completedId) {
-            setStops((prev) => applyNextStepToStops(prev, completedId));
+            const nextStops = applyNextStepToStops(stopsRef.current, completedId);
+            stopsRef.current = nextStops;
+            setStops(nextStops);
             setLastSyncAt(Date.now());
           }
           showToast("Étape validée ! Direction la suivante 🚀");
-          if (!knownLocally) {
+          if (!consistentLocally) {
+            needsCatchupReconcileRef.current = true;
             void reconcileBarathonState(
               "event",
               wsClientRef.current?.getConnectionGeneration()
@@ -764,13 +909,23 @@ export default function JoinBarathonPage() {
           break;
         }
         case "BARATHON_STOP_REPLACED": {
+          const hadPendingCatchup = needsCatchupReconcileRef.current;
           stateVersionRef.current += 1;
-          reconcileAbortRef.current?.abort();
+          abortInFlightReconcileAndRole();
           const { new_name, old_name, stops: payloadStops } = msg.payload || {};
           if (Array.isArray(payloadStops) && payloadStops.length > 0) {
-            setStops(sortStops(payloadStops));
+            const nextStops = sortStops(payloadStops);
+            stopsRef.current = nextStops;
+            setStops(nextStops);
             setLastSyncAt(Date.now());
+            if (hadPendingCatchup) {
+              void reconcileBarathonState(
+                "event",
+                wsClientRef.current?.getConnectionGeneration()
+              );
+            }
           } else {
+            needsCatchupReconcileRef.current = true;
             void reconcileBarathonState(
               "event",
               wsClientRef.current?.getConnectionGeneration()
@@ -784,16 +939,26 @@ export default function JoinBarathonPage() {
           break;
         }
         case "BARATHON_STOP_ADDED": {
+          const hadPendingCatchup = needsCatchupReconcileRef.current;
           stateVersionRef.current += 1;
-          reconcileAbortRef.current?.abort();
+          abortInFlightReconcileAndRole();
           const { added_stop, stops: payloadStops } = msg.payload || {};
           if (Array.isArray(payloadStops) && payloadStops.length > 0) {
-            setStops(sortStops(payloadStops));
+            const nextStops = sortStops(payloadStops);
+            stopsRef.current = nextStops;
+            setStops(nextStops);
             setPreview((prev) =>
-              prev ? { ...prev, stops_count: payloadStops.length } : prev
+              prev ? { ...prev, stops_count: nextStops.length } : prev
             );
             setLastSyncAt(Date.now());
+            if (hadPendingCatchup) {
+              void reconcileBarathonState(
+                "event",
+                wsClientRef.current?.getConnectionGeneration()
+              );
+            }
           } else {
+            needsCatchupReconcileRef.current = true;
             void reconcileBarathonState(
               "event",
               wsClientRef.current?.getConnectionGeneration()
@@ -891,7 +1056,12 @@ export default function JoinBarathonPage() {
           break;
       }
     },
-    [lockTerminalState, reconcileBarathonState, showToast]
+    [
+      abortInFlightReconcileAndRole,
+      lockTerminalState,
+      reconcileBarathonState,
+      showToast,
+    ]
   );
 
   // Synchronous close hook: cuts GPS, drops "En direct", and invalidates revoked JWT
@@ -906,7 +1076,10 @@ export default function JoinBarathonPage() {
         lockRevokedState(
           "Ta session a expiré ou tu as été retiré de ce barathon par l'organisateur."
         );
+        return;
       }
+      // Abnormal drop: require a guaranteed full REST catch-up upon reconnection
+      needsCatchupReconcileRef.current = true;
     },
     [lockRevokedState, lockTerminalState]
   );
@@ -941,14 +1114,24 @@ export default function JoinBarathonPage() {
         setWsStatus(nextStatus);
         if (nextStatus === "closed_terminal") {
           terminalLockedRef.current = true;
+          revokedRef.current = false;
           setTerminalLocked(true);
           setRevokedMessage(null);
           setFriendsLocations({});
         } else if (nextStatus === "revoked") {
+          revokedRef.current = true;
           setFriendsLocations({});
+        } else if (nextStatus === "offline" || nextStatus === "reconnecting") {
+          needsCatchupReconcileRef.current = true;
         }
       },
       onOpen: () => {
+        if (hasOpenedWsOnceRef.current) {
+          // Every reconnect must complete a post-subscribe catch-up even if a pre-handshake REST succeeded
+          needsCatchupReconcileRef.current = true;
+        } else {
+          hasOpenedWsOnceRef.current = true;
+        }
         // Clear stale pins immediately on reconnect; server sends fresh snapshot only if non-empty
         setFriendsLocations({});
       },
@@ -1000,19 +1183,33 @@ export default function JoinBarathonPage() {
     reconcileBarathonState,
   ]);
 
-  // Defensive client-side freshness ticker & stale friend pin cleanup (real 60s TTL)
+  // Defensive client-side freshness ticker AND exact-deadline stale friend pruning
+  // (guarantees conservative 60s TTL expiry right on schedule, never lagging up to 10s).
   const friendCount = Object.keys(friendsLocations).length;
   useEffect(() => {
     if (friendCount === 0) return;
 
-    const timer = setInterval(() => {
+    const ticker = setInterval(() => {
       const now = Date.now();
       setNowMs(now);
       setFriendsLocations((prev) => pruneStaleFriendLocations(prev, now));
     }, FRESHNESS_TICK_INTERVAL_MS);
 
-    return () => clearInterval(timer);
+    return () => clearInterval(ticker);
   }, [friendCount]);
+
+  useEffect(() => {
+    const nextDelayMs = getNextFriendExpiryDelayMs(friendsLocations, Date.now());
+    if (nextDelayMs === null) return;
+
+    const expiryTimer = setTimeout(() => {
+      const now = Date.now();
+      setNowMs(now);
+      setFriendsLocations((prev) => pruneStaleFriendLocations(prev, now));
+    }, nextDelayMs + 10);
+
+    return () => clearTimeout(expiryTimer);
+  }, [friendsLocations]);
 
   // Handle guest join submission
   async function handleJoinSubmit(e: React.FormEvent) {
@@ -1024,13 +1221,20 @@ export default function JoinBarathonPage() {
     }
 
     const codeAtStart = codeRef.current;
+    joinAbortRef.current?.abort();
     const controller = new AbortController();
+    joinAbortRef.current = controller;
 
     try {
       setJoining(true);
       setJoinError(null);
 
-      const res = await fetchWithTimeout(
+      const res = await fetchJsonWithTimeout<{
+        detail?: string;
+        access_token?: string;
+        user?: { id: number; username: string };
+        barathon?: { id: number; name: string; status?: string; stops?: BarathonStop[] };
+      }>(
         `${API_BASE_URL}/barathons/join-guest`,
         {
           method: "POST",
@@ -1041,11 +1245,20 @@ export default function JoinBarathonPage() {
           }),
         },
         controller,
-        REST_TIMEOUT_MS
+        REST_TIMEOUT_MS,
+        { parseSuccessBody: true, parseErrorBody: true }
       );
 
+      if (
+        !mountedRef.current ||
+        controller.signal.aborted ||
+        codeRef.current !== codeAtStart
+      ) {
+        return;
+      }
+
       if (!res.ok) {
-        const errJson = await res.json().catch(() => ({}));
+        const errDetail = res.data?.detail;
         const errCode = res.headers?.get?.("X-Error-Code");
         if (res.status === 409 || errCode === "GUEST_USERNAME_TAKEN") {
           throw new Error(
@@ -1057,21 +1270,29 @@ export default function JoinBarathonPage() {
         }
         if (res.status === 400) {
           throw new Error(
-            errJson.detail || "Impossible de rejoindre ce barathon."
+            errDetail || "Impossible de rejoindre ce barathon."
           );
         }
         throw new Error(
-          errJson.detail || "Impossible de rejoindre ce barathon pour le moment."
+          errDetail || "Impossible de rejoindre ce barathon pour le moment."
         );
       }
 
-      const joinData = await res.json();
-      if (codeRef.current !== codeAtStart) return;
+      const joinData = res.data;
+      if (
+        !joinData?.access_token ||
+        !joinData?.user ||
+        !joinData?.barathon
+      ) {
+        throw new Error("Réponse invalide du serveur.");
+      }
 
       // Abort any older public preview request now that we are authenticated
       previewAbortRef.current?.abort();
       previewAbortRef.current = null;
+      sessionEpochRef.current += 1;
       stateVersionRef.current += 1;
+      needsCatchupReconcileRef.current = false;
       roleFetchedRef.current = false;
 
       const newSession = sanitizeGuestSessionForStorage({
@@ -1095,12 +1316,14 @@ export default function JoinBarathonPage() {
       const initialStops = sortStops(
         Array.isArray(joinData.barathon?.stops) ? joinData.barathon.stops : []
       );
+      stopsRef.current = initialStops;
       sessionRef.current = newSession;
       sessionKeyRef.current = makeSessionKey(newSession);
+      revokedRef.current = false;
+      terminalLockedRef.current = false;
       setStops(initialStops);
       setRevokedMessage(null);
       setTerminalLocked(false);
-      terminalLockedRef.current = false;
       setSession(newSession);
       setLastSyncAt(Date.now());
       if (joinData.barathon?.status) {
@@ -1108,7 +1331,7 @@ export default function JoinBarathonPage() {
           prev
             ? {
                 ...prev,
-                status: joinData.barathon.status,
+                status: joinData.barathon!.status!,
                 stops_count: initialStops.length || prev.stops_count,
                 participants_count: prev.participants_count + 1,
               }
@@ -1117,21 +1340,38 @@ export default function JoinBarathonPage() {
       }
       showToast(`Bienvenue dans le barathon, ${newSession.username} ! 🍻`);
     } catch (err: unknown) {
-      setJoinError(
-        err instanceof Error
-          ? err.message
-          : "Erreur de connexion. Vérifie ton réseau et réessaie."
-      );
+      if (isAbortError(err) && !mountedRef.current) {
+        return;
+      }
+      if (mountedRef.current && codeRef.current === codeAtStart) {
+        setJoinError(
+          isAbortError(err)
+            ? "Le serveur met trop de temps à répondre. Vérifie ta connexion et réessaie."
+            : err instanceof Error
+            ? err.message
+            : "Erreur de connexion. Vérifie ton réseau et réessaie."
+        );
+      }
     } finally {
-      setJoining(false);
+      if (joinAbortRef.current === controller) {
+        joinAbortRef.current = null;
+      }
+      if (mountedRef.current) {
+        setJoining(false);
+      }
     }
   }
 
   function handleResetRevokedSession() {
+    abortAllSessionRequests();
     clearStoredSession(code);
+    sessionEpochRef.current += 1;
     stateVersionRef.current += 1;
+    needsCatchupReconcileRef.current = false;
+    hasOpenedWsOnceRef.current = false;
     roleFetchedRef.current = false;
     terminalLockedRef.current = false;
+    revokedRef.current = false;
     setTerminalLocked(false);
     setRevokedMessage(null);
     sessionRef.current = null;

@@ -67,6 +67,7 @@ export default function GuestBarathonMap({
   const containerRef = useRef<HTMLDivElement | null>(null);
   const leafletRef = useRef<typeof import("leaflet") | null>(null);
   const mapRef = useRef<import("leaflet").Map | null>(null);
+  const tileLayerRef = useRef<import("leaflet").TileLayer | null>(null);
   const routeLayerRef = useRef<import("leaflet").LayerGroup | null>(null);
   const friendsLayerRef = useRef<import("leaflet").LayerGroup | null>(null);
   const selfLayerRef = useRef<import("leaflet").LayerGroup | null>(null);
@@ -161,10 +162,12 @@ export default function GuestBarathonMap({
               );
             });
             fallbackTiles.addTo(mapInstance);
+            tileLayerRef.current = fallbackTiles;
           }
         });
 
         primaryTiles.addTo(mapInstance);
+        tileLayerRef.current = primaryTiles;
 
         routeLayerRef.current = L.layerGroup().addTo(mapInstance);
         friendsLayerRef.current = L.layerGroup().addTo(mapInstance);
@@ -194,6 +197,7 @@ export default function GuestBarathonMap({
         mapInstance.remove();
       }
       mapRef.current = null;
+      tileLayerRef.current = null;
       routeLayerRef.current = null;
       friendsLayerRef.current = null;
       selfLayerRef.current = null;
@@ -216,6 +220,9 @@ export default function GuestBarathonMap({
       [routeBounds.maxLat, routeBounds.maxLng]
     );
     map.setMaxBounds(maxLatLngBounds);
+    if (tileLayerRef.current?.options) {
+      tileLayerRef.current.options.bounds = maxLatLngBounds;
+    }
 
     layer.clearLayers();
 
@@ -341,8 +348,9 @@ export default function GuestBarathonMap({
       L.marker([friend.latitude, friend.longitude], {
         icon,
         zIndexOffset: 700,
+        autoPanOnFocus: false,
       })
-        .bindPopup(popupHtml)
+        .bindPopup(popupHtml, { autoPan: false, keepInView: false })
         .addTo(layer);
     }
   }, [mapReady, friendsList, nowMs]);
@@ -369,6 +377,7 @@ export default function GuestBarathonMap({
         fillColor: "#10b981",
         fillOpacity: 0.14,
         weight: 1,
+        interactive: false,
       }).addTo(layer);
     }
 
@@ -382,9 +391,11 @@ export default function GuestBarathonMap({
     L.marker([localPosition.latitude, localPosition.longitude], {
       icon: selfIcon,
       zIndexOffset: 900,
+      autoPanOnFocus: false,
     })
       .bindPopup(
-        `<div style="font-family:system-ui,-apple-system,sans-serif;color:#0f172a;font-size:12px;font-weight:700;">Ta position (affichage local uniquement)</div>`
+        `<div style="font-family:system-ui,-apple-system,sans-serif;color:#0f172a;font-size:12px;font-weight:700;">Ta position (affichage local uniquement)</div>`,
+        { autoPan: false, keepInView: false }
       )
       .addTo(layer);
   }, [mapReady, localPosition]);

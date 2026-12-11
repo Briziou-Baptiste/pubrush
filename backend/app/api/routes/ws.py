@@ -1,5 +1,6 @@
 from datetime import datetime, timezone
 import logging
+import time
 from fastapi import APIRouter, WebSocket
 from fastapi.websockets import WebSocketDisconnect
 from app.websocket.auth import authenticate_websocket
@@ -88,6 +89,7 @@ async def ws_barathon(websocket: WebSocket, barathon_id: int):
                     except (ValueError, TypeError):
                         continue
 
+                    recorded_at = time.time()
                     loc_payload = {
                         "user_id": user.id,
                         "username": user.username,
@@ -95,9 +97,13 @@ async def ws_barathon(websocket: WebSocket, barathon_id: int):
                         "longitude": flng,
                         "is_guest": getattr(user, "is_guest", False),
                         "age_seconds": 0.0,
-                        "updated_at": datetime.now(timezone.utc).isoformat(),
+                        "updated_at": datetime.fromtimestamp(
+                            recorded_at, tz=timezone.utc
+                        ).isoformat(),
                     }
-                    ws_manager.set_user_location(barathon_id, user.id, loc_payload)
+                    ws_manager.set_user_location(
+                        barathon_id, user.id, loc_payload, recorded_at=recorded_at
+                    )
                     event = {
                         "type": "FRIEND_LOCATION_UPDATE",
                         "barathon_id": barathon_id,

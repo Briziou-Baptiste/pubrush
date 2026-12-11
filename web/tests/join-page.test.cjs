@@ -288,12 +288,12 @@ test('types helpers enforce RGPD sanitization, coordinate validation, throttling
   // Invalid coordinates rejected
   assert.equal(types.shouldTransmitLocation(null, { latitude: 95, longitude: 1.4 }, t0), false);
 
-  // Snapshot real age preservation (never extends aging point TTL)
+  // Snapshot real age preservation + conservative safety margin (never extends aging point TTL)
   const agedReceivedAt = types.computeFriendReceivedAt(
     { user_id: 7, username: 'Old', latitude: 43.6, longitude: 1.4, age_seconds: 50 },
     t0
   );
-  assert.equal(agedReceivedAt, t0 - 50_000);
+  assert.equal(agedReceivedAt, t0 - 50_000 - types.GPS_EXPIRATION_SAFETY_MARGIN_MS);
   // Point with age_seconds >= 60 is rejected immediately
   assert.equal(
     types.computeFriendReceivedAt(
@@ -1723,6 +1723,917 @@ test('[Codex P2] Burst of 20 noisy GPS callbacks respects 5s strict cap, and 30 
     `30 guests on 1 shared IP must stay well under Traefik 100 req/min (got ${totalRestPerMinute})`
   );
   assert.ok(totalRestPerMinute <= 40, `Expected <= 40 req/min steady-state, got ${totalRestPerMinute}`);
+});
+
+// ============================================================================
+// 5. CODEX C2 BEHAVIORAL REGRESSION SUITE (5 RESIDUAL BLOCKERS)
+// ============================================================================
+
+test('[Codex C2 P1 #1] Revocation aborts in-flight /my-role AND blocks localStorage JWT rewrite after pending res.json()', async (t) => {
+  // Subcase A: /my-role fetch() still in flight when WS 1008 revocation arrives
+  let roleFetchSignal = null;
+  let resolveRoleFetch = null;
+
+  const savedA = JSON.stringify({
+    token: 'synthetic-jwt-c2-revoke-a',
+    user_id: 61,
+    username: 'RevokeRoleA',
+    barathon_id: 101,
+    barathon_name: 'Barathon Role A',
+  });
+
+  const envA = setupJoinPageEnv({
+    code: 'ROLEA1',
+    initialStorage: { pubrush_guest_ROLEA1: savedA },
+    fetchHandler: async (url, init = {}) => {
+      if (url.endsWith('/by-code/ROLEA1')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            id: 101,
+            name: 'Barathon Role A',
+            join_code: 'ROLEA1',
+            creator_username: 'Orga',
+            status: 'started',
+            stops_count: 1,
+            participants_count: 2,
+          }),
+        };
+      }
+      if (url.endsWith('/barathons/101')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            id: 101,
+            name: 'Barathon Role A',
+            status: 'started',
+            stops: [
+              { id: 1, name: 'Bar 1', latitude: 43.601, longitude: 1.441, stop_order: 1, is_completed: false },
+            ],
+          }),
+        };
+      }
+      if (url.endsWith('/barathons/101/my-role')) {
+        roleFetchSignal = init.signal;
+        return new Promise((resolve) => {
+          resolveRoleFetch = () =>
+            resolve({
+              ok: true,
+              status: 200,
+              json: async () => ({ role: 'Capitaine' }),
+            });
+        });
+      }
+      throw new Error(`Unexpected URL ${url}`);
+    },
+  });
+
+  const containerA = document.createElement('div');
+  document.body.appendChild(containerA);
+  const rootA = createRoot(containerA);
+  t.after(async () => {
+    await flush(() => rootA.unmount());
+    document.body.removeChild(containerA);
+    envA.restoreConsole();
+  });
+
+  await flush(() => rootA.render(React.createElement(envA.Page)));
+  await flush(() => envA.sockets[0].open());
+  assert.ok(roleFetchSignal, '/my-role fetch should be in flight');
+  assert.equal(roleFetchSignal.aborted, false);
+
+  // WS 1008 revocation arrives while /my-role fetch is still pending
+  await flush(() => envA.sockets[0].simulateServerClose(1008, 'Removed'));
+  assert.equal(roleFetchSignal.aborted, true, 'In-flight /my-role AbortController MUST be aborted on revocation');
+  assert.equal(envA.storage.getItem('pubrush_guest_ROLEA1'), null, 'Revoked JWT must be removed immediately');
+
+  // Even if the underlying fetch resolves anyway after abort, revoked JWT must NOT be re-persisted
+  await flush(() => resolveRoleFetch());
+  assert.equal(envA.storage.getItem('pubrush_guest_ROLEA1'), null, 'Late /my-role response must NEVER re-persist revoked JWT');
+  assert.doesNotMatch(containerA.textContent, /Capitaine/);
+
+  // Subcase B: /my-role headers already resolved ok:true, and res.json() settles AFTER WS 1008 revocation
+  let resolveRoleJson = null;
+  const savedB = JSON.stringify({
+    token: 'synthetic-jwt-c2-revoke-b',
+    user_id: 62,
+    username: 'RevokeRoleB',
+    barathon_id: 102,
+    barathon_name: 'Barathon Role B',
+  });
+
+  const envB = setupJoinPageEnv({
+    code: 'ROLEB2',
+    initialStorage: { pubrush_guest_ROLEB2: savedB },
+    fetchHandler: async (url) => {
+      if (url.endsWith('/by-code/ROLEB2')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            id: 102,
+            name: 'Barathon Role B',
+            join_code: 'ROLEB2',
+            creator_username: 'Orga',
+            status: 'started',
+            stops_count: 1,
+            participants_count: 2,
+          }),
+        };
+      }
+      if (url.endsWith('/barathons/102')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            id: 102,
+            name: 'Barathon Role B',
+            status: 'started',
+            stops: [
+              { id: 1, name: 'Bar 1', latitude: 43.601, longitude: 1.441, stop_order: 1, is_completed: false },
+            ],
+          }),
+        };
+      }
+      if (url.endsWith('/barathons/102/my-role')) {
+        return {
+          ok: true,
+          status: 200,
+          json: () =>
+            new Promise((resolve) => {
+              resolveRoleJson = () => resolve({ role: 'MaitreDuJeu' });
+            }),
+        };
+      }
+      throw new Error(`Unexpected URL ${url}`);
+    },
+  });
+
+  const containerB = document.createElement('div');
+  document.body.appendChild(containerB);
+  const rootB = createRoot(containerB);
+  t.after(async () => {
+    await flush(() => rootB.unmount());
+    document.body.removeChild(containerB);
+    envB.restoreConsole();
+  });
+
+  await flush(() => rootB.render(React.createElement(envB.Page)));
+  await flush(() => envB.sockets[0].open());
+  assert.ok(resolveRoleJson, '/my-role res.json() should be pending');
+
+  // Revocation happens AFTER headers arrived and WHILE res.json() is still pending
+  await flush(() => envB.sockets[0].simulateServerClose(1008, 'Removed'));
+  assert.equal(envB.storage.getItem('pubrush_guest_ROLEB2'), null);
+
+  // Now pending res.json() finishes -> session validity MUST be re-checked before ANY write!
+  await flush(() => resolveRoleJson());
+  assert.equal(
+    envB.storage.getItem('pubrush_guest_ROLEB2'),
+    null,
+    'Completing /my-role res.json() after revocation MUST NOT rewrite JWT into localStorage'
+  );
+  assert.match(containerB.textContent, /Accès interrompu/);
+  assert.doesNotMatch(containerB.textContent, /MaitreDuJeu/);
+});
+
+test('[Codex C2 P1 #2] Reconnect catches up missed events even when BARATHON_NEXT_STEP targets an already-known local stop ID', async (t) => {
+  let detailCalls = 0;
+  let resolveReconnectOpenDetail = null;
+  let phase = 'initial';
+
+  const savedSession = JSON.stringify({
+    token: 'synthetic-jwt-c2-sync',
+    user_id: 63,
+    username: 'SyncGuest',
+    barathon_id: 103,
+    barathon_name: 'Barathon Sync',
+  });
+
+  const env = setupJoinPageEnv({
+    code: 'SYNC03',
+    initialStorage: { pubrush_guest_SYNC03: savedSession },
+    fetchHandler: async (url) => {
+      if (url.endsWith('/by-code/SYNC03')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            id: 103,
+            name: 'Barathon Sync',
+            join_code: 'SYNC03',
+            creator_username: 'Orga',
+            status: 'started',
+            stops_count: 3,
+            participants_count: 3,
+          }),
+        };
+      }
+      if (url.endsWith('/barathons/103')) {
+        detailCalls += 1;
+        if (phase === 'initial') {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              id: 103,
+              name: 'Barathon Sync',
+              status: 'started',
+              stops: [
+                { id: 1, name: 'Bar Un', latitude: 43.601, longitude: 1.441, stop_order: 1, is_completed: false },
+                { id: 2, name: 'Bar Deux', latitude: 43.602, longitude: 1.442, stop_order: 2, is_completed: false },
+                { id: 3, name: 'Bar Trois Initial', latitude: 43.603, longitude: 1.443, stop_order: 3, is_completed: false },
+              ],
+            }),
+          };
+        }
+        if (phase === 'offline_drop') {
+          // Simulate brief network failure right when socket dropped
+          throw new Error('Network down');
+        }
+        if (phase === 'reconnecting') {
+          // Reconnect "open" GET stays in flight while a live BARATHON_NEXT_STEP arrives
+          phase = 'post_step';
+          return new Promise((resolve) => {
+            resolveReconnectOpenDetail = () =>
+              resolve({
+                ok: true,
+                status: 200,
+                json: async () => ({
+                  id: 103,
+                  name: 'Barathon Sync',
+                  status: 'started',
+                  stops: [
+                    { id: 1, name: 'Bar Un', latitude: 43.601, longitude: 1.441, stop_order: 1, is_completed: true },
+                    { id: 2, name: 'Bar Deux', latitude: 43.602, longitude: 1.442, stop_order: 2, is_completed: false },
+                    { id: 3, name: 'Bar Trois Remplacé Offline', latitude: 43.603, longitude: 1.443, stop_order: 3, is_completed: false },
+                  ],
+                }),
+              });
+          });
+        }
+        // Post-event authoritative server state (includes missed stop 1 completion + missed stop 3 rename + live stop 2 completion)
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            id: 103,
+            name: 'Barathon Sync',
+            status: 'started',
+            stops: [
+              { id: 1, name: 'Bar Un', latitude: 43.601, longitude: 1.441, stop_order: 1, is_completed: true },
+              { id: 2, name: 'Bar Deux', latitude: 43.602, longitude: 1.442, stop_order: 2, is_completed: true },
+              { id: 3, name: 'Bar Trois Remplacé Offline', latitude: 43.603, longitude: 1.443, stop_order: 3, is_completed: false },
+            ],
+          }),
+        };
+      }
+      if (url.endsWith('/my-role')) {
+        return { ok: true, status: 200, json: async () => ({ role: null }) };
+      }
+      throw new Error(`Unexpected URL ${url}`);
+    },
+  });
+
+  const container = document.createElement('div');
+  document.body.appendChild(container);
+  const root = createRoot(container);
+  t.after(async () => {
+    await flush(() => root.unmount());
+    document.body.removeChild(container);
+    env.restoreConsole();
+  });
+
+  await flush(() => root.render(React.createElement(env.Page)));
+  await flush(() => env.sockets[0].open());
+  assert.match(container.textContent, /Bar Un/);
+  assert.match(container.textContent, /Bar Trois Initial/);
+
+  // 1. Network drops (1006); while offline, stop 1 was completed AND stop 3 was renamed.
+  //    First recovery reconcile hits a brief transient 503 so wsClient opens socket #1;
+  //    then socket #1 opens and starts its "open" catch-up reconcile (kept in flight).
+  phase = 'offline_drop';
+  await flush(() => env.sockets[0].simulateServerClose(1006, 'Drop'));
+  await flush(() => {
+    global.window.dispatchEvent({ type: 'online' });
+  });
+  const latestSocket = env.sockets[env.sockets.length - 1];
+  assert.ok(latestSocket !== env.sockets[0], 'Client should open a reconnected socket');
+
+  phase = 'reconnecting';
+  await flush(() => latestSocket.open());
+
+  // 2. WHILE the reconnect catch-up GET is still in flight, WS delivers BARATHON_NEXT_STEP
+  //    for stop ID 2 — which ALREADY EXISTS locally!
+  const detailCallsBeforeWsStep = detailCalls;
+  await flush(() =>
+    latestSocket.receive({
+      type: 'BARATHON_NEXT_STEP',
+      payload: {
+        completed_stop_id: 2,
+        next_stop_id: 3,
+        next_stop_index: 2,
+      },
+    })
+  );
+
+  // Even if the superseded in-flight reconnect GET resolves now, it must NOT stall or overwrite catch-up
+  if (resolveReconnectOpenDetail) {
+    await flush(() => resolveReconnectOpenDetail());
+  }
+
+  // A follow-up catch-up REST reconcile MUST have run and reconciled ALL missed events!
+  assert.ok(
+    detailCalls > detailCallsBeforeWsStep,
+    'Reconnect catch-up MUST re-run when interrupted by BARATHON_NEXT_STEP even for a locally known stop ID'
+  );
+  assert.match(container.textContent, /Bar Trois Remplacé Offline/);
+  assert.match(container.textContent, /2 \/ 3 validés/);
+  assert.match(container.textContent, /Étape 3 sur 3.*Bar Trois Remplacé Offline/s);
+
+  // 3. Steady-state contiguous BARATHON_NEXT_STEP after full sync MUST still incur 0 extra REST requests
+  const detailCallsAfterSync = detailCalls;
+  await flush(() =>
+    latestSocket.receive({
+      type: 'BARATHON_NEXT_STEP',
+      payload: {
+        completed_stop_id: 3,
+        next_stop_id: null,
+        next_stop_index: 3,
+      },
+    })
+  );
+  assert.equal(
+    detailCalls,
+    detailCallsAfterSync,
+    'Contiguous steady-state BARATHON_NEXT_STEP after sync must still avoid REST bursts'
+  );
+});
+
+test('[Codex C2 P1 #3] Real Leaflet engine: GPS marker focus and popup open never pan map or alter tile selection', async (t) => {
+  class LeafletDomElement {
+    constructor(tag, doc) {
+      this.nodeType = tag === '#document-fragment' ? 11 : 1;
+      this.tagName = tag.toUpperCase();
+      this.nodeName = this.tagName;
+      this.ownerDocument = doc;
+      this.parentNode = null;
+      this.childNodes = [];
+      this.attributes = {};
+      this.listeners = new Map();
+      this._className = '';
+      this._innerHTML = '';
+      this._src = '';
+      this.style = {
+        cssText: '',
+        transform: '',
+        setProperty(k, v) { this[k] = v; },
+        removeProperty(k) { delete this[k]; },
+      };
+      this.clientWidth = 400;
+      this.clientHeight = 400;
+      this.offsetWidth = 180;
+      this.offsetHeight = 90;
+      this.offsetLeft = 0;
+      this.offsetTop = 0;
+      this.scrollLeft = 0;
+      this.scrollTop = 0;
+    }
+    get className() { return this._className; }
+    set className(v) { this._className = String(v); }
+    get innerHTML() { return this._innerHTML; }
+    set innerHTML(v) { this._innerHTML = String(v); }
+    get src() { return this._src; }
+    set src(v) {
+      this._src = String(v);
+      if (this.tagName === 'IMG' && this.ownerDocument._onImgSrc) {
+        this.ownerDocument._onImgSrc(this._src);
+      }
+    }
+    get children() { return this.childNodes.filter((c) => c.nodeType === 1); }
+    get firstChild() { return this.childNodes[0] || null; }
+    get lastChild() { return this.childNodes[this.childNodes.length - 1] || null; }
+    get nextSibling() {
+      return this.parentNode?.childNodes[this.parentNode.childNodes.indexOf(this) + 1] || null;
+    }
+    appendChild(node) {
+      if (node.nodeType === 11) {
+        for (const ch of [...node.childNodes]) this.appendChild(ch);
+        return node;
+      }
+      if (node.parentNode) node.parentNode.removeChild(node);
+      this.childNodes.push(node);
+      node.parentNode = this;
+      return node;
+    }
+    insertBefore(node, ref) {
+      if (!ref) return this.appendChild(node);
+      if (node.parentNode) node.parentNode.removeChild(node);
+      const idx = this.childNodes.indexOf(ref);
+      if (idx < 0) return this.appendChild(node);
+      this.childNodes.splice(idx, 0, node);
+      node.parentNode = this;
+      return node;
+    }
+    removeChild(node) {
+      const idx = this.childNodes.indexOf(node);
+      if (idx >= 0) this.childNodes.splice(idx, 1);
+      node.parentNode = null;
+      return node;
+    }
+    remove() { this.parentNode?.removeChild(this); }
+    setAttribute(k, v) {
+      this.attributes[k] = String(v);
+      if (k === 'class') this._className = String(v);
+    }
+    getAttribute(k) { return this.attributes[k] ?? null; }
+    removeAttribute(k) { delete this.attributes[k]; }
+    addEventListener(type, fn) {
+      if (!this.listeners.has(type)) this.listeners.set(type, new Set());
+      this.listeners.get(type).add(fn);
+    }
+    removeEventListener(type, fn) { this.listeners.get(type)?.delete(fn); }
+    dispatchEvent(ev) {
+      ev.target = ev.target || this;
+      ev.currentTarget = this;
+      for (const fn of [...(this.listeners.get(ev.type) || [])]) fn.call(this, ev);
+      return true;
+    }
+    focus() {
+      this.ownerDocument.activeElement = this;
+      this.dispatchEvent({ type: 'focus', preventDefault() {}, stopPropagation() {} });
+    }
+    blur() {
+      this.dispatchEvent({ type: 'blur', preventDefault() {}, stopPropagation() {} });
+    }
+    getBoundingClientRect() {
+      return {
+        left: 0,
+        top: 0,
+        right: this.clientWidth,
+        bottom: this.clientHeight,
+        width: this.clientWidth,
+        height: this.clientHeight,
+      };
+    }
+    contains(n) { return n === this || this.childNodes.some((c) => c.contains && c.contains(n)); }
+    cloneNode() { return new LeafletDomElement(this.tagName, this.ownerDocument); }
+    get textContent() {
+      return this.nodeType === 3 ? this.nodeValue : this.childNodes.map((c) => c.textContent).join('');
+    }
+    set textContent(text) {
+      if (this.nodeType === 3) { this.nodeValue = String(text); return; }
+      this.childNodes.forEach((c) => { c.parentNode = null; });
+      this.childNodes = [];
+      if (text) this.appendChild(this.ownerDocument.createTextNode(String(text)));
+    }
+    getRootNode() { let n = this; while (n.parentNode) n = n.parentNode; return n; }
+  }
+
+  const prevNavDescriptor = Object.getOwnPropertyDescriptor(global, 'navigator');
+  const prevGlobals = {
+    window: global.window,
+    document: global.document,
+    HTMLElement: global.HTMLElement,
+    Element: global.Element,
+    SVGElement: global.SVGElement,
+    Node: global.Node,
+    getComputedStyle: global.getComputedStyle,
+    requestAnimationFrame: global.requestAnimationFrame,
+    cancelAnimationFrame: global.cancelAnimationFrame,
+  };
+
+  function runRealLeafletScenario({ localPosition, friendsLocations, interactWithGpsMarkers }) {
+    const requestedTiles = new Set();
+    const createdMaps = [];
+    const createdMarkers = [];
+
+    const doc = new LeafletDomElement('#document', null);
+    doc.ownerDocument = doc;
+    doc._onImgSrc = (url) => {
+      if (url.includes('cartocdn') || url.includes('openstreetmap')) {
+        requestedTiles.add(url);
+      }
+    };
+    doc.createElement = (tag) => new LeafletDomElement(tag, doc);
+    doc.createElementNS = (_, tag) => {
+      const el = new LeafletDomElement(tag, doc);
+      if (tag.toLowerCase() === 'svg') {
+        el.createSVGRect = () => ({});
+      }
+      return el;
+    };
+    doc.createDocumentFragment = () => new LeafletDomElement('#document-fragment', doc);
+    doc.createTextNode = (text) => {
+      const n = new LeafletDomElement('#text', doc);
+      n.nodeType = 3;
+      n.nodeValue = String(text);
+      return n;
+    };
+    doc.documentElement = new LeafletDomElement('html', doc);
+    doc.body = new LeafletDomElement('body', doc);
+    doc.documentElement.appendChild(doc.body);
+    doc.activeElement = doc.body;
+
+    const win = {
+      document: doc,
+      Node: LeafletDomElement,
+      HTMLElement: LeafletDomElement,
+      HTMLIFrameElement: class {},
+      navigator: { userAgent: 'Mozilla/5.0', platform: 'MacIntel', maxTouchPoints: 0 },
+      devicePixelRatio: 1,
+      screen: {},
+      location: { protocol: 'https:' },
+      addEventListener() {},
+      removeEventListener() {},
+      getSelection: () => null,
+      getComputedStyle: () => ({ position: 'relative', marginBottom: '0px', getPropertyValue: () => '' }),
+      requestAnimationFrame: (cb) => setTimeout(cb, 0),
+      cancelAnimationFrame: (id) => clearTimeout(id),
+    };
+    doc.defaultView = win;
+
+    global.window = win;
+    global.document = doc;
+    Object.defineProperty(global, 'navigator', {
+      configurable: true,
+      value: win.navigator,
+    });
+    global.HTMLElement = LeafletDomElement;
+    global.Element = LeafletDomElement;
+    global.SVGElement = LeafletDomElement;
+    global.Node = LeafletDomElement;
+    global.getComputedStyle = win.getComputedStyle;
+    global.requestAnimationFrame = win.requestAnimationFrame;
+    global.cancelAnimationFrame = win.cancelAnimationFrame;
+
+    const leafletPath = require.resolve('../node_modules/leaflet');
+    delete require.cache[leafletPath];
+    const realLeaflet = require(leafletPath);
+
+    const realLeafletProxy = new Proxy(realLeaflet, {
+      get(target, prop) {
+        if (prop === 'map') {
+          return function (...args) {
+            const m = target.map(...args);
+            createdMaps.push(m);
+            return m;
+          };
+        }
+        if (prop === 'marker') {
+          return function (...args) {
+            const mk = target.marker(...args);
+            createdMarkers.push(mk);
+            return mk;
+          };
+        }
+        return target[prop];
+      },
+    });
+
+    const mapMod = loadTsModule(
+      path.join(WEB_SRC, 'components/barathon/GuestBarathonMap.tsx'),
+      {
+        leaflet: realLeafletProxy,
+        'leaflet/dist/leaflet.css': {},
+        'lucide-react': new Proxy({}, { get: () => () => null }),
+      }
+    );
+
+    const stops = [
+      { id: 1, name: 'Bar Nord', latitude: 43.610, longitude: 1.435, stop_order: 1, is_completed: false },
+      { id: 2, name: 'Bar Sud', latitude: 43.596, longitude: 1.452, stop_order: 2, is_completed: false },
+    ];
+
+    return (async () => {
+      const container = doc.createElement('div');
+      doc.body.appendChild(container);
+      const root = createRoot(container);
+      try {
+        await flush(() =>
+          root.render(
+            React.createElement(mapMod.default, {
+              stops,
+              currentStopId: 1,
+              friendsLocations,
+              localPosition,
+            })
+          )
+        );
+        // Wait past the component's initial 120ms invalidateSize() timer before measuring GPS interactions
+        await new Promise((r) => setTimeout(r, 170));
+
+        assert.equal(createdMaps.length, 1, 'Real Leaflet map must be initialized');
+        const map = createdMaps[0];
+        map.setView([43.610, 1.435], 16, { animate: false });
+        await new Promise((r) => setTimeout(r, 20));
+
+        const centerBeforeGpsInteraction = map.getCenter();
+        const tilesBeforeGpsInteraction = [...requestedTiles].sort();
+
+        if (interactWithGpsMarkers) {
+          const gpsMarkers = createdMarkers.filter((mk) => {
+            const cls = mk?.options?.icon?.options?.className || '';
+            return cls.includes('pubrush-self-pin') || cls.includes('pubrush-friend-pin');
+          });
+          assert.ok(gpsMarkers.length >= 2, 'Both self and friend GPS markers must be mounted on real Leaflet map');
+
+          for (const mk of gpsMarkers) {
+            if (mk._icon) {
+              mk._icon.focus();
+            }
+            mk.openPopup();
+          }
+          await new Promise((r) => setTimeout(r, 120));
+        }
+
+        const centerAfter = map.getCenter();
+        const tilesAfter = [...requestedTiles].sort();
+        return {
+          centerBefore: centerBeforeGpsInteraction,
+          centerAfter,
+          tilesBefore: tilesBeforeGpsInteraction,
+          tilesAfter,
+        };
+      } finally {
+        await flush(() => root.unmount());
+        doc.body.removeChild(container);
+      }
+    })();
+  }
+
+  t.after(() => {
+    Object.assign(global, prevGlobals);
+    if (prevNavDescriptor) {
+      Object.defineProperty(global, 'navigator', prevNavDescriptor);
+    }
+  });
+
+  const baseline = await runRealLeafletScenario({
+    localPosition: null,
+    friendsLocations: {},
+    interactWithGpsMarkers: false,
+  });
+
+  const withGps = await runRealLeafletScenario({
+    localPosition: { latitude: 43.593, longitude: 1.455, accuracy: 15, timestamp: Date.now() },
+    friendsLocations: {
+      88: { user_id: 88, username: 'EdgeFriend', latitude: 43.594, longitude: 1.454, receivedAt: Date.now() },
+      89: { user_id: 89, username: 'ParisFriend', latitude: 48.8566, longitude: 2.3522, receivedAt: Date.now() },
+    },
+    interactWithGpsMarkers: true,
+  });
+
+  assert.ok(baseline.tilesAfter.length > 0, 'Real Leaflet must generate tile URLs for route');
+  assert.equal(
+    withGps.centerAfter.lat,
+    withGps.centerBefore.lat,
+    'Focusing or opening popups on GPS markers MUST NOT pan real Leaflet map latitude'
+  );
+  assert.equal(
+    withGps.centerAfter.lng,
+    withGps.centerBefore.lng,
+    'Focusing or opening popups on GPS markers MUST NOT pan real Leaflet map longitude'
+  );
+  assert.deepEqual(
+    withGps.tilesAfter,
+    baseline.tilesAfter,
+    'Real Leaflet tile URLs MUST be 100% identical regardless of personal/friend GPS positions, focus, or popups'
+  );
+});
+
+test('[Codex C2 P2 #4] REST 8s timeout stays active until full response body (res.json) is consumed', async () => {
+  const http = loadTsModule(path.join(WEB_SRC, 'lib/barathon/http.ts'));
+  assert.equal(http.REST_TIMEOUT_MS, 8_000);
+
+  const origFetch = global.fetch;
+  try {
+    // 1. Headers resolve immediately, but res.json() stalls forever -> MUST abort & reject at timeoutMs!
+    global.fetch = async () => ({
+      ok: true,
+      status: 200,
+      headers: { get: () => null },
+      json: () => new Promise(() => {}),
+    });
+
+    const controller = new AbortController();
+    const start = Date.now();
+    await assert.rejects(
+      () => http.fetchJsonWithTimeout('https://api.pubrush.com/barathons/1', {}, controller, 60),
+      (err) => err && err.name === 'AbortError'
+    );
+    const elapsed = Date.now() - start;
+    assert.equal(controller.signal.aborted, true, 'AbortController must fire when res.json() exceeds timeout');
+    assert.ok(elapsed >= 45 && elapsed < 1000, `Expected timeout around 60ms, got ${elapsed}ms`);
+
+    // 2. Same for non-OK response whose error body res.json() stalls
+    global.fetch = async () => ({
+      ok: false,
+      status: 500,
+      headers: { get: () => null },
+      json: () => new Promise(() => {}),
+    });
+    const errController = new AbortController();
+    await assert.rejects(
+      () =>
+        http.fetchJsonWithTimeout(
+          'https://api.pubrush.com/barathons/1',
+          {},
+          errController,
+          60,
+          { parseErrorBody: true }
+        ),
+      (err) => err && err.name === 'AbortError'
+    );
+    assert.equal(errController.signal.aborted, true);
+
+    // 3. Headers + body resolve within timeout -> succeeds cleanly
+    global.fetch = async () => ({
+      ok: true,
+      status: 200,
+      headers: { get: () => null },
+      json: async () => ({ ok: 'yes' }),
+    });
+    const okController = new AbortController();
+    const result = await http.fetchJsonWithTimeout(
+      'https://api.pubrush.com/barathons/1',
+      {},
+      okController,
+      200
+    );
+    assert.equal(result.ok, true);
+    assert.deepEqual(result.data, { ok: 'yes' });
+    assert.equal(okController.signal.aborted, false);
+  } finally {
+    global.fetch = origFetch;
+  }
+});
+
+test('[Codex C2 P2 #5] Conservative GPS expiration integrates transport delay and clock uncertainty without extending 60s TTL', async (t) => {
+  const types = loadTsModule(path.join(WEB_SRC, 'lib/barathon/types.ts'));
+  const t0 = 1_700_000_000_000;
+
+  // 1. Transport delay pushes a 55s-old snapshot over 60s (6s transit -> real age 61s) => rejected immediately!
+  const delayedExpired = types.computeFriendReceivedAt(
+    {
+      user_id: 1,
+      username: 'Delayed55',
+      latitude: 43.6,
+      longitude: 1.44,
+      age_seconds: 55,
+      updated_at: new Date(t0 - 61_000).toISOString(),
+    },
+    t0
+  );
+  assert.equal(
+    delayedExpired,
+    null,
+    'Snapshot with 55s server age + 6s transport delay (61s real age) MUST expire immediately'
+  );
+
+  // 2. Live update (age_seconds: 0) delayed 8s in transit => remaining TTL strictly < 52s
+  const liveDelayed = types.computeFriendReceivedAt(
+    {
+      user_id: 2,
+      username: 'LiveDelayed',
+      latitude: 43.6,
+      longitude: 1.44,
+      age_seconds: 0,
+      updated_at: new Date(t0 - 8_000).toISOString(),
+    },
+    t0
+  );
+  assert.ok(liveDelayed !== null);
+  assert.ok(
+    t0 - liveDelayed > 8_000,
+    `Live update with 8s transport delay must account for transit + conservative uncertainty margin (got age ${t0 - liveDelayed}ms)`
+  );
+
+  // 3. Client clock 20s BEHIND server clock on 50s-old snapshot => MUST NEVER extend remaining TTL above 10s!
+  const behindClockWithAge = types.computeFriendReceivedAt(
+    {
+      user_id: 3,
+      username: 'BehindClock',
+      latitude: 43.6,
+      longitude: 1.44,
+      age_seconds: 50,
+      updated_at: new Date(t0 - 30_000).toISOString(),
+    },
+    t0
+  );
+  assert.ok(behindClockWithAge !== null);
+  assert.ok(
+    t0 - behindClockWithAge > 50_000,
+    `Behind client clock must never extend 60s TTL (got effective age ${t0 - behindClockWithAge}ms)`
+  );
+
+  // 4. Client clock 10s BEHIND server with ONLY updated_at (future timestamp) => conservative shrinkage, never extends TTL!
+  const futureOnlyUpdatedAt = types.computeFriendReceivedAt(
+    {
+      user_id: 4,
+      username: 'FutureSkew',
+      latitude: 43.6,
+      longitude: 1.44,
+      updated_at: new Date(t0 + 10_000).toISOString(),
+    },
+    t0
+  );
+  assert.ok(futureOnlyUpdatedAt !== null);
+  assert.ok(
+    t0 - futureOnlyUpdatedAt >= 10_000,
+    `Future updated_at clock skew must shorten remaining TTL conservatively (got age ${t0 - futureOnlyUpdatedAt}ms)`
+  );
+
+  // 5. Point near expiry in JoinBarathonPage MUST be pruned at its exact deadline (NOT lingering up to 10s!)
+  const savedSession = JSON.stringify({
+    token: 'synthetic-jwt-c2-ttl',
+    user_id: 65,
+    username: 'TtlGuest',
+    barathon_id: 105,
+    barathon_name: 'Barathon TTL',
+  });
+
+  const env = setupJoinPageEnv({
+    code: 'TTL105',
+    initialStorage: { pubrush_guest_TTL105: savedSession },
+    fetchHandler: async (url) => {
+      if (url.endsWith('/by-code/TTL105')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            id: 105,
+            name: 'Barathon TTL',
+            join_code: 'TTL105',
+            creator_username: 'Orga',
+            status: 'started',
+            stops_count: 1,
+            participants_count: 2,
+          }),
+        };
+      }
+      if (url.endsWith('/barathons/105')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            id: 105,
+            name: 'Barathon TTL',
+            status: 'started',
+            stops: [
+              { id: 1, name: 'Bar 1', latitude: 43.601, longitude: 1.441, stop_order: 1, is_completed: false },
+            ],
+          }),
+        };
+      }
+      if (url.endsWith('/my-role')) {
+        return { ok: true, status: 200, json: async () => ({ role: null }) };
+      }
+      throw new Error(`Unexpected URL ${url}`);
+    },
+  });
+
+  const container = document.createElement('div');
+  document.body.appendChild(container);
+  const root = createRoot(container);
+  t.after(async () => {
+    await flush(() => root.unmount());
+    document.body.removeChild(container);
+    env.restoreConsole();
+  });
+
+  await flush(() => root.render(React.createElement(env.Page)));
+  await flush(() => env.sockets[0].open());
+
+  const almostExpiredAgeSec = (types.FRIEND_LOCATION_STALE_MS - (types.GPS_EXPIRATION_SAFETY_MARGIN_MS ?? 2000) - 150) / 1000;
+  await flush(() =>
+    env.sockets[0].receive({
+      type: 'FRIENDS_LOCATIONS_SNAPSHOT',
+      payload: {
+        locations: [
+          {
+            user_id: 999,
+            username: 'ExpiringSoon',
+            latitude: 43.601,
+            longitude: 1.441,
+            age_seconds: almostExpiredAgeSec,
+            updated_at: new Date(Date.now() - almostExpiredAgeSec * 1000).toISOString(),
+          },
+        ],
+      },
+    })
+  );
+  assert.match(container.textContent, /ExpiringSoon/);
+
+  await new Promise((r) => setTimeout(r, 350));
+  await flush();
+  assert.doesNotMatch(
+    container.textContent,
+    /ExpiringSoon/,
+    'Expiring friend marker must be pruned at its exact TTL deadline, not delayed up to 10s'
+  );
 });
 
 

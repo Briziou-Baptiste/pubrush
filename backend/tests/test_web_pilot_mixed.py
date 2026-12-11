@@ -260,8 +260,12 @@ def test_snapshot_preserves_real_age_and_mobile_compatible_fields(
         assert loc["is_guest"] is False
         # Additive real-age metadata prevents client TTL extension on reconnect
         assert isinstance(loc["age_seconds"], (int, float))
-        assert 40.0 <= loc["age_seconds"] <= 55.0
+        assert 42.0 <= loc["age_seconds"] <= 55.0
         assert isinstance(loc["updated_at"], str) and len(loc["updated_at"]) > 10
+
+        # Boundary check: a point at exactly 60.0s is strictly expired (never served)
+        ws_manager.barathon_location_timestamps[barathon.id][test_user.id] = time.time() - 60.0
+        assert ws_manager.get_barathon_locations(barathon.id) == []
 
         # Live UPDATE_LOCATION also includes additive age_seconds=0.0 + updated_at
         ws_guest.send_json(
