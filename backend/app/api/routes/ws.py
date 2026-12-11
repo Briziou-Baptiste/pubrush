@@ -1,3 +1,4 @@
+from datetime import datetime, timezone
 import logging
 from fastapi import APIRouter, WebSocket
 from fastapi.websockets import WebSocketDisconnect
@@ -93,6 +94,8 @@ async def ws_barathon(websocket: WebSocket, barathon_id: int):
                         "latitude": flat,
                         "longitude": flng,
                         "is_guest": getattr(user, "is_guest", False),
+                        "age_seconds": 0.0,
+                        "updated_at": datetime.now(timezone.utc).isoformat(),
                     }
                     ws_manager.set_user_location(barathon_id, user.id, loc_payload)
                     event = {

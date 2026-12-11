@@ -33,12 +33,15 @@ export interface UseGuestGeolocationResult {
  *
  * Strict privacy & platform invariants:
  * - Off by default (explicit user action required).
- * - Active ONLY when: optIn === true AND barathonStatus === "started"
+ * - Active ONLY when ALL hold:
+ *   optIn === true AND wsConnected === true AND barathonStatus === "started"
  *   AND document.visibilityState === "visible" AND navigator.onLine !== false
  *   AND !isTerminal AND !isRevoked.
- * - Immediately calls navigator.geolocation.clearWatch when hidden, offline,
- *   revoked, terminated, disabled, or unmounted.
- * - Throttled emission (>= 8 s or >= 10 m) over WebSocket ONLY when wsConnected.
+ * - Immediately calls navigator.geolocation.clearWatch whenever WSS drops,
+ *   tab hides, browser goes offline, session is revoked, barathon closes,
+ *   or user disables sharing — completely independent of REST availability.
+ * - Generation guard drops any late asynchronous browser callbacks fired after clearWatch.
+ * - Hard emission rate cap (>= 5s cooldown independent of distance) + >= 10m / 15s refresh.
  * - NEVER writes GPS coordinates to localStorage, sessionStorage, cookies, or logs.
  */
 export function useGuestGeolocation({
@@ -63,35 +66,45 @@ export function useGuestGeolocation({
     typeof navigator === "undefined" ? true : navigator.onLine !== false
   );
 
+  const canWatch =
+    optIn &&
+    wsConnected &&
+    barathonStatus === "started" &&
+    isVisible &&
+    isOnline &&
+    !isTerminal &&
+    !isRevoked;
+
+  const canWatchRef = useRef(canWatch);
   const wsConnectedRef = useRef(wsConnected);
   const onTransmitRef = useRef(onTransmit);
   const watchIdRef = useRef<number | null>(null);
+  const watchGenRef = useRef(0);
   const lastSentRef = useRef<{
     latitude: number;
     longitude: number;
     timestamp: number;
   } | null>(null);
 
-  useEffect(() => {
-    wsConnectedRef.current = wsConnected;
-  }, [wsConnected]);
-
-  useEffect(() => {
-    onTransmitRef.current = onTransmit;
-  }, [onTransmit]);
+  canWatchRef.current = canWatch;
+  wsConnectedRef.current = wsConnected;
+  onTransmitRef.current = onTransmit;
 
   const clearCurrentWatch = useCallback(() => {
+    // Always bump generation so any late browser geolocation callback is ignored.
+    watchGenRef.current += 1;
     if (
       watchIdRef.current !== null &&
       typeof navigator !== "undefined" &&
       navigator.geolocation
     ) {
+      const id = watchIdRef.current;
+      watchIdRef.current = null;
       try {
-        navigator.geolocation.clearWatch(watchIdRef.current);
+        navigator.geolocation.clearWatch(id);
       } catch {
         // Ignore browser clearWatch errors
       }
-      watchIdRef.current = null;
     }
   }, []);
 
@@ -154,7 +167,7 @@ export function useGuestGeolocation({
     setErrorMessage(null);
     setOptIn(true);
     lastSentRef.current = null;
-    if (barathonStatus === "started") {
+    if (barathonStatus === "started" && wsConnectedRef.current) {
       setStatus("prompt");
     } else {
       setStatus("paused_background");
@@ -179,18 +192,14 @@ export function useGuestGeolocation({
     }
   }, [optIn, disableGps, enableGps]);
 
-  const canWatch =
-    optIn &&
-    barathonStatus === "started" &&
-    isVisible &&
-    isOnline &&
-    !isTerminal &&
-    !isRevoked;
-
-  // Manage navigator.geolocation.watchPosition lifecycle
+  // Manage navigator.geolocation.watchPosition lifecycle strictly gated by canWatch (incl. wsConnected)
   useEffect(() => {
     if (!canWatch) {
       clearCurrentWatch();
+      if (!wsConnected) {
+        // Clear live local marker on WSS disconnect so no stale active position lingers
+        setLocalPosition(null);
+      }
       if (optIn && !isTerminal && !isRevoked) {
         setStatus("paused_background");
       }
@@ -208,9 +217,19 @@ export function useGuestGeolocation({
     }
 
     setStatus((prev) => (prev === "active" ? "active" : "prompt"));
+    const currentGen = ++watchGenRef.current;
 
     const watchId = navigator.geolocation.watchPosition(
       (position) => {
+        // Drop any late callback fired after clearWatch, WSS loss, background, or closure
+        if (
+          currentGen !== watchGenRef.current ||
+          !canWatchRef.current ||
+          !wsConnectedRef.current
+        ) {
+          return;
+        }
+
         const lat = position?.coords?.latitude;
         const lng = position?.coords?.longitude;
         if (!isValidCoordinate(lat, lng)) return;
@@ -247,6 +266,9 @@ export function useGuestGeolocation({
         }
       },
       (err) => {
+        if (currentGen !== watchGenRef.current || !canWatchRef.current) {
+          return;
+        }
         const code = err?.code;
         if (code === 1) {
           // PERMISSION_DENIED
@@ -260,13 +282,11 @@ export function useGuestGeolocation({
             "Autorisation GPS refusée. Tu peux continuer la soirée sans problème avec la liste des bars et les itinéraires."
           );
         } else if (code === 2) {
-          // POSITION_UNAVAILABLE
           setStatus("error");
           setErrorMessage(
             "Position GPS temporairement indisponible (intérieur ou sous-sol)."
           );
         } else {
-          // TIMEOUT or transient error: keep watching quietly
           setErrorMessage(
             "Acquisition du signal GPS en cours… déplace-toi près d'une fenêtre ou à l'extérieur."
           );
@@ -284,29 +304,7 @@ export function useGuestGeolocation({
     return () => {
       clearCurrentWatch();
     };
-  }, [canWatch, optIn, isTerminal, isRevoked, clearCurrentWatch]);
-
-  // Immediately re-broadcast fresh position when WebSocket recovers while GPS is active
-  useEffect(() => {
-    if (!wsConnected || !canWatch || !localPosition) return;
-    const now = Date.now();
-    // Only send if position is fresh (< 20s) and hasn't just been sent
-    if (now - localPosition.timestamp > 20_000) return;
-    if (shouldTransmitLocation(lastSentRef.current, localPosition, now)) {
-      const sent = onTransmitRef.current(
-        localPosition.latitude,
-        localPosition.longitude
-      );
-      if (sent) {
-        lastSentRef.current = {
-          latitude: localPosition.latitude,
-          longitude: localPosition.longitude,
-          timestamp: now,
-        };
-        setLastSentAt(now);
-      }
-    }
-  }, [wsConnected, canWatch, localPosition]);
+  }, [canWatch, wsConnected, optIn, isTerminal, isRevoked, clearCurrentWatch]);
 
   return {
     optIn,

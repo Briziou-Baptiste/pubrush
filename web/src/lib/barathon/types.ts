@@ -85,7 +85,11 @@ export interface FriendLocation {
   latitude: number;
   longitude: number;
   is_guest?: boolean;
-  /** Client-side monotonic reception timestamp (RAM only, never persisted). */
+  /** Server-reported age in seconds (additive backend contract, mobile-compatible). */
+  age_seconds?: number;
+  /** Server-reported ISO-8601 UTC timestamp of last location update. */
+  updated_at?: string;
+  /** Client-side effective timestamp of the point (now - realAgeMs; RAM only). */
   receivedAt?: number;
 }
 
@@ -124,6 +128,7 @@ export type ReconcileReason =
   | "online"
   | "manual"
   | "poll"
+  | "started"
   | "event";
 
 export type ReconcileOutcome = "active" | "terminal" | "revoked" | "network_error";
@@ -236,6 +241,15 @@ export type BarathonWSMessage =
       payload?: Record<string, unknown>;
     };
 
+export interface RouteBounds {
+  minLat: number;
+  maxLat: number;
+  minLng: number;
+  maxLng: number;
+  centerLat: number;
+  centerLng: number;
+}
+
 export function normalizeJoinCode(raw: string): string {
   return raw.trim().toUpperCase();
 }
@@ -277,6 +291,51 @@ export function isValidCoordinate(lat: unknown, lng: unknown): boolean {
 }
 
 /**
+ * Computes map tile viewport & maxBounds EXCLUSIVELY from barathon route stops.
+ * Personal GPS coordinates and friend locations MUST NEVER influence map bounds
+ * or third-party CARTO/OSM tile requests.
+ */
+export function computeRouteTileBounds(
+  stops: BarathonStop[],
+  paddingDegrees = 0.004
+): RouteBounds | null {
+  const valid = stops.filter((s) => isValidCoordinate(s.latitude, s.longitude));
+  if (valid.length === 0) return null;
+
+  let minLat = valid[0].latitude;
+  let maxLat = valid[0].latitude;
+  let minLng = valid[0].longitude;
+  let maxLng = valid[0].longitude;
+
+  for (let i = 1; i < valid.length; i += 1) {
+    const s = valid[i];
+    if (s.latitude < minLat) minLat = s.latitude;
+    if (s.latitude > maxLat) maxLat = s.latitude;
+    if (s.longitude < minLng) minLng = s.longitude;
+    if (s.longitude > maxLng) maxLng = s.longitude;
+  }
+
+  const latSpan = maxLat - minLat;
+  const lngSpan = maxLng - minLng;
+  const latPad = Math.max(paddingDegrees, latSpan * 0.25);
+  const lngPad = Math.max(paddingDegrees, lngSpan * 0.25);
+
+  const paddedMinLat = Math.max(-85, minLat - latPad);
+  const paddedMaxLat = Math.min(85, maxLat + latPad);
+  const paddedMinLng = Math.max(-180, minLng - lngPad);
+  const paddedMaxLng = Math.min(180, maxLng + lngPad);
+
+  return {
+    minLat: paddedMinLat,
+    maxLat: paddedMaxLat,
+    minLng: paddedMinLng,
+    maxLng: paddedMaxLng,
+    centerLat: (minLat + maxLat) / 2,
+    centerLng: (minLng + maxLng) / 2,
+  };
+}
+
+/**
  * Haversine distance in meters between two WGS84 coordinates.
  */
 export function approxDistanceMeters(
@@ -299,16 +358,21 @@ export function approxDistanceMeters(
   return R * c;
 }
 
-export const GPS_MIN_TRANSMIT_INTERVAL_MS = 8_000;
+/** Strict minimum time cap between GPS emissions, regardless of distance or GPS noise bursts. */
+export const GPS_MIN_COOLDOWN_MS = 5_000;
+/** Periodic freshness refresh interval when stationary (well within 60s server TTL). */
+export const GPS_MIN_TRANSMIT_INTERVAL_MS = 15_000;
 export const GPS_MIN_TRANSMIT_DISTANCE_METERS = 10;
-export const FRIEND_LOCATION_STALE_MS = 65_000;
+/** Matches backend 60s GPS TTL so stale points are never artificially extended. */
+export const FRIEND_LOCATION_STALE_MS = 60_000;
 
 export function shouldTransmitLocation(
   prev: { latitude: number; longitude: number; timestamp: number } | null,
   next: { latitude: number; longitude: number },
   nowMs: number,
   minIntervalMs = GPS_MIN_TRANSMIT_INTERVAL_MS,
-  minDistanceMeters = GPS_MIN_TRANSMIT_DISTANCE_METERS
+  minDistanceMeters = GPS_MIN_TRANSMIT_DISTANCE_METERS,
+  minCooldownMs = GPS_MIN_COOLDOWN_MS
 ): boolean {
   if (!isValidCoordinate(next.latitude, next.longitude)) {
     return false;
@@ -316,7 +380,12 @@ export function shouldTransmitLocation(
   if (!prev) {
     return true;
   }
-  if (nowMs - prev.timestamp >= minIntervalMs) {
+  const elapsed = nowMs - prev.timestamp;
+  // Strict hard rate cap independent of reported movement / GPS jitter
+  if (elapsed < minCooldownMs) {
+    return false;
+  }
+  if (elapsed >= minIntervalMs) {
     return true;
   }
   return (
@@ -327,6 +396,36 @@ export function shouldTransmitLocation(
       next.longitude
     ) >= minDistanceMeters
   );
+}
+
+/**
+ * Computes the effective timestamp of a friend location preserving its real age
+ * reported by the server (`age_seconds` or `updated_at`) so snapshots never
+ * artificially extend an aging point's TTL. Returns null if already expired.
+ */
+export function computeFriendReceivedAt(
+  loc: FriendLocation,
+  nowMs: number,
+  maxAgeMs = FRIEND_LOCATION_STALE_MS
+): number | null {
+  if (typeof loc.age_seconds === "number" && Number.isFinite(loc.age_seconds)) {
+    const ageMs = Math.max(0, loc.age_seconds * 1000);
+    if (ageMs >= maxAgeMs) {
+      return null;
+    }
+    return nowMs - ageMs;
+  }
+  if (typeof loc.updated_at === "string" && loc.updated_at.length > 0) {
+    const parsed = Date.parse(loc.updated_at);
+    if (Number.isFinite(parsed)) {
+      const ageMs = Math.max(0, nowMs - parsed);
+      if (ageMs >= maxAgeMs) {
+        return null;
+      }
+      return nowMs - ageMs;
+    }
+  }
+  return nowMs;
 }
 
 /**
@@ -353,7 +452,7 @@ export function pruneStaleFriendLocations(
   const next: Record<number, FriendLocation> = {};
   for (const [key, loc] of Object.entries(locations)) {
     const receivedAt = loc.receivedAt ?? nowMs;
-    if (nowMs - receivedAt <= maxAgeMs) {
+    if (nowMs - receivedAt < maxAgeMs) {
       next[Number(key)] = loc;
     } else {
       changed = true;

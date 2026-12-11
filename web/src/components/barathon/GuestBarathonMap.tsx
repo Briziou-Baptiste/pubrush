@@ -1,11 +1,12 @@
 "use client";
 
 import React, { useEffect, useMemo, useRef, useState } from "react";
-import { Crosshair, List, LocateFixed, MapPin, AlertTriangle } from "lucide-react";
+import { AlertTriangle, Crosshair, List, MapPin, Navigation } from "lucide-react";
 import {
   BarathonStop,
   FriendLocation,
   LocalGpsPosition,
+  computeRouteTileBounds,
   formatRelativeFreshness,
   getExternalDirectionsUrl,
   isValidCoordinate,
@@ -45,6 +46,16 @@ const OSM_FALLBACK_URL = "https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png";
 const OSM_FALLBACK_ATTR =
   '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors';
 
+/**
+ * Privacy-hardened Leaflet map for web barathon participants.
+ *
+ * Strict GPS privacy guarantee:
+ * - Map initial center, fitBounds, recenter actions, and maxBounds are computed
+ *   EXCLUSIVELY from the barathon's public route stops (`computeRouteTileBounds`).
+ * - Personal GPS (`localPosition`) and friend GPS (`friendsLocations`) are rendered
+ *   purely client-side as DOM markers and NEVER determine tile requests sent to
+ *   CARTO or OpenStreetMap.
+ */
 export default function GuestBarathonMap({
   stops,
   currentStopId,
@@ -71,6 +82,16 @@ export default function GuestBarathonMap({
     [stops]
   );
 
+  const routeBounds = useMemo(
+    () => computeRouteTileBounds(validStops),
+    [validStops]
+  );
+
+  const currentStop = useMemo(
+    () => validStops.find((s) => s.id === currentStopId) ?? validStops[0] ?? null,
+    [validStops, currentStopId]
+  );
+
   const friendsList = useMemo(
     () =>
       Object.values(friendsLocations).filter((f) =>
@@ -79,9 +100,11 @@ export default function GuestBarathonMap({
     [friendsLocations]
   );
 
-  // Initialize Leaflet client-side only (no SSR import)
+  // Initialize Leaflet client-side only, strictly locked to route stops bounds
   useEffect(() => {
-    if (typeof window === "undefined" || !containerRef.current) return;
+    if (typeof window === "undefined" || !containerRef.current || !routeBounds) {
+      return;
+    }
 
     let cancelled = false;
     let mapInstance: import("leaflet").Map | null = null;
@@ -90,18 +113,22 @@ export default function GuestBarathonMap({
       try {
         const L = await import("leaflet");
         await import("leaflet/dist/leaflet.css");
-        if (cancelled || !containerRef.current) return;
+        if (cancelled || !containerRef.current || !routeBounds) return;
 
         leafletRef.current = L;
 
-        const defaultCenter: [number, number] =
-          validStops.length > 0
-            ? [validStops[0].latitude, validStops[0].longitude]
-            : [43.6047, 1.4442];
+        const maxLatLngBounds = L.latLngBounds(
+          [routeBounds.minLat, routeBounds.minLng],
+          [routeBounds.maxLat, routeBounds.maxLng]
+        );
 
         mapInstance = L.map(containerRef.current, {
-          center: defaultCenter,
+          center: [routeBounds.centerLat, routeBounds.centerLng],
           zoom: 15,
+          minZoom: 12,
+          maxZoom: 18,
+          maxBounds: maxLatLngBounds,
+          maxBoundsViscosity: 1.0,
           zoomControl: true,
           attributionControl: true,
         });
@@ -112,7 +139,8 @@ export default function GuestBarathonMap({
         const primaryTiles = L.tileLayer(DARK_TILES_URL, {
           attribution: DARK_TILES_ATTR,
           subdomains: "abcd",
-          maxZoom: 20,
+          maxZoom: 18,
+          bounds: maxLatLngBounds,
         });
 
         primaryTiles.on("tileerror", () => {
@@ -124,7 +152,8 @@ export default function GuestBarathonMap({
             const fallbackTiles = L.tileLayer(OSM_FALLBACK_URL, {
               attribution: OSM_FALLBACK_ATTR,
               subdomains: "abc",
-              maxZoom: 19,
+              maxZoom: 18,
+              bounds: maxLatLngBounds,
             });
             fallbackTiles.on("tileerror", () => {
               setMapError(
@@ -145,7 +174,6 @@ export default function GuestBarathonMap({
         setMapError(null);
         setMapReady(true);
 
-        // Ensure proper layout after CSS paint on mobile viewports
         setTimeout(() => {
           mapInstance?.invalidateSize();
         }, 120);
@@ -172,16 +200,22 @@ export default function GuestBarathonMap({
       hasFittedInitialBoundsRef.current = false;
       setMapReady(false);
     };
-    // Initialize map once per mount
+    // Initialize map once when route bounds become available
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  }, [routeBounds !== null]);
 
-  // Render route polyline and numbered stop markers
+  // Render route polyline, numbered stop markers, and keep maxBounds aligned to stops ONLY
   useEffect(() => {
     const L = leafletRef.current;
     const map = mapRef.current;
     const layer = routeLayerRef.current;
-    if (!mapReady || !L || !map || !layer) return;
+    if (!mapReady || !L || !map || !layer || !routeBounds) return;
+
+    const maxLatLngBounds = L.latLngBounds(
+      [routeBounds.minLat, routeBounds.minLng],
+      [routeBounds.maxLat, routeBounds.maxLng]
+    );
+    map.setMaxBounds(maxLatLngBounds);
 
     layer.clearLayers();
 
@@ -264,9 +298,9 @@ export default function GuestBarathonMap({
         map.fitBounds(bounds, { padding: [36, 36], maxZoom: 16 });
       }
     }
-  }, [mapReady, validStops, currentStopId]);
+  }, [mapReady, validStops, currentStopId, routeBounds]);
 
-  // Render ephemeral friends GPS markers (strictly replaced when friendsList updates)
+  // Render ephemeral friends GPS markers purely client-side (never alters viewport/tiles)
   useEffect(() => {
     const L = leafletRef.current;
     const layer = friendsLayerRef.current;
@@ -313,7 +347,7 @@ export default function GuestBarathonMap({
     }
   }, [mapReady, friendsList, nowMs]);
 
-  // Render local opt-in user GPS marker (RAM only)
+  // Render local opt-in user GPS marker purely client-side (RAM only; never moves viewport)
   useEffect(() => {
     const L = leafletRef.current;
     const layer = selfLayerRef.current;
@@ -321,7 +355,10 @@ export default function GuestBarathonMap({
 
     layer.clearLayers();
 
-    if (!localPosition || !isValidCoordinate(localPosition.latitude, localPosition.longitude)) {
+    if (
+      !localPosition ||
+      !isValidCoordinate(localPosition.latitude, localPosition.longitude)
+    ) {
       return;
     }
 
@@ -347,51 +384,36 @@ export default function GuestBarathonMap({
       zIndexOffset: 900,
     })
       .bindPopup(
-        `<div style="font-family:system-ui,-apple-system,sans-serif;color:#0f172a;font-size:12px;font-weight:700;">Ta position (partagée en direct)</div>`
+        `<div style="font-family:system-ui,-apple-system,sans-serif;color:#0f172a;font-size:12px;font-weight:700;">Ta position (affichage local uniquement)</div>`
       )
       .addTo(layer);
   }, [mapReady, localPosition]);
 
+  // Recenter strictly on route stops ONLY (never uses personal or friend GPS)
   const handleRecenterRoute = () => {
     const L = leafletRef.current;
     const map = mapRef.current;
-    if (!L || !map) return;
+    if (!L || !map || validStops.length === 0) return;
 
-    const points: [number, number][] = validStops.map((s) => [
+    if (validStops.length === 1) {
+      map.setView([validStops[0].latitude, validStops[0].longitude], 16);
+      return;
+    }
+    const stopPoints: [number, number][] = validStops.map((s) => [
       s.latitude,
       s.longitude,
     ]);
-    for (const f of friendsList) {
-      points.push([f.latitude, f.longitude]);
-    }
-    if (
-      localPosition &&
-      isValidCoordinate(localPosition.latitude, localPosition.longitude)
-    ) {
-      points.push([localPosition.latitude, localPosition.longitude]);
-    }
-
-    if (points.length === 0) return;
-    if (points.length === 1) {
-      map.setView(points[0], 16);
-      return;
-    }
-    map.fitBounds(L.latLngBounds(points), { padding: [36, 36], maxZoom: 16 });
+    map.fitBounds(L.latLngBounds(stopPoints), { padding: [36, 36], maxZoom: 16 });
   };
 
-  const handleCenterOnMe = () => {
+  // Focus on current barathon stop ONLY (public stop coordinates, never personal GPS)
+  const handleCenterOnCurrentStop = () => {
     const map = mapRef.current;
-    if (
-      !map ||
-      !localPosition ||
-      !isValidCoordinate(localPosition.latitude, localPosition.longitude)
-    ) {
-      return;
-    }
-    map.setView([localPosition.latitude, localPosition.longitude], 17);
+    if (!map || !currentStop) return;
+    map.setView([currentStop.latitude, currentStop.longitude], 16);
   };
 
-  if (validStops.length === 0 && friendsList.length === 0 && !localPosition) {
+  if (validStops.length === 0) {
     return (
       <div className="rounded-3xl bg-slate-900/70 border border-slate-800/80 p-6 text-center">
         <MapPin className="w-7 h-7 text-slate-500 mx-auto mb-2" aria-hidden="true" />
@@ -416,7 +438,7 @@ export default function GuestBarathonMap({
         <div className="flex items-center gap-2 min-w-0">
           <MapPin className="w-4 h-4 text-amber-400 shrink-0" aria-hidden="true" />
           <span className="text-xs font-bold text-white">
-            Carte en direct
+            Carte du parcours
           </span>
           <span className="text-[11px] text-slate-400">
             · {validStops.length} étape{validStops.length > 1 ? "s" : ""}
@@ -430,22 +452,22 @@ export default function GuestBarathonMap({
           <button
             type="button"
             onClick={handleRecenterRoute}
-            aria-label="Recentrer sur le parcours"
+            aria-label="Recentrer sur tout le parcours"
             className="min-h-[44px] min-w-[44px] px-3 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-semibold inline-flex items-center justify-center gap-1.5 transition cursor-pointer"
           >
             <Crosshair className="w-3.5 h-3.5 text-amber-400" aria-hidden="true" />
             <span>Parcours</span>
           </button>
 
-          {localPosition && (
+          {currentStop && (
             <button
               type="button"
-              onClick={handleCenterOnMe}
-              aria-label="Centrer sur ma position"
-              className="min-h-[44px] min-w-[44px] px-3 rounded-xl bg-emerald-500/15 hover:bg-emerald-500/25 text-emerald-300 border border-emerald-500/30 text-xs font-semibold inline-flex items-center justify-center gap-1.5 transition cursor-pointer"
+              onClick={handleCenterOnCurrentStop}
+              aria-label="Centrer sur l'étape actuelle"
+              className="min-h-[44px] min-w-[44px] px-3 rounded-xl bg-amber-500/15 hover:bg-amber-500/25 text-amber-300 border border-amber-500/30 text-xs font-semibold inline-flex items-center justify-center gap-1.5 transition cursor-pointer"
             >
-              <LocateFixed className="w-3.5 h-3.5" aria-hidden="true" />
-              <span>Moi</span>
+              <Navigation className="w-3.5 h-3.5" aria-hidden="true" />
+              <span>Étape</span>
             </button>
           )}
         </div>
@@ -482,7 +504,7 @@ export default function GuestBarathonMap({
           ref={containerRef}
           tabIndex={0}
           className="h-full w-full z-0"
-          aria-label="Zone de carte interactive"
+          aria-label="Zone de carte interactive limitée au périmètre du parcours"
         />
       </div>
 

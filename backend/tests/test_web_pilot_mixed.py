@@ -215,3 +215,117 @@ def test_guest_session_isolation_rbac_and_revocation_broadcast(
         headers={"Authorization": f"Bearer {guest_a_token}"},
     )
     assert after_revoke.status_code == 403
+
+
+def test_snapshot_preserves_real_age_and_mobile_compatible_fields(
+    client, db_session, test_user
+):
+    barathon = _create_barathon(db_session, test_user, "PILOT-AGE1", status="started")
+    orga_token = create_access_token({"sub": str(test_user.id)})
+
+    join_res = client.post(
+        "/barathons/join-guest",
+        json={"join_code": "PILOT-AGE1", "username": "AgeGuest"},
+    )
+    assert join_res.status_code == 201
+    guest_token = join_res.json()["access_token"]
+
+    # Seed an existing organizer location that is already 42 seconds old
+    ws_manager.set_user_location(
+        barathon.id,
+        test_user.id,
+        {
+            "user_id": test_user.id,
+            "username": test_user.username,
+            "latitude": 43.6041,
+            "longitude": 1.4441,
+            "is_guest": False,
+        },
+    )
+    ws_manager.barathon_location_timestamps[barathon.id][test_user.id] = time.time() - 42.0
+
+    with client.websocket_connect(
+        f"/ws/barathons/{barathon.id}?token={guest_token}"
+    ) as ws_guest:
+        snap = ws_guest.receive_json()
+        assert snap["type"] == "FRIENDS_LOCATIONS_SNAPSHOT"
+        locs = snap["payload"]["locations"]
+        assert len(locs) == 1
+        loc = locs[0]
+        # Existing mobile client fields preserved identically
+        assert loc["user_id"] == test_user.id
+        assert loc["username"] == test_user.username
+        assert loc["latitude"] == 43.6041
+        assert loc["longitude"] == 1.4441
+        assert loc["is_guest"] is False
+        # Additive real-age metadata prevents client TTL extension on reconnect
+        assert isinstance(loc["age_seconds"], (int, float))
+        assert 40.0 <= loc["age_seconds"] <= 55.0
+        assert isinstance(loc["updated_at"], str) and len(loc["updated_at"]) > 10
+
+        # Live UPDATE_LOCATION also includes additive age_seconds=0.0 + updated_at
+        ws_guest.send_json(
+            {"type": "UPDATE_LOCATION", "latitude": 43.6048, "longitude": 1.4448}
+        )
+        upd = ws_guest.receive_json()
+        assert upd["type"] == "FRIEND_LOCATION_UPDATE"
+        assert upd["payload"]["age_seconds"] == 0.0
+        assert isinstance(upd["payload"]["updated_at"], str)
+
+    ws_manager.clear_barathon_locations(barathon.id)
+
+
+def test_uvicorn_access_and_error_logs_redact_synthetic_jwt():
+    import logging
+    from uvicorn.logging import AccessFormatter
+    from app.core.logging_filter import SensitiveDataFilter
+
+    synthetic_jwt = "eyJhbGciOiJIUzI1NiJ9.synthetic_payload_only.synthetic_sig_12345"
+    flt = SensitiveDataFilter()
+
+    # 1. uvicorn.access 5-tuple record must format cleanly via AccessFormatter AND mask JWT
+    access_rec = logging.LogRecord(
+        "uvicorn.access",
+        logging.INFO,
+        "",
+        0,
+        '%s - "%s %s HTTP/%s" %d',
+        ("127.0.0.1:50000", "GET", f"/ws/barathons/42?token={synthetic_jwt}", "1.1", 101),
+        None,
+    )
+    assert flt.filter(access_rec) is True
+    formatted_access = AccessFormatter('%(client_addr)s - "%(request_line)s" %(status_code)s').format(
+        access_rec
+    )
+    assert synthetic_jwt not in formatted_access
+    assert "token=[REDACTED]" in formatted_access
+
+    # 2. uvicorn.error WebSocket log line & Bearer header log line must also mask synthetic JWT
+    ws_rec = logging.LogRecord(
+        "uvicorn.error",
+        logging.INFO,
+        "",
+        0,
+        '%s - "WebSocket %s" [accepted]',
+        ("127.0.0.1:50000", f"/ws/barathons/42?token={synthetic_jwt}"),
+        None,
+    )
+    assert flt.filter(ws_rec) is True
+    formatted_ws = ws_rec.getMessage()
+    assert synthetic_jwt not in formatted_ws
+    assert "token=[REDACTED]" in formatted_ws
+
+    bearer_rec = logging.LogRecord(
+        "app.auth",
+        logging.WARNING,
+        "",
+        0,
+        "Rejected Authorization: Bearer %s",
+        (synthetic_jwt,),
+        None,
+    )
+    assert flt.filter(bearer_rec) is True
+    formatted_bearer = bearer_rec.getMessage()
+    assert synthetic_jwt not in formatted_bearer
+    assert "Bearer [REDACTED]" in formatted_bearer
+

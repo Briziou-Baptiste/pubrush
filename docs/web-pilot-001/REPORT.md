@@ -1,159 +1,143 @@
-# PubRush — WEB-PILOT-001 (Rapport d'implémentation — Lot 1)
+# PubRush — WEB-PILOT-001 (Rapport d'implémentation & correctifs C1 — Lot 1)
 
-**Date :** 4 décembre 2026  
-**Branche :** `feature/web-pilot-001` (créée depuis `origin/main` au commit qualifié `4d2c62cf995d1f8a01951b15782c442cb9cc7484`)  
-**Verdict :** `READY_FOR_DEVICE_TEST` *(validation automatisée et recette locale HTTPS/WSS isolée passées ; recette physique iPhone Safari + Chrome Android + Gate 0 Expo Go non encore exécutée — ne pas fusionner ni déployer avant exécution physique et validation propriétaire)*
-
----
-
-## 1. Résumé de l'implémentation (Lot 1 — Participant web dans un barathon mixte)
-
-L'implémentation étend progressivement Next.js (`web/`) sur le backend FastAPI et PostgreSQL existants, sans Redis, sans migration SQL, sans modification de l'application mobile ni du mécanisme EAS Update (`@pubrush-tester/mobile`), et sans aucune mutation Kubernetes ou PostgreSQL de production.
-
-### Capacités livrées
-- **Accès par lien ou par code + pseudo :** nouvelle page d'entrée `/join` (saisie normalisée du code d'invitation) redirigeant vers `/join/[code]`, aperçu public réel (`GET /barathons/by-code/{code}`), adhésion invité (`POST /barathons/join-guest`), gestion explicite des statuts `404` (code inconnu), `409` (`GUEST_USERNAME_TAKEN`), `400` (barathon déjà terminé), et conservation isolée de l'identité invitée par code au rechargement (`pubrush_guest_${code}` nettoyé de tout champ non identitaire).
-- **Temps réel résilient (`BarathonWsClient`) :**
-  - Garde singleton stricte (génération incrémentée + détachement/fermeture systématique avant toute nouvelle ouverture -> **zéro socket concurrente**).
-  - Heartbeat `PING` toutes les `15 s` avec timeout `PONG` à `10 s` pour détecter rapidement les sockets muettes en 4G/NAT ou sortie de veille mobile.
-  - Backoff exponentiel borné avec jitter ±25 % (`1 s -> 15 s`), réinitialisé à l'ouverture.
-  - Reprise automatique au premier plan et retour réseau (`visibilitychange`, `pageshow`, `online`, `offline`) avec sonde `PING` immédiate sur socket prétendument ouverte.
-  - Réconciliation REST systématique (`GET /barathons/{id}` + `GET /barathons/{id}/my-role`) protégée par `AbortController` et compteur monotone anti-réponses obsolètes.
-  - Traitement exact des rejets pré-acceptation (`CloseEvent.code = 1006` -> contrôle REST `401`/`403`/`404` ou statut terminal `completed`/`stopped`/`failed`) ainsi que `1000` et `1008` : **arrêt définitif** de la reconnexion et du polling sans boucle infinie.
-- **Événements métier & fraîcheur :** gestion complète de `BARATHON_STARTED`, `BARATHON_NEXT_STEP`, `BARATHON_STOP_COMPLETED`, `BARATHON_STOP_REPLACED`, `BARATHON_STOP_ADDED`, `BARATHON_PARTICIPANT_JOINED`, `FRIEND_LOCATION_UPDATE`, `FRIENDS_LOCATIONS_SNAPSHOT` (**remplacement complet**, jamais de fusion ; purge immédiate à chaque `onopen`), `FRIEND_LOCATION_EXPIRED`, `BARATHON_STOPPED` et `BARATHON_FINISHED`. Nettoyage défensif côté client des positions > `65 s` en complément du watcher backend (`60 s`).
-- **GPS opt-in bidirectionnel (`useGuestGeolocation`) :** désactivé par défaut ; actif uniquement si `optIn === true` ET `status === "started"` ET `document.visibilityState === "visible"` ET `navigator.onLine !== false` ET non terminal/révoqué. Throttling aligné mobile (`>= 8 s` ou déplacement `>= 10 m`), arrêt immédiat (`clearWatch`) à l'arrière-plan, hors-ligne, révocation ou clôture, refus GPS non bloquant (parcours + itinéraires piétons externes toujours utilisables), **zéro persistance** de coordonnées GPS dans `localStorage`, `sessionStorage`, cookies, caches ou logs.
-- **Carte interactive Leaflet client-only (`GuestBarathonMap`) + fallback liste :** import dynamique `ssr: false` (zéro erreur SSR), étapes numérotées, tracé d'ordre du parcours, marqueurs amis éphémères (mobile vs invité web) avec fraîcheur relative, position locale en RAM, tuiles sombres avec secours automatique OSM et bascule immédiate en vue liste si indisponible.
-- **Sécurité & pression réseau Traefik :**
-  - En-têtes `Referrer-Policy: no-referrer` et `Cache-Control: no-store, no-cache, must-revalidate, proxy-revalidate` sur `/join` et `/join/:path*` (en préservant `/photo-capture`).
-  - Aucun log de JWT ou d'URL authentifiée ; aucun token dans les URLs de navigation.
-  - Polling REST de secours espacé à `35 s` uniquement quand la WebSocket est saine, désactivé hors connexion et sur état terminal/révoqué.
-- **Diffusion backend de révocation (optionnel Lot 1 validé) :** lors d'un `DELETE /barathons/{id}/participants/{user_id}`, en plus de `clear_user_location` et `close(1008)`, le backend diffuse `FRIEND_LOCATION_EXPIRED` aux participants restants afin que le marqueur du participant exclu disparaisse immédiatement sur mobile et web.
+**Date :** 11 décembre 2026 *(implémentation initiale le 4 décembre 2026, correctifs C1 PR #6 le 11 décembre 2026)*  
+**Branche :** `feature/web-pilot-001` (créée depuis `origin/main` = `4d2c62cf995d1f8a01951b15782c442cb9cc7484`)  
+**PR :** https://github.com/Briziou-Baptiste/pubrush/pull/6  
+**Verdict :** `READY_FOR_CODEX_REVIEW` *(tous les blocages P1/P2 et l'échec CI #90 de la PR #6 sont corrigés et vérifiés par tests automatisés + recette locale HTTPS/WSS ; recette physique iPhone Safari + Chrome Android + Gate 0 Expo Go non encore exécutée — ne pas fusionner ni déployer avant nouvelle revue et recette physique)*
 
 ---
 
-## 2. Vérification des 12 critères d'acceptation (`WEB-QUALIFICATION-001` §10)
+## 1. Tableau des anomalies Codex (PR #6) et preuves de correction (`WEB-PILOT-001-C1`)
 
-| # | Critère | Statut | Preuve |
-|---|---|---|---|
-| 1 | Invitation, aperçu réel, persistance identité au reload, erreurs `404`/`409`/`400` | **PASS (auto)** | `web/tests/join-page.test.cjs` + `backend/tests/test_barathon_guest_invitation.py` + `test_web_pilot_mixed.py` |
-| 2 | Temps réel complet (`STARTED`, `NEXT_STEP`, `STOP_REPLACED`, `STOP_ADDED`, `PARTICIPANT_JOINED`, `FRIEND_LOCATION_*`, `STOPPED`/`FINISHED`) | **PASS (auto)** | `web/tests/join-page.test.cjs` + recette locale HTTPS/WSS |
-| 3 | Reconnexion auto résiliente (singleton, backoff jitter `1 s -> 15 s`, heartbeat `15 s / 10 s`, `visibilitychange`/`online`, `AbortController`) | **PASS (auto)** | `web/tests/join-page.test.cjs` (tests `BarathonWsClient` + garde anti-course REST) |
-| 4 | Zéro boucle infinie post-clôture / révocation (`1000`, `1008`, `1006` + REST `401`/`403`/`404`/terminal) | **PASS (auto)** | `web/tests/join-page.test.cjs` + `backend/tests/test_web_pilot_mixed.py` |
-| 5 | GPS opt-in bidirectionnel throttlé (`>= 8 s` / `>= 10 m`), uniquement `started` + `visible` + `wsConnected` | **PASS (auto)** | `web/tests/join-page.test.cjs` + `backend/tests/test_web_pilot_mixed.py` + recette locale HTTPS/WSS |
-| 6 | Refus & arrêt GPS propres (non bloquant, `clearWatch` immédiat arrière-plan / offline / révocation / clôture) | **PASS (auto)** | `web/tests/join-page.test.cjs` |
-| 7 | Fraîcheur & purge marqueurs amis (remplacement complet `onopen` + snapshot, `FRIEND_LOCATION_EXPIRED`, purge clôture) | **PASS (auto)** | `web/tests/join-page.test.cjs` + `backend/tests/test_web_pilot_mixed.py` |
-| 8 | Invariant RGPD strict (zéro coordonnée GPS en DB, `localStorage`, `sessionStorage`, cookies, caches ou logs) | **PASS (auto)** | `sanitizeGuestSessionForStorage`, assertion `localStorage` dans `web/tests/join-page.test.cjs`, `test_postgres_real_integration.py` |
-| 9 | Carte Leaflet client-only sans erreur SSR + fallback vue liste | **PASS (auto)** | `GuestBarathonMap.tsx` chargé via `next/dynamic({ ssr: false })` + `npm run build` (16/16 pages) |
-| 10 | Réduction de pression réseau (polling de secours `35 s` uniquement si WS saine, arrêté en terminal/révoqué) | **PASS (auto)** | `web/src/app/join/[code]/page.tsx` (`QUIET_POLL_INTERVAL_MS = 35_000`) |
-| 11 | Non-régression stricte (`pytest`, `web tsc`, `mobile tsc`, `web build`, `join-page.test.cjs`, non-root, `/delete-account`, `/photo-capture`, `/admin`, EAS workflow) | **PASS (auto)** | Voir §4 ci-dessous |
-| 12 | Recette physique iPhone (Safari + Expo Go) & Android (Chrome + Expo Go) — Gate 0 + P1 à P6 | **EN ATTENTE (HUMAIN)** | **Non exécutée par l'agent** (pas d'appareils physiques). Protocole détaillé en §6. |
+| # | Anomalie relevée (PR #6) | Gravité | Correction appliquée | Preuve automatisée |
+|---|---|---|---|---|
+| 1 | **Fermeture WSS `1008` avec REST bloqué/en échec** : GPS et « En direct » maintenus, JWT laissé en `localStorage` | **P1** | `wsClient.ts` appelle `stopPermanent("revoked")` + `onImmediateClose({ code: 1008, isRevoked: true })` **avant** toute lecture REST ; `page.tsx` supprime immédiatement le JWT de `localStorage` et passe `isRevoked = true` ; `useGuestGeolocation.ts` conditionne `canWatch` à `wsConnected === true` et appelle `clearWatch` immédiatement (avec garde de génération contre callbacks tardifs). Lecture REST bornée (`8 s`) uniquement pour raffiner vers `closed_terminal`. | `web/tests/join-page.test.cjs` · `[Codex P1 #1a]` PASS |
+| 2 | **Fermeture WSS `1000` avec REST en erreur (`500`/réseau)** : GPS restait actif et reconnexion/état actif résiduel | **P1** | `wsClient.ts` appelle `stopPermanent("closed_terminal")` + `onImmediateClose({ code: 1000, isTerminal: true })` **avant** REST ; `page.tsx` verrouille `terminalLocked = true` de façon irréversible, coupe GPS et affiche l'écran de fin sans bandeau hors-ligne/reconnexion même si REST renvoie `500`. | `web/tests/join-page.test.cjs` · `[Codex P1 #1b]` PASS |
+| 3 | **Fermeture WSS `1006` / coupure réseau avec REST bloqué + callback GPS tardif** | **P1** | `wsClient.ts` quitte `"connected"` avant tout `await` ; `useGuestGeolocation.ts` coupe `watchPosition` dès `wsConnected === false` et incrémente `watchGenRef` dans `clearCurrentWatch()`, éliminant tout callback navigateur tardif. | `web/tests/join-page.test.cjs` · `[Codex P1 #1c]` PASS |
+| 4 | **Courses REST / WSS** : `by-code` tardif réouvrant un barathon clos ; détail REST obsolète écrasant une étape WSS plus récente | **P1** | Chaque requête REST (`loadPreview` et `reconcileBarathonState`) est bornée par `AbortController` (`8 s`) et liée au couple `(code, sessionKey, connectionGen, stateVersion)`. Chaque événement métier WSS incrémente `stateVersionRef` et annule les requêtes REST antérieures. Les états terminaux sont irréversibles (`terminalLockedRef`) pour la session. | `web/tests/join-page.test.cjs` · `[Codex P1 #2]` + test garde `AbortController / seq` PASS |
+| 5 | **Concurrence de reconnexion & timeout négociation WSS** : `online`/`visibilitychange`/`pageshow` simultanés remplaçant une socket `CONNECTING`, ou négociation/REST bloquée | **P1** | `BarathonWsClient.recoverConnection()` est mutualisée en single-flight (`recoveryInFlight`), **préserve** une négociation `CONNECTING` déjà en cours, borne la négociation (`handshakeTimeoutMs = 10 s`, fermeture `4002`) et borne toute réconciliation (`reconcileTimeoutMs = 8 s`). | `web/tests/join-page.test.cjs` · `[Codex P1 #3]` PASS |
+| 6 | **Confidentialité cartographique & journaux JWT** : recentrage sur `localPosition`/amis pilotant les tuiles CARTO/OSM ; `SensitiveDataFilter` incompatible avec `uvicorn.logging.AccessFormatter` (5-tuple) | **P1** | `GuestBarathonMap.tsx` calcule `center`, `fitBounds`, `maxBounds` (`maxBoundsViscosity: 1.0`) et `tileLayer(..., { bounds })` **exclusivement** depuis les étapes publiques du parcours (`computeRouteTileBounds`). Bouton « Moi » remplacé par « Étape » (étape publique active). Marqueurs personnels/amis rendus uniquement en DOM client. `backend/app/core/logging_filter.py` préserve le 5-tuple `uvicorn.access` tout en masquant `token=`/`token%3D`/`Bearer`. | `web/tests/join-page.test.cjs` · `[Codex P1 #4]` PASS ; `backend/tests/test_web_pilot_mixed.py` · `test_uvicorn_access_and_error_logs_redact_synthetic_jwt` PASS ; recette locale HTTPS/WSS (`UVICORN_JWT_LOG_REDACTION_ZERO_LEAK`) PASS |
+| 7 | **Débit GPS, charge Traefik (30 invités / 1 IP) & âge réel des snapshots** | **P2** | Plafond temporel strict `GPS_MIN_COOLDOWN_MS = 5_000 ms` indépendant de la distance (15 s rafraîchissement stationnaire, 10 m déplacement >= 5 s). Mutualisation des réconciliations REST en vol, `/my-role` uniquement sur `open`/`started`/`manual`, `BARATHON_NEXT_STEP` appliqué directement sans rafale REST, polling de secours `60 s ± 15 %` (~30 req/min pour 30 invités sur 1 IP < 100 req/min Traefik). Extension additive rétrocompatible mobile (`age_seconds`, `updated_at`) dans `WSManager` et `ws.py` + `computeFriendReceivedAt()` côté web empêchant toute prolongation artificielle du TTL 60 s. | `web/tests/join-page.test.cjs` · `[Codex P2]` + tests `types` PASS ; `backend/tests/test_web_pilot_mixed.py` · `test_snapshot_preserves_real_age_and_mobile_compatible_fields` PASS |
+| 8 | **Échec CI #90 (`actions/setup-python` Python 3.9 sur `ubuntu-latest`)** | **CI Blocker** | Commit dédié alignant `.github/workflows/deploy.yml` sur `python-version: '3.11'` (cohérent avec `backend/Dockerfile` `python:3.11-slim`). Toutes les validations backend/mobile/web, l'interdiction de publication EAS sur PR, `@pubrush-tester/mobile` et la publication EAS Preview sur `main` sont strictement préservées. Zéro déploiement K8s réintroduit. | Commit isolé `009a767` + exécution CI GitHub vérifiée sur `feature/web-pilot-001` |
 
 ---
 
-## 3. Liste exacte des fichiers modifiés et créés
+## 2. Liste des fichiers créés et modifiés sur `feature/web-pilot-001`
 
-### Fichiers créés
-- `web/src/lib/barathon/types.ts` — Contrat TypeScript aligné API/WSS + helpers purs (validation coordonnées, throttling GPS, assainissement session, fraîcheur, tri d'étapes).
-- `web/src/lib/barathon/wsClient.ts` — Client WebSocket résilient (singleton, heartbeat `15 s / 10 s`, backoff+jitter `1 s -> 15 s`, reprise premier plan/réseau, réconciliation REST sur `1006`/`1008`/`1000`).
-- `web/src/lib/barathon/useGuestGeolocation.ts` — Hook GPS opt-in au premier plan avec arrêt immédiat et zéro persistance.
-- `web/src/components/barathon/GuestBarathonMap.tsx` — Carte Leaflet client-only responsive avec marqueurs étapes/amis/local, tuiles de secours et fallback liste.
-- `web/src/app/join/page.tsx` — Page mobile-first de saisie de code d'invitation redirigeant vers `/join/[code]`.
-- `backend/tests/test_web_pilot_mixed.py` — Tests backend d'intégration mixte organisateur mobile / invité web (GPS bidirectionnel, étapes, expiration, révocation avec broadcast `FRIEND_LOCATION_EXPIRED`, clôture, isolation inter-barathons, RBAC, non-régression `PhotoSecureGuest`).
+### Commit CI dédié
+- `.github/workflows/deploy.yml` — `python-version: '3.9'` -> `'3.11'` (1 ligne).
+
+### Pilote web & durcissements C1
+- `web/src/lib/barathon/types.ts` — Contrat API/WSS, `computeRouteTileBounds`, `computeFriendReceivedAt`, plafond GPS strict `5 s` / `15 s` / `10 m`, assainissement session RGPD.
+- `web/src/lib/barathon/wsClient.ts` — Client WebSocket résilient (singleton, arrêt immédiat avant REST sur `1000`/`1008`/`1006`, single-flight recovery, préservation `CONNECTING`, `handshakeTimeoutMs`, `reconcileTimeoutMs`, heartbeat `15 s / 10 s`, backoff+jitter `1 s -> 15 s`).
+- `web/src/lib/barathon/useGuestGeolocation.ts` — Hook GPS opt-in conditionné à `wsConnected`, garde générationnelle anti-callbacks tardifs, zéro persistance.
+- `web/src/components/barathon/GuestBarathonMap.tsx` — Carte Leaflet client-only strictement bornée au périmètre des étapes (zéro requête de tuiles guidée par le GPS personnel/amis) + fallback liste.
+- `web/src/app/join/page.tsx` — Saisie de code d'invitation.
+- `web/src/app/join/[code]/page.tsx` — Compagnon invité live avec états terminaux irréversibles, contexte `(code, session, connectionGen, stateVersion)`, mutualisation REST, fraîcheur réelle et budget Traefik 30 invités.
+- `web/next.config.ts` — `Referrer-Policy: no-referrer` et `Cache-Control: no-store` sur `/join`, `/join/:path*` et `/photo-capture`.
+- `web/tests/join-page.test.cjs` — 17 tests automatisés (dont les 6 reproductions Codex et cas adverses).
+- `backend/app/api/routes/barathons.py` — Diffusion `FRIEND_LOCATION_EXPIRED` à la révocation `DELETE /{id}/participants/{user_id}`.
+- `backend/app/websocket/manager.py` & `backend/app/api/routes/ws.py` — Ajout additif rétrocompatible mobile `age_seconds` et `updated_at` sur les payloads de localisation.
+- `backend/app/core/logging_filter.py` — Correction compatibilité `uvicorn.logging.AccessFormatter` (5-tuple) + masquage `token=`/`token%3D`/`Bearer`.
+- `backend/tests/test_web_pilot_mixed.py` — 4 tests d'intégration mixte (GPS, étapes, expiration, révocation, isolation, RBAC, Photo Mystère, `age_seconds`, redaction uvicorn).
 - `docs/web-pilot-001/REPORT.md` — Présent rapport.
 
-### Fichiers modifiés
-- `web/src/app/join/[code]/page.tsx` — Refonte du compagnon invité live (réconciliation REST `AbortController`, branchement `BarathonWsClient`, `useGuestGeolocation`, `GuestBarathonMap`, switcher accessible Parcours/Carte, vue terminale sans faux bandeau hors-ligne, vue révocation).
-- `web/next.config.ts` — Ajout des en-têtes `Referrer-Policy: no-referrer` et `Cache-Control: no-store, ...` sur `/join` et `/join/:path*`, en conservant `/photo-capture` à l'identique.
-- `web/tests/join-page.test.cjs` — Extension de 1 à 10 tests automatisés couvrant tout le périmètre Lot 1.
-- `backend/app/api/routes/barathons.py` — Diffusion de `FRIEND_LOCATION_EXPIRED` à la room lors d'une révocation `DELETE /{barathon_id}/participants/{user_id}` (+10/-1 lignes).
-
 ### Périmètres explicitement préservés (0 modification)
-- `mobile/` (code applicatif, configuration Expo `@pubrush-tester/mobile`, et régression mobile `ux-nav-001` non touchée conformément au mandat).
-- `.github/workflows/deploy.yml` (EAS Update `preview` iOS/Android intact).
-- `pubrush-k8s/` (aucune mutation cluster, aucun manifeste multipod appliqué).
-- `web/Dockerfile` (`USER nextjs` UID 1001 et mode `standalone` préservés).
-- Routes existantes `/delete-account`, `/photo-capture`, `/admin`, `/login`, `/profile`, `/`.
-- Workspace principal (`/Users/baptistebriziou/Projects/pubrush`) et travail local `mobile/tests/timer-reconnect.test.cjs` préservés à l'identique (SHA-256 vérifié avant et après : `1b72899d7506717d138854c84e2748b738fc52c6637795f899275f13dc5284d3`).
+- `mobile/` (code, configuration `@pubrush-tester/mobile`, tests locaux dont `mobile/tests/timer-reconnect.test.cjs` intact dans le workspace principal : SHA-256 `1b72899d...c5284d3`).
+- `pubrush-k8s/` (aucune mutation K8s ni manifeste multipod appliqué).
+- `web/Dockerfile` (`USER nextjs` UID 1001 et `standalone` intacts).
+- `/delete-account`, `/photo-capture`, `/admin`, `/login`, `/profile`, `/`.
 
 ---
 
-## 4. Résultats des tests et recette isolée HTTPS/WSS
+## 3. Résultats des validations locales et recette isolée HTTPS/WSS
 
 | Contrôle | Commande | Résultat |
 |---|---|---|
-| Tests web (unitaires + intégration DOM) | `cd web && node --test tests/join-page.test.cjs` | **PASS — 10/10** (`816 ms`) |
+| Tests web (unitaires + Codex P1/P2 + DOM) | `cd web && node --test tests/join-page.test.cjs` | **PASS — 17/17** |
 | TypeScript web | `cd web && npx tsc --noEmit` | **PASS — 0 erreur** |
-| Build Next.js standalone | `cd web && npm run build` | **PASS — 16/16 pages générées**, sortie `.next/standalone/server.js` valide |
-| Suite backend complète (incl. Photo Mystère & mixte) | `cd backend && PYTHONPATH=. .venv/bin/pytest` | **PASS — 198 passed, 1 skipped** (`10,96 s`) |
+| Build Next.js standalone | `cd web && npm run build` | **PASS — 16/16 pages**, `.next/standalone/server.js` |
+| Tests backend complets (incl. Photo Mystère, mixte, logs uvicorn) | `cd backend && PYTHONPATH=. .venv/bin/pytest` | **PASS — 200 passed, 1 skipped** |
+| Tests scripts Monopod | `python -m unittest discover -s pubrush-k8s/monopod/tests -v` | **PASS — 26/26 OK** |
 | TypeScript mobile | `cd mobile && npx tsc --noEmit` | **PASS — 0 erreur** |
-| Recette locale isolée HTTPS/WSS + Next.js standalone | Backend FastAPI TLS/WSS sur SQLite éphémère + Next.js standalone (`server.js`), zéro prod | **PASS** : `/join`, `/join/DEMO123`, `/photo-capture`, `/delete-account` (`HTTP 200`), en-têtes `no-store` + `no-referrer`, CORS, `PING/PONG`, GPS bidirectionnel, révocation `FRIEND_LOCATION_EXPIRED`, `BARATHON_NEXT_STEP`, clôture `BARATHON_STOPPED`. |
+| Recette locale isolée HTTPS/WSS + Next.js standalone + capture logs uvicorn | Backend FastAPI TLS/WSS sur SQLite éphémère + Next.js standalone (`server.js`), zéro prod | **PASS** : `/join`, `/join/DEMO123`, `/photo-capture`, `/delete-account` (`200`), en-têtes `no-store` + `no-referrer`, CORS, `PING/PONG`, GPS bidirectionnel, révocation `FRIEND_LOCATION_EXPIRED`, `BARATHON_NEXT_STEP`, `BARATHON_STOPPED`, **0 fuite JWT et 0 `ValueError` dans les logs réels uvicorn**. |
 
 ---
 
-## 5. Limites restantes connues
+## 4. Hors périmètre explicitement documenté (non implémenté dans ce lot)
 
-1. **Recette physique non exécutée :** aucun iPhone (Safari + Expo Go) ni Android (Chrome + Expo Go) physique n'a été manipulé par l'agent. Les scénarios Gate 0 et P1–P6 restent obligatoires avant tout merge ou déploiement.
-2. **Contrat navigateur premier plan :** sur Safari iOS et Chrome Android, la géolocalisation et la WebSocket sont suspendues écran verrouillé / onglet masqué ; le client web stoppe `watchPosition` à la mise en arrière-plan et resynchronise automatiquement au retour.
-3. **Stockage session invité (Lot 1 vs durcissement ultérieur) :** conformément à `WEB-QUALIFICATION-001` §5, le Lot 1 conserve le contrat backend existant (`localStorage` par code + `?token=` WSS, sans nouvelle infra). La migration vers un cookie `HttpOnly` + ticket WSS éphémère reste recommandée avant ouverture grand public (Lot 1B).
-4. **Avertissement sécurité Next.js `16.4.2` :** `npm run build` signale un avis de sécurité connu sur `next@16.4.2` (`registry.npmjs.org/-/npm/v1/security/advisories/bulk`). Par discipline de périmètre, la montée de version Next.js n'a pas été mélangée au Lot 1 ; elle est recommandée dans une PR dédiée de maintenance sécurité.
-5. **Absence d'environnement staging distant permanent dans K3s :** la recette physique multi-téléphones nécessite une exposition HTTPS/WSS isolée temporaire (procédure en §6).
+- **`WEB-SECURITY-001` (obligatoire avant ouverture publique) :** migration de la session invitée vers un cookie `HttpOnly`/`Secure`/`SameSite=Lax` + ticket WSS éphémère à usage unique et réduction de durée des jetons invités.
+- **Mise à jour de sécurité Next.js :** PR dédiée avant toute exposition publique (avis de sécurité connu sur `next@16.4.2`).
+- **Architecture multipod / Redis :** maintenue hors périmètre (production actuellement en monopod `1/1` qualifié).
+- **Interface organisateur web :** hors périmètre Lot 1 (l'organisateur utilise Expo Go).
+- **Notifications Web Push / PWA :** hors périmètre Lot 1.
+- **Régression mobile de navigation après inscription (`RegisterScreen` / `ux-nav-001`) :** hors périmètre, à corriger dans un fix mobile dédié.
 
 ---
 
-## 6. Instructions de recette physique (Safari iPhone & Chrome Android)
+## 5. Risques résiduels
 
-### A. Préparer la cible de recette HTTPS/WSS isolée (0 impact production)
-1. **Démarrer le backend isolé** (staging PostgreSQL local) :
+1. **Recette physique non encore exécutée** sur vrais iPhone (Safari + Expo Go) et Android (Chrome + Expo Go).
+2. **Limite plateforme navigateur :** GPS et WSS suspendus écran verrouillé / onglet masqué sur iOS et Android (reprise automatique au retour au premier plan).
+3. **Journaux reverse-proxy / tunnel tiers en recette :** les tunnels éphémères (`cloudflared`, `ngrok`, reverse-proxies) peuvent journaliser les query strings (`?token=...`) si leur niveau de log HTTP est verbeux -> **la recette doit rester privée, à accès restreint, avec comptes de test dédiés et logs HTTP de tunnel désactivés/non conservés**.
+4. **Durcissements pré-ouverture publique :** `WEB-SECURITY-001` et la mise à jour Next.js restent des prérequis avant exposition publique large.
+
+---
+
+## 6. Instructions de recette physique actualisées (privée, isolée, 0 impact production)
+
+### A. Préparer la cible HTTPS/WSS isolée (accès restreint & comptes de test dédiés)
+1. **Démarrer le backend staging isolé :**
    ```bash
    ./pubrush-k8s/staging/staging.sh start
    ```
-   *(Backend isolé sur `http://127.0.0.1:18000`, base PostgreSQL dédiée sur `127.0.0.1:15432` — aucune connexion à `api.pubrush.com` ni au cluster K3s.)*
-2. **Exposer le backend en HTTPS/WSS temporaire** (ex. Cloudflare Quick Tunnel ou ngrok) :
+   *(API locale `127.0.0.1:18000`, PostgreSQL dédié `127.0.0.1:15432` — zéro lien avec `api.pubrush.com` ou K3s prod.)*
+2. **Exposer l'API en HTTPS/WSS temporaire** (sans journaliser les query strings, accès restreint aux testeurs) :
    ```bash
-   cloudflared tunnel --url http://127.0.0.1:18000
-   # Noter l'URL obtenue, ex : https://<api-recette>.trycloudflare.com
+   cloudflared tunnel --loglevel warn --url http://127.0.0.1:18000
+   # Exemple : https://<api-recette>.trycloudflare.com
    ```
-3. **Construire et démarrer le web de la branche `feature/web-pilot-001` pointant sur l'API de recette** :
+3. **Construire et démarrer le serveur Next.js standalone avec ses assets statiques (`public` et `.next/static`) :**
    ```bash
    cd web
    NEXT_PUBLIC_API_URL="https://<api-recette>.trycloudflare.com" npm run build
+   cp -R public .next/standalone/public
+   cp -R .next/static .next/standalone/.next/static
    PORT=3001 HOSTNAME=127.0.0.1 node .next/standalone/server.js
    ```
-4. **Exposer le web de recette en HTTPS** :
+4. **Exposer le web de recette en HTTPS :**
    ```bash
-   cloudflared tunnel --url http://127.0.0.1:3001
-   # Noter l'URL obtenue, ex : https://<web-recette>.trycloudflare.com
+   cloudflared tunnel --loglevel warn --url http://127.0.0.1:3001
+   # Exemple : https://<web-recette>.trycloudflare.com
    ```
-5. **Autoriser l'origine web de recette dans `backend/.env.staging`** :
-   Ajouter `ALLOWED_ORIGINS=https://<web-recette>.trycloudflare.com,https://pubrush.com` dans `backend/.env.staging` et redémarrer uniquement le conteneur staging (`docker compose -p pubrush-photo-staging -f pubrush-k8s/staging/docker-compose.staging.yml restart backend-photo`).
-6. **Nettoyage en fin de recette :** couper les tunnels et exécuter `./pubrush-k8s/staging/staging.sh destroy`.
+5. **Mettre à jour `backend/.env.staging` et recréer le conteneur staging** *(un simple `restart` ne recharge pas `env_file` !)* :
+   - Définir `ALLOWED_ORIGINS=https://<web-recette>.trycloudflare.com`
+   - Pour tester Photo Mystère en recette : définir `PHOTO_MYSTERY_ENABLED=true`, `PHOTO_MYSTERY_ALLOWLIST=<comptes-test-dedies>`, et pointer l'URL web de capture sur `https://<web-recette>.trycloudflare.com/photo-capture`.
+   - Recréer le conteneur backend staging :
+     ```bash
+     docker compose -p pubrush-photo-staging -f pubrush-k8s/staging/docker-compose.staging.yml up -d --force-recreate backend-photo
+     ```
+   - Vérifier les journaux du conteneur (`docker logs pubrush-photo-staging-backend`) : confirmer la présence de `token=[REDACTED]` et **l'absence totale de JWT en clair**.
+6. **Client organisateur pour les scénarios mixtes (P1–P7) :**
+   - **Gate 0 (distribution EAS existante)** s'exécute **séparément** sur la preview déjà publiée de `@pubrush-tester/mobile` (groupes iOS `e8e67ef8-...` et Android `497d829e-...`, sans Metro ni Mac allumé, vers `api.pubrush.com` en lecture/accueil).
+   - **Scénarios mixtes (P1–P7)** : lancer le bundle organisateur pointé sur `EXPO_PUBLIC_API_URL=https://<api-recette>.trycloudflare.com` (et `EXPO_PUBLIC_WEB_URL=https://<web-recette>.trycloudflare.com/photo-capture` pour Photo Mystère) avec des comptes de test dédiés afin de ne jamais écrire en production.
+7. **Nettoyage en fin de recette :** couper les tunnels et exécuter `./pubrush-k8s/staging/staging.sh destroy`.
 
-### B. Protocole de recette sur appareils réels (4G/5G cellulaire recommandé)
-**Prérequis :** 1 iPhone (Safari + Expo Go SDK 58), 1 Android (Chrome + Expo Go SDK 58).
-
-| # | Scénario | Manipulation | Critère PASS |
-|---|---|---|---|
-| **G0** | **Expo Go à froid sans Metro ni Mac** | Couper Metro, éteindre/mettre en veille le Mac. En 4G/5G, ouvrir Expo Go SDK 58 sur iPhone puis Android -> `@pubrush-tester/mobile` branche `preview` (ou permaliens groupe iOS `e8e67ef8-...` / Android `497d829e-...`). | L'app charge Build #89 (`4d2c62c`), affiche l'accueil et fonctionne sur les deux OS. |
-| **P1** | **Lien, code, pseudo & reload** | Ouvrir `https://<web-recette>/join`, saisir le code du barathon de recette, puis rejoindre avec un pseudo sur Safari iPhone et Chrome Android. Recharger la page (pull-to-refresh). Tenter le même pseudo dans un onglet privé. | Même identité conservée après reload ; collision pseudo affiche un message clair (`409`) ; code invalide affiche `Barathon introuvable`. |
-| **P2** | **GPS refusé puis activé (bidirectionnel)** | Cliquer « Activer GPS » -> **Refuser** une première fois -> vérifier parcours + carte + itinéraire piéton. Autoriser ensuite le GPS dans les réglages navigateur et réactiver « Activer GPS ». | Refus non bloquant ; après accord, le marqueur invité web apparaît côté organisateur et réciproquement (< 10 s), sans coordonnées dans `localStorage`. |
-| **P3** | **Carte interactive & changement d'étape** | Basculer sur l'onglet « Carte » puis « Parcours ». L'organisateur avance à l'étape suivante (`next-step`). | L'étape active et le compteur de progression se mettent à jour en `< 3 s` sans rechargement sur Safari et Chrome. |
-| **P4** | **Verrouillage écran (60–90 s) & expiration** | Verrouiller iPhone et Android 75 s pendant que l'organisateur avance d'une étape. Déverrouiller et revenir sur l'onglet. | GPS arrêté pendant le verrouillage ; au retour, reconnexion WSS auto, étape à jour en `<= 5 s`, aucun marqueur expiré (> 60 s) figé. |
-| **P5** | **Perte réseau / mode avion** | Activer le mode avion 15 s puis rétablir la 4G. | Bandeau « Connexion réseau perdue » affiché, liste consultable ; au retour réseau, reconnexion auto + disparition du bandeau + synchro en `<= 5 s`. |
-| **P6** | **Révocation & clôture** | Exclure un invité test (vérifier écran « Accès interrompu » + disparition de son pin chez l'autre participant). Puis terminer le barathon (`/finish`). | Écran « Barathon terminé ! » sans bandeau hors-ligne, GPS arrêté, positions amis vidées, zéro reconnexion en boucle. |
-| **P7** | **Non-régression web critique** | Ouvrir `/delete-account` et `/photo-capture` sur Safari iPhone et Chrome Android. | Les deux pages chargent et restent pleinement opérationnelles hors application mobile. |
-
----
-
-## 7. Temps consommé & estimation restante
-
-- **Temps agent réellement consommé :** **~15 min (0,25 h)** — début `2026-12-04T18:40:51Z`, fin `2026-12-04T18:55:30Z` (analyse des rapports, worktree isolé, implémentation modules & UI, ajout broadcast révocation backend, 12 nouveaux tests web/backend, build standalone Next.js, recette isolée HTTPS/WSS, rapport).
-- **Estimation du temps humain restant :** **3 à 5 h** :
-  - Revue de code & PR : `0,5 – 1 h`
-  - Mise en place du tunnel HTTPS/WSS de recette isolée : `0,5 – 1 h`
-  - Recette physique iPhone Safari + Chrome Android + Gate 0 Expo Go (G0, P1–P7) et corrections éventuelles mineures de terrain : `2 – 3 h`
+### B. Scénarios physiques (iPhone Safari + Android Chrome, réseau 4G/5G)
+- **G0 :** Expo Go SDK 58 à froid sans Metro ni Mac sur les deux groupes `preview` (`@pubrush-tester/mobile`) iOS et Android.
+- **P1 :** Invitation `/join` + `/join/[code]`, reload identité conservée, collision pseudo `409`, code inconnu `404`.
+- **P2 :** Refus GPS non bloquant -> autorisation GPS opt-in -> visibilité croisée mobile/web, vérification DevTools/proxy que les tuiles CARTO/OSM restent bornées au périmètre des étapes et que `localStorage` ne contient aucune coordonnée GPS.
+- **P3 :** Changement d'étape (`next-step`), remplacement et ajout d'étape synchronisés `< 3 s` sans rechargement.
+- **P4 :** Verrouillage écran `60–90 s` : arrêt GPS en arrière-plan, reprise `<= 5 s`, marqueurs expirés (> 60 s) disparus sans prolongation artificielle.
+- **P5 :** Mode avion `15 s` -> retour 4G : bandeau dégradé puis reconnexion auto + réconciliation REST `<= 5 s` sans doublon de sockets.
+- **P6 :** Révocation d'un invité (arrêt immédiat GPS, suppression JWT, disparition du marqueur chez les autres) puis clôture `/finish` (écran de fin sans faux « En direct » ni bandeau hors-ligne, zéro boucle de reconnexion).
+- **P7 :** Non-régression `/delete-account` et `/photo-capture` hors application mobile.
 
 ---
 
-## 8. Git & Livraison
+## 7. Temps agent réellement consommé
 
-- **Branche :** `feature/web-pilot-001` (basée sur `origin/main` = `4d2c62c`)
-- **Politique de livraison respectée :** aucun push sur `main`, aucune fusion automatique, aucun déploiement production, aucune mutation Kubernetes/PostgreSQL.
+- **Lot initial `WEB-PILOT-001` (4 déc. 2026) :** `14 min 28 s` (`18:40:51Z -> 18:55:19Z`).
+- **Passe de correction `WEB-PILOT-001-C1` (11 déc. 2026) :** `~14 min` (`09:02:09Z -> ~09:16:00Z`).
+- **Cumul total agent :** `~28 min (~0,47 h)`.
+- **Estimation temps humain restant :** `3 à 5 h` (relecture Codex / propriétaire PR #6, montage tunnel recette isolée, recette physique G0 + P1–P7 sur iPhone et Android).

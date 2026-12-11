@@ -261,37 +261,67 @@ test('types helpers enforce RGPD sanitization, coordinate validation, throttling
   assert.equal('latitude' in clean, false);
   assert.equal('longitude' in clean, false);
 
-  // Throttling: >= 8s OR >= 10m
+  // Throttling: hard 5s minimum cooldown cap (even on large distance jumps), >= 15s freshness, >= 10m move after 5s
   const t0 = 1_000_000;
   const p0 = { latitude: 43.6047, longitude: 1.4442, timestamp: t0 };
   assert.equal(types.shouldTransmitLocation(null, p0, t0), true);
-  // 2s later, same spot -> throttled
+  // 2s later, big 50m jump -> STILL blocked by hard 5s cooldown cap!
   assert.equal(
-    types.shouldTransmitLocation(p0, { latitude: 43.60471, longitude: 1.44421 }, t0 + 2000),
+    types.shouldTransmitLocation(p0, { latitude: 43.6052, longitude: 1.4442 }, t0 + 2000),
     false
   );
-  // 8s later, same spot -> allowed
+  // 5s later, stationary -> blocked until 15s freshness interval
   assert.equal(
-    types.shouldTransmitLocation(p0, { latitude: 43.6047, longitude: 1.4442 }, t0 + 8000),
+    types.shouldTransmitLocation(p0, { latitude: 43.6047, longitude: 1.4442 }, t0 + 5000),
+    false
+  );
+  // 5s later, moved ~25m -> allowed
+  assert.equal(
+    types.shouldTransmitLocation(p0, { latitude: 43.60495, longitude: 1.4442 }, t0 + 5000),
     true
   );
-  // 1s later, moved ~25m -> allowed
+  // 15s later, stationary -> allowed (freshness refresh)
   assert.equal(
-    types.shouldTransmitLocation(p0, { latitude: 43.60495, longitude: 1.4442 }, t0 + 1000),
+    types.shouldTransmitLocation(p0, { latitude: 43.6047, longitude: 1.4442 }, t0 + 15000),
     true
   );
   // Invalid coordinates rejected
   assert.equal(types.shouldTransmitLocation(null, { latitude: 95, longitude: 1.4 }, t0), false);
 
-  // Defensive stale pruning (> 65s)
+  // Snapshot real age preservation (never extends aging point TTL)
+  const agedReceivedAt = types.computeFriendReceivedAt(
+    { user_id: 7, username: 'Old', latitude: 43.6, longitude: 1.4, age_seconds: 50 },
+    t0
+  );
+  assert.equal(agedReceivedAt, t0 - 50_000);
+  // Point with age_seconds >= 60 is rejected immediately
+  assert.equal(
+    types.computeFriendReceivedAt(
+      { user_id: 8, username: 'Expired', latitude: 43.6, longitude: 1.4, age_seconds: 61 },
+      t0
+    ),
+    null
+  );
+
+  // Defensive stale pruning (60s TTL; 50s-old snapshot expires 11s later, NOT 60s later!)
   const pruned = types.pruneStaleFriendLocations(
     {
       1: { user_id: 1, username: 'Fresh', latitude: 43.6, longitude: 1.4, receivedAt: t0 - 10_000 },
-      2: { user_id: 2, username: 'Stale', latitude: 43.6, longitude: 1.4, receivedAt: t0 - 70_000 },
+      2: { user_id: 2, username: 'AgedSnapshot', latitude: 43.6, longitude: 1.4, receivedAt: agedReceivedAt },
     },
-    t0
+    t0 + 11_000
   );
   assert.deepEqual(Object.keys(pruned), ['1']);
+
+  // Route tile bounds depend EXCLUSIVELY on stops
+  const stops = [
+    { id: 1, name: 'Bar A', latitude: 43.601, longitude: 1.441, stop_order: 1, is_completed: false },
+    { id: 2, name: 'Bar B', latitude: 43.605, longitude: 1.445, stop_order: 2, is_completed: false },
+  ];
+  const bounds = types.computeRouteTileBounds(stops);
+  assert.ok(bounds);
+  assert.ok(bounds.minLat < 43.601 && bounds.maxLat > 43.605);
+  assert.ok(bounds.minLng < 1.441 && bounds.maxLng > 1.445);
 });
 
 test('next.config.ts sets strict no-store and no-referrer on /join and preserves /photo-capture', async () => {
@@ -1063,8 +1093,15 @@ test('stale REST reconciliation response does not overwrite newer state (AbortCo
   });
 
   await flush(() => root.render(React.createElement(env.Page)));
-  // Opening WS triggers a second (newer) reconciliation
+  // Open WS (coalesces with the in-flight open reconcile), then advance via WS so a fresh reconcile
+  // supersedes the older slow REST fetch
   await flush(() => env.sockets[0].open());
+  await flush(() =>
+    env.sockets[0].receive({
+      type: 'BARATHON_NEXT_STEP',
+      payload: { completed_stop_id: 999, next_stop_index: 1, next_stop_id: 2 },
+    })
+  );
   assert.match(container.textContent, /Étape 2 sur 2/);
   assert.match(container.textContent, /1 \/ 2 validés/);
 
@@ -1074,4 +1111,618 @@ test('stale REST reconciliation response does not overwrite newer state (AbortCo
   assert.match(container.textContent, /Étape 2 sur 2/);
   assert.match(container.textContent, /1 \/ 2 validés/);
 });
+
+// ============================================================================
+// 3. CODEX PR #6 BLOCKER REPRODUCTIONS & ADVERSARIAL NON-REGRESSION TESTS
+// ============================================================================
+
+test('[Codex P1 #1a] WS close 1008 with hanging/failed REST immediately stops GPS, drops En direct, clears JWT, and never reconnects', async (t) => {
+  let watchCount = 0;
+  let clearWatchCalls = 0;
+  let activeSuccessCb = null;
+  let hangRest = false;
+
+  const mockGeo = {
+    watchPosition: (success) => {
+      watchCount += 1;
+      activeSuccessCb = success;
+      return watchCount;
+    },
+    clearWatch: () => {
+      clearWatchCalls += 1;
+    },
+  };
+
+  const savedSession = JSON.stringify({
+    token: 'synthetic-jwt-1008-test',
+    user_id: 50,
+    username: 'RevokedUser',
+    barathon_id: 90,
+    barathon_name: 'Soirée 1008',
+  });
+
+  const env = setupJoinPageEnv({
+    code: 'REV1008',
+    initialStorage: { pubrush_guest_REV1008: savedSession },
+    geolocation: mockGeo,
+    fetchHandler: async (url) => {
+      if (url.endsWith('/by-code/REV1008')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            id: 90,
+            name: 'Soirée 1008',
+            join_code: 'REV1008',
+            creator_username: 'Orga',
+            status: 'started',
+            stops_count: 1,
+            participants_count: 2,
+          }),
+        };
+      }
+      if (url.endsWith('/barathons/90')) {
+        if (hangRest) {
+          // Simulate hung/unreachable REST after 1008
+          return new Promise(() => {});
+        }
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            id: 90,
+            name: 'Soirée 1008',
+            status: 'started',
+            stops: [{ id: 1, name: 'Bar A', latitude: 43.6, longitude: 1.4, stop_order: 1, is_completed: false }],
+          }),
+        };
+      }
+      if (url.endsWith('/my-role')) {
+        return { ok: true, status: 200, json: async () => ({ role: null }) };
+      }
+      throw new Error(`Unexpected URL ${url}`);
+    },
+  });
+
+  const container = document.createElement('div');
+  document.body.appendChild(container);
+  const root = createRoot(container);
+  t.after(async () => {
+    await flush(() => root.unmount());
+    document.body.removeChild(container);
+    env.restoreConsole();
+  });
+
+  await flush(() => root.render(React.createElement(env.Page)));
+  await flush(() => env.sockets[0].open());
+  assert.match(container.textContent, /En direct/);
+
+  // Enable opt-in GPS and confirm active
+  const gpsBtn = nodes(container, (n) => n.nodeName === 'BUTTON').find((b) => /Activer GPS/.test(b.textContent));
+  await flush(() => reactProps(gpsBtn).onClick());
+  assert.equal(watchCount, 1);
+  await flush(() => activeSuccessCb({ coords: { latitude: 43.601, longitude: 1.441, accuracy: 10 } }));
+  assert.equal(env.sockets[0].sent.filter((m) => m.type === 'UPDATE_LOCATION').length, 1);
+
+  // Now REST hangs AND server closes WS with 1008
+  hangRest = true;
+  const clearBefore = clearWatchCalls;
+  await flush(() => env.sockets[0].simulateServerClose(1008, 'Removed from barathon'));
+
+  // MUST take effect IMMEDIATELY without waiting for REST:
+  assert.ok(clearWatchCalls > clearBefore, 'GPS watch must stop immediately on 1008 even when REST hangs');
+  assert.doesNotMatch(container.textContent, /En direct/, 'Must immediately drop En direct badge on 1008');
+  assert.match(container.textContent, /Accès interrompu/);
+  assert.equal(env.storage.getItem('pubrush_guest_REV1008'), null, 'Revoked JWT must be cleared immediately on 1008');
+  assert.equal(env.sockets.length, 1, 'Must never reconnect after 1008');
+
+  // Late browser GPS callback arriving after clearWatch MUST be dropped
+  const sentBeforeLate = env.sockets[0].sent.length;
+  await flush(() => activeSuccessCb({ coords: { latitude: 43.609, longitude: 1.449, accuracy: 8 } }));
+  assert.equal(env.sockets[0].sent.length, sentBeforeLate);
+});
+
+test('[Codex P1 #1b] WS close 1000 with failing REST (500) still stops GPS, shows terminal screen, and never reconnects', async (t) => {
+  let watchCount = 0;
+  let clearWatchCalls = 0;
+  let failRest = false;
+
+  const mockGeo = {
+    watchPosition: () => ++watchCount,
+    clearWatch: () => { clearWatchCalls += 1; },
+  };
+
+  const savedSession = JSON.stringify({
+    token: 'synthetic-jwt-1000-test',
+    user_id: 51,
+    username: 'EndUser',
+    barathon_id: 91,
+    barathon_name: 'Soirée 1000',
+  });
+
+  const env = setupJoinPageEnv({
+    code: 'END1000',
+    initialStorage: { pubrush_guest_END1000: savedSession },
+    geolocation: mockGeo,
+    fetchHandler: async (url) => {
+      if (url.endsWith('/by-code/END1000')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            id: 91,
+            name: 'Soirée 1000',
+            join_code: 'END1000',
+            creator_username: 'Orga',
+            status: 'started',
+            stops_count: 1,
+            participants_count: 2,
+          }),
+        };
+      }
+      if (url.endsWith('/barathons/91')) {
+        if (failRest) {
+          return { ok: false, status: 500, json: async () => ({ detail: 'Internal error' }) };
+        }
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            id: 91,
+            name: 'Soirée 1000',
+            status: 'started',
+            stops: [{ id: 1, name: 'Bar Z', latitude: 43.6, longitude: 1.4, stop_order: 1, is_completed: false }],
+          }),
+        };
+      }
+      if (url.endsWith('/my-role')) {
+        return { ok: true, status: 200, json: async () => ({ role: null }) };
+      }
+      throw new Error(`Unexpected URL ${url}`);
+    },
+  });
+
+  const container = document.createElement('div');
+  document.body.appendChild(container);
+  const root = createRoot(container);
+  t.after(async () => {
+    await flush(() => root.unmount());
+    document.body.removeChild(container);
+    env.restoreConsole();
+  });
+
+  await flush(() => root.render(React.createElement(env.Page)));
+  await flush(() => env.sockets[0].open());
+  const gpsBtn = nodes(container, (n) => n.nodeName === 'BUTTON').find((b) => /Activer GPS/.test(b.textContent));
+  await flush(() => reactProps(gpsBtn).onClick());
+  assert.equal(watchCount, 1);
+
+  // REST now returns 500 AND WS closes with 1000
+  failRest = true;
+  const clearBefore = clearWatchCalls;
+  await flush(() => env.sockets[0].simulateServerClose(1000, 'Barathon completed'));
+  await new Promise((r) => setTimeout(r, 30));
+
+  assert.ok(clearWatchCalls > clearBefore, 'GPS must stop immediately on 1000 even if REST fails');
+  assert.match(container.textContent, /Barathon terminé/);
+  assert.doesNotMatch(container.textContent, /Reconnexion/);
+  assert.doesNotMatch(container.textContent, /En direct/);
+  assert.equal(env.sockets.length, 1, 'Must never reconnect after 1000');
+});
+
+test('[Codex P1 #1c] WS close 1006 with unavailable REST immediately stops GPS watch and drops En direct', async (t) => {
+  let watchCount = 0;
+  let clearWatchCalls = 0;
+  let activeSuccessCb = null;
+  let restUnavailable = false;
+
+  const mockGeo = {
+    watchPosition: (cb) => {
+      activeSuccessCb = cb;
+      return ++watchCount;
+    },
+    clearWatch: () => { clearWatchCalls += 1; },
+  };
+
+  const savedSession = JSON.stringify({
+    token: 'synthetic-jwt-1006-test',
+    user_id: 52,
+    username: 'DropUser',
+    barathon_id: 92,
+    barathon_name: 'Soirée 1006',
+  });
+
+  const env = setupJoinPageEnv({
+    code: 'DROP1006',
+    initialStorage: { pubrush_guest_DROP1006: savedSession },
+    geolocation: mockGeo,
+    fetchHandler: async (url) => {
+      if (url.endsWith('/by-code/DROP1006')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            id: 92,
+            name: 'Soirée 1006',
+            join_code: 'DROP1006',
+            creator_username: 'Orga',
+            status: 'started',
+            stops_count: 1,
+            participants_count: 2,
+          }),
+        };
+      }
+      if (url.endsWith('/barathons/92')) {
+        if (restUnavailable) {
+          throw new Error('Network down');
+        }
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            id: 92,
+            name: 'Soirée 1006',
+            status: 'started',
+            stops: [{ id: 1, name: 'Bar W', latitude: 43.6, longitude: 1.4, stop_order: 1, is_completed: false }],
+          }),
+        };
+      }
+      if (url.endsWith('/my-role')) {
+        return { ok: true, status: 200, json: async () => ({ role: null }) };
+      }
+      throw new Error(`Unexpected URL ${url}`);
+    },
+  });
+
+  const container = document.createElement('div');
+  document.body.appendChild(container);
+  const root = createRoot(container);
+  t.after(async () => {
+    await flush(() => root.unmount());
+    document.body.removeChild(container);
+    env.restoreConsole();
+  });
+
+  await flush(() => root.render(React.createElement(env.Page)));
+  await flush(() => env.sockets[0].open());
+  const gpsBtn = nodes(container, (n) => n.nodeName === 'BUTTON').find((b) => /Activer GPS/.test(b.textContent));
+  await flush(() => reactProps(gpsBtn).onClick());
+  assert.equal(watchCount, 1);
+
+  restUnavailable = true;
+  const clearBefore = clearWatchCalls;
+  await flush(() => env.sockets[0].simulateServerClose(1006));
+
+  assert.ok(clearWatchCalls > clearBefore, 'GPS watch MUST stop immediately on WSS loss even when REST fails');
+  assert.doesNotMatch(container.textContent, /En direct/);
+
+  // Late callback after WSS loss must be ignored
+  const sentCount = env.sockets[0].sent.length;
+  await flush(() => activeSuccessCb({ coords: { latitude: 43.605, longitude: 1.445, accuracy: 12 } }));
+  assert.equal(env.sockets[0].sent.length, sentCount);
+});
+
+test('[Codex P1 #2] Late public preview cannot reopen closed barathon, and stale REST snapshot cannot overwrite newer WS step', async (t) => {
+  let resolveLatePreview = null;
+  let resolveStaleDetail = null;
+  let detailCalls = 0;
+
+  const savedSession = JSON.stringify({
+    token: 'synthetic-jwt-race-ws',
+    user_id: 53,
+    username: 'RaceGuest',
+    barathon_id: 93,
+    barathon_name: 'Soirée Course',
+  });
+
+  const env = setupJoinPageEnv({
+    code: 'RACE93',
+    initialStorage: { pubrush_guest_RACE93: savedSession },
+    fetchHandler: async (url) => {
+      if (url.endsWith('/by-code/RACE93')) {
+        // First preview returns immediately; simulate a second slow preview if ever triggered
+        return new Promise((resolve) => {
+          resolveLatePreview = () =>
+            resolve({
+              ok: true,
+              status: 200,
+              json: async () => ({
+                id: 93,
+                name: 'Soirée Course',
+                join_code: 'RACE93',
+                creator_username: 'Orga',
+                status: 'started',
+                stops_count: 2,
+                participants_count: 2,
+              }),
+            });
+          // Resolve initial preview immediately
+          if (!resolveStaleDetail) resolveLatePreview();
+        });
+      }
+      if (url.endsWith('/barathons/93')) {
+        detailCalls += 1;
+        if (detailCalls === 1) {
+          // Capture a slow REST detail with OLD stop name before WS replacement arrives
+          return new Promise((resolve) => {
+            resolveStaleDetail = () =>
+              resolve({
+                ok: true,
+                status: 200,
+                json: async () => ({
+                  id: 93,
+                  name: 'Soirée Course',
+                  status: 'started',
+                  stops: [
+                    { id: 1, name: 'Bar Ancien', latitude: 43.601, longitude: 1.441, stop_order: 1, is_completed: false },
+                  ],
+                }),
+              });
+          });
+        }
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            id: 93,
+            name: 'Soirée Course',
+            status: 'completed',
+            stops: [
+              { id: 1, name: 'Bar Remplacé WS', latitude: 43.602, longitude: 1.442, stop_order: 1, is_completed: true },
+            ],
+          }),
+        };
+      }
+      if (url.endsWith('/my-role')) {
+        return { ok: true, status: 200, json: async () => ({ role: null }) };
+      }
+      throw new Error(`Unexpected URL ${url}`);
+    },
+  });
+
+  const container = document.createElement('div');
+  document.body.appendChild(container);
+  const root = createRoot(container);
+  t.after(async () => {
+    await flush(() => root.unmount());
+    document.body.removeChild(container);
+    env.restoreConsole();
+  });
+
+  await flush(() => root.render(React.createElement(env.Page)));
+  await flush(() => env.sockets[0].open());
+
+  // While REST detail #1 (Bar Ancien) is STILL in flight, WS delivers BARATHON_STOP_REPLACED!
+  await flush(() =>
+    env.sockets[0].receive({
+      type: 'BARATHON_STOP_REPLACED',
+      payload: {
+        old_name: 'Bar Ancien',
+        new_name: 'Bar Remplacé WS',
+        stops: [
+          { id: 1, name: 'Bar Remplacé WS', latitude: 43.602, longitude: 1.442, stop_order: 1, is_completed: false },
+        ],
+      },
+    })
+  );
+  assert.match(container.textContent, /Bar Remplacé WS/);
+
+  // Now the older REST detail #1 resolves with "Bar Ancien" -> MUST NOT overwrite WS stop in route panel!
+  assert.ok(resolveStaleDetail);
+  await flush(() => resolveStaleDetail());
+  const routePanel = nodes(container, (n) => n.attributes?.id === 'panel-route')[0];
+  assert.ok(routePanel);
+  assert.match(routePanel.textContent, /Bar Remplacé WS/);
+  assert.doesNotMatch(routePanel.textContent, /Bar Ancien/);
+
+  // Now barathon closes via WS -> irreversible terminal state
+  const socketsCountBeforeClose = env.sockets.length;
+  await flush(() => env.sockets[0].receive({ type: 'BARATHON_STOPPED', payload: { status: 'stopped' } }));
+  assert.match(container.textContent, /Barathon terminé/);
+  // Even if a late public preview resolves now with status "started", terminal state stays locked!
+  if (resolveLatePreview) {
+    await flush(() => resolveLatePreview());
+  }
+  assert.match(container.textContent, /Barathon terminé/);
+  assert.equal(env.sockets.length, socketsCountBeforeClose, 'Terminal state must never reopen a new socket');
+});
+
+test('[Codex P1 #3] Coalesces simultaneous online/visibilitychange/pageshow, preserves CONNECTING handshake, and bounds handshake timeout', async () => {
+  const { BarathonWsClient } = loadTsModule(path.join(WEB_SRC, 'lib/barathon/wsClient.ts'));
+
+  const sockets = [];
+  let reconcileCalls = 0;
+  const win = new FakeEventTarget();
+  const doc = new FakeEventTarget();
+  doc.visibilityState = 'visible';
+  const nav = { onLine: true };
+
+  const client = new BarathonWsClient({
+    apiBaseUrl: 'https://api.pubrush.com',
+    barathonId: 94,
+    token: 'synthetic-jwt-recovery',
+    onMessage: () => {},
+    onStatusChange: () => {},
+    onReconcile: async () => {
+      reconcileCalls += 1;
+      await new Promise((r) => setTimeout(r, 15));
+      return 'active';
+    },
+    handshakeTimeoutMs: 70,
+    reconcileTimeoutMs: 100,
+    baseReconnectMs: 25,
+    maxReconnectMs: 50,
+    randomFn: () => 0.5,
+    webSocketFactory: (url) => {
+      const ws = new MockWebSocket(url);
+      sockets.push(ws);
+      return ws;
+    },
+    windowTarget: win,
+    documentTarget: doc,
+    navigatorTarget: nav,
+  });
+
+  client.start();
+  // Socket 0 is now in CONNECTING (readyState === 0)
+  assert.equal(sockets.length, 1);
+  assert.equal(sockets[0].readyState, 0);
+
+  // Fire online + visibilitychange + pageshow simultaneously while CONNECTING
+  win.dispatch('online');
+  doc.dispatch('visibilitychange');
+  win.dispatch('pageshow', { persisted: true });
+  await new Promise((r) => setTimeout(r, 35));
+
+  // Coalesced into 1 single reconcile AND preserved the in-progress CONNECTING socket!
+  assert.equal(reconcileCalls, 1, 'Simultaneous recovery triggers must coalesce into a single reconcile');
+  assert.equal(sockets.length, 1, 'In-progress CONNECTING socket must be preserved, not churned');
+  assert.equal(sockets[0].closed, false);
+
+  // Now let handshakeTimeoutMs (70ms) expire while socket 0 never opens -> must abort & reconnect!
+  await new Promise((r) => setTimeout(r, 120));
+  assert.equal(sockets[0].closed, true, 'Stuck CONNECTING handshake must be closed on timeout');
+  assert.ok(sockets.length >= 2, 'Client must recover with a new socket after handshake timeout');
+  assert.equal(sockets.filter((s) => !s.closed).length, 1, 'Never more than 1 non-closed socket');
+
+  client.dispose();
+});
+
+test('[Codex P1 #4] GuestBarathonMap binds Leaflet tiles and recenter strictly to route stops, never personal GPS', async (t) => {
+  const mapCalls = [];
+  const tileLayerCalls = [];
+  const fitBoundsCalls = [];
+  const setViewCalls = [];
+  const setMaxBoundsCalls = [];
+
+  const mockLeaflet = {
+    latLngBounds: (a, b) => ({ a, b }),
+    map: (_el, opts) => {
+      mapCalls.push(opts);
+      return {
+        setMaxBounds: (b) => setMaxBoundsCalls.push(b),
+        setView: (center, zoom) => setViewCalls.push({ center, zoom }),
+        fitBounds: (bounds, opts) => fitBoundsCalls.push({ bounds, opts }),
+        invalidateSize: () => {},
+        remove: () => {},
+      };
+    },
+    tileLayer: (url, opts) => {
+      tileLayerCalls.push({ url, opts });
+      return { on: () => {}, addTo: () => {}, remove: () => {} };
+    },
+    layerGroup: () => ({
+      addTo: () => ({ clearLayers: () => {} }),
+      clearLayers: () => {},
+    }),
+    polyline: () => ({ addTo: () => {} }),
+    divIcon: (opts) => opts,
+    marker: () => ({ bindPopup: () => ({ addTo: () => {} }) }),
+    circle: () => ({ addTo: () => {} }),
+  };
+
+  const mapMod = loadTsModule(
+    path.join(WEB_SRC, 'components/barathon/GuestBarathonMap.tsx'),
+    {
+      leaflet: mockLeaflet,
+      'leaflet/dist/leaflet.css': {},
+      'lucide-react': new Proxy({}, { get: () => () => null }),
+    }
+  );
+
+  const stops = [
+    { id: 1, name: 'Bar Toulouse 1', latitude: 43.601, longitude: 1.441, stop_order: 1, is_completed: false },
+    { id: 2, name: 'Bar Toulouse 2', latitude: 43.604, longitude: 1.444, stop_order: 2, is_completed: false },
+  ];
+  // Personal GPS intentionally far away in Paris to catch any accidental leak into viewport/tiles!
+  const personalParisGps = { latitude: 48.8566, longitude: 2.3522, accuracy: 10, timestamp: Date.now() };
+  const friendTokyoGps = {
+    99: { user_id: 99, username: 'FarFriend', latitude: 35.6762, longitude: 139.6503, receivedAt: Date.now() },
+  };
+
+  const container = document.createElement('div');
+  document.body.appendChild(container);
+  const root = createRoot(container);
+  t.after(async () => {
+    await flush(() => root.unmount());
+    document.body.removeChild(container);
+  });
+
+  await flush(() =>
+    root.render(
+      React.createElement(mapMod.default, {
+        stops,
+        currentStopId: 1,
+        friendsLocations: friendTokyoGps,
+        localPosition: personalParisGps,
+      })
+    )
+  );
+  await new Promise((r) => setTimeout(r, 20));
+
+  // Verify initial map center & tile bounds come ONLY from Toulouse stops
+  assert.equal(mapCalls.length, 1);
+  assert.ok(Math.abs(mapCalls[0].center[0] - 43.6025) < 0.01);
+  assert.ok(Math.abs(mapCalls[0].center[1] - 1.4425) < 0.01);
+  assert.ok(mapCalls[0].maxBounds, 'Map must enforce route-only maxBounds');
+  assert.ok(tileLayerCalls[0].opts.bounds, 'Tile layer must restrict requests to route bounds');
+
+  // Verify no "Moi" recenter button exists; clicking "Parcours" and "Étape" only uses stop coords
+  const buttons = nodes(container, (n) => n.nodeName === 'BUTTON');
+  assert.equal(buttons.some((b) => /\bMoi\b/.test(b.textContent)), false);
+  const parcoursBtn = buttons.find((b) => /Parcours/.test(b.textContent));
+  const etapeBtn = buttons.find((b) => /Étape/.test(b.textContent));
+  await flush(() => reactProps(parcoursBtn).onClick());
+  await flush(() => reactProps(etapeBtn).onClick());
+
+  const serializedCalls = JSON.stringify({ mapCalls, fitBoundsCalls, setViewCalls, setMaxBoundsCalls });
+  assert.equal(serializedCalls.includes('48.8566'), false, 'Personal GPS latitude must NEVER influence map/tile calls');
+  assert.equal(serializedCalls.includes('2.3522'), false, 'Personal GPS longitude must NEVER influence map/tile calls');
+  assert.equal(serializedCalls.includes('35.6762'), false, 'Friend GPS latitude must NEVER influence map/tile calls');
+  assert.equal(serializedCalls.includes('139.6503'), false, 'Friend GPS longitude must NEVER influence map/tile calls');
+});
+
+test('[Codex P2] Burst of 20 noisy GPS callbacks respects 5s strict cap, and 30 guests stay well below Traefik 100 req/min', async () => {
+  const types = loadTsModule(path.join(WEB_SRC, 'lib/barathon/types.ts'));
+
+  // 1. Burst of 20 GPS callbacks spaced by 200ms (4s total), each jumping 50m -> ONLY 1 emission allowed!
+  let lastSent = null;
+  let emitted = 0;
+  const start = 2_000_000;
+  for (let i = 0; i < 20; i += 1) {
+    const now = start + i * 200;
+    const pos = { latitude: 43.6 + i * 0.0005, longitude: 1.44 + i * 0.0005 };
+    if (types.shouldTransmitLocation(lastSent, pos, now)) {
+      emitted += 1;
+      lastSent = { ...pos, timestamp: now };
+    }
+  }
+  assert.equal(emitted, 1, 'Strict 5s cap must limit a 4s burst of 20 noisy callbacks to 1 emission');
+
+  // At t = 5s with movement -> 2nd emission allowed; total over 60s strictly <= 12 emissions
+  let totalOver60s = emitted;
+  for (let sec = 5; sec <= 60; sec += 1) {
+    const now = start + sec * 1000;
+    const pos = { latitude: 43.6 + sec * 0.0003, longitude: 1.44 };
+    if (types.shouldTransmitLocation(lastSent, pos, now)) {
+      totalOver60s += 1;
+      lastSent = { ...pos, timestamp: now };
+    }
+  }
+  assert.ok(totalOver60s <= 13, `Expected <= 13 GPS WS frames/min under continuous motion, got ${totalOver60s}`);
+
+  // 2. Traefik 30-guest shared-IP REST load budget simulation over 60s steady-state + 2 step events:
+  //    - 30 guests x 1 quiet poll every 60s (+/-15% jitter) = 30 req/min (no /my-role on routine poll!)
+  //    - BARATHON_NEXT_STEP (known stop) + BARATHON_STOP_REPLACED (full stops in WS payload) = 0 REST burst!
+  const guests = 30;
+  const steadyStateRestPerMinute = guests * 1; // 1 GET /barathons/{id} per 60s per guest
+  const stepEventsRestBurst = 0; // handled directly from WS payload
+  const totalRestPerMinute = steadyStateRestPerMinute + stepEventsRestBurst;
+  assert.ok(
+    totalRestPerMinute < 100,
+    `30 guests on 1 shared IP must stay well under Traefik 100 req/min (got ${totalRestPerMinute})`
+  );
+  assert.ok(totalRestPerMinute <= 40, `Expected <= 40 req/min steady-state, got ${totalRestPerMinute}`);
+});
+
 

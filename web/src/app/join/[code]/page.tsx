@@ -36,6 +36,7 @@ import {
   ReconcileReason,
   WsConnectionStatus,
   applyNextStepToStops,
+  computeFriendReceivedAt,
   findCurrentStop,
   formatRelativeFreshness,
   getExternalDirectionsUrl,
@@ -46,7 +47,10 @@ import {
   sanitizeGuestSessionForStorage,
   sortStops,
 } from "@/lib/barathon/types";
-import { BarathonWsClient } from "@/lib/barathon/wsClient";
+import {
+  BarathonWsClient,
+  ImmediateCloseInfo,
+} from "@/lib/barathon/wsClient";
 import { useGuestGeolocation } from "@/lib/barathon/useGuestGeolocation";
 
 const GuestBarathonMap = dynamic(
@@ -64,11 +68,32 @@ const GuestBarathonMap = dynamic(
 const API_BASE_URL =
   process.env.NEXT_PUBLIC_API_URL || "https://api.pubrush.com";
 
-const QUIET_POLL_INTERVAL_MS = 35_000;
+/** Steady-state fallback poll interval when WS is healthy (60s +/-15% jitter => ~30 req/min for 30 guests on 1 IP). */
+const QUIET_POLL_BASE_MS = 60_000;
 const FRESHNESS_TICK_INTERVAL_MS = 10_000;
+const REST_TIMEOUT_MS = 8_000;
 
 function getGuestStorageKey(code: string): string {
   return `pubrush_guest_${code}`;
+}
+
+function makeSessionKey(session: GuestSession | null): string | null {
+  if (!session) return null;
+  return `${session.user_id}:${session.barathon_id}:${session.token}`;
+}
+
+function fetchWithTimeout(
+  url: string,
+  init: RequestInit,
+  controller: AbortController,
+  timeoutMs = REST_TIMEOUT_MS
+): Promise<Response> {
+  const timer = setTimeout(() => {
+    controller.abort();
+  }, timeoutMs);
+  return fetch(url, { ...init, signal: controller.signal }).finally(() => {
+    clearTimeout(timer);
+  });
 }
 
 export default function JoinBarathonPage() {
@@ -88,6 +113,7 @@ export default function JoinBarathonPage() {
   const [stops, setStops] = useState<BarathonStop[]>([]);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
   const [wsStatus, setWsStatus] = useState<WsConnectionStatus>("idle");
+  const [terminalLocked, setTerminalLocked] = useState(false);
   const [revokedMessage, setRevokedMessage] = useState<string | null>(null);
   const [lastSyncAt, setLastSyncAt] = useState<number | null>(null);
   const [reconciling, setReconciling] = useState(false);
@@ -98,22 +124,46 @@ export default function JoinBarathonPage() {
   const [nowMs, setNowMs] = useState<number>(() => Date.now());
 
   const wsClientRef = useRef<BarathonWsClient | null>(null);
+  const previewAbortRef = useRef<AbortController | null>(null);
   const reconcileAbortRef = useRef<AbortController | null>(null);
+  const inFlightReconcileRef = useRef<{
+    seq: number;
+    code: string;
+    sessionKey: string;
+    stateVersion: number;
+    promise: Promise<ReconcileOutcome>;
+  } | null>(null);
   const reconcileSeqRef = useRef(0);
+  const stateVersionRef = useRef(0);
+  const roleFetchedRef = useRef(false);
+  const startedReconcileTimerRef = useRef<ReturnType<typeof setTimeout> | null>(
+    null
+  );
   const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const codeRef = useRef(code);
   const sessionRef = useRef<GuestSession | null>(null);
+  const sessionKeyRef = useRef<string | null>(null);
   const previewRef = useRef<BarathonPreviewByCode | null>(null);
+  const stopsRef = useRef<BarathonStop[]>([]);
+  const terminalLockedRef = useRef(false);
+  const revokedRef = useRef(false);
 
-  useEffect(() => {
-    sessionRef.current = session;
-  }, [session]);
+  codeRef.current = code;
+  sessionRef.current = session;
+  sessionKeyRef.current = makeSessionKey(session);
+  previewRef.current = preview;
+  stopsRef.current = stops;
+  terminalLockedRef.current = terminalLocked;
+  revokedRef.current = revokedMessage !== null || wsStatus === "revoked";
 
-  useEffect(() => {
-    previewRef.current = preview;
-  }, [preview]);
-
-  const isTerminal = isTerminalBarathonStatus(preview?.status);
-  const isRevoked = revokedMessage !== null || wsStatus === "revoked";
+  // Terminal status is irreversible for this session once reached.
+  const isTerminal =
+    terminalLocked ||
+    isTerminalBarathonStatus(preview?.status) ||
+    wsStatus === "closed_terminal";
+  const isRevoked =
+    !isTerminal && (revokedMessage !== null || wsStatus === "revoked");
   const wsConnected = wsStatus === "connected" && !isTerminal && !isRevoked;
   const isDegradedNetwork =
     !isTerminal &&
@@ -131,15 +181,6 @@ export default function JoinBarathonPage() {
     }, 4500);
   }, []);
 
-  useEffect(() => {
-    return () => {
-      if (toastTimerRef.current) {
-        clearTimeout(toastTimerRef.current);
-      }
-      reconcileAbortRef.current?.abort();
-    };
-  }, []);
-
   const clearStoredSession = useCallback((targetCode: string) => {
     if (!targetCode) return;
     try {
@@ -149,12 +190,88 @@ export default function JoinBarathonPage() {
     }
   }, []);
 
-  // Restore guest session from localStorage on mount (isolated per join code)
+  const lockTerminalState = useCallback((finalStatus: string = "stopped") => {
+    terminalLockedRef.current = true;
+    setTerminalLocked(true);
+    stateVersionRef.current += 1;
+    previewAbortRef.current?.abort();
+    previewAbortRef.current = null;
+    if (startedReconcileTimerRef.current) {
+      clearTimeout(startedReconcileTimerRef.current);
+      startedReconcileTimerRef.current = null;
+    }
+    setRevokedMessage(null);
+    setFriendsLocations({});
+    setWsStatus("closed_terminal");
+    setPreview((prev) =>
+      prev
+        ? {
+            ...prev,
+            status: isTerminalBarathonStatus(finalStatus)
+              ? finalStatus
+              : "stopped",
+          }
+        : prev
+    );
+    wsClientRef.current?.stopPermanent("closed_terminal");
+  }, []);
+
+  const lockRevokedState = useCallback(
+    (message: string, targetCode?: string) => {
+      if (terminalLockedRef.current) return;
+      stateVersionRef.current += 1;
+      previewAbortRef.current?.abort();
+      previewAbortRef.current = null;
+      if (startedReconcileTimerRef.current) {
+        clearTimeout(startedReconcileTimerRef.current);
+        startedReconcileTimerRef.current = null;
+      }
+      setRevokedMessage(message);
+      setFriendsLocations({});
+      setWsStatus("revoked");
+      clearStoredSession(targetCode ?? codeRef.current);
+      wsClientRef.current?.stopPermanent("revoked");
+    },
+    [clearStoredSession]
+  );
+
+  // Cleanup timers and pending requests on unmount
   useEffect(() => {
-    if (!code) return;
+    return () => {
+      if (toastTimerRef.current) {
+        clearTimeout(toastTimerRef.current);
+      }
+      if (startedReconcileTimerRef.current) {
+        clearTimeout(startedReconcileTimerRef.current);
+      }
+      previewAbortRef.current?.abort();
+      reconcileAbortRef.current?.abort();
+    };
+  }, []);
+
+  // Reset per-code state and restore guest session from localStorage on code change
+  useEffect(() => {
+    previewAbortRef.current?.abort();
+    reconcileAbortRef.current?.abort();
+    inFlightReconcileRef.current = null;
+    stateVersionRef.current += 1;
+    roleFetchedRef.current = false;
+    terminalLockedRef.current = false;
+    setTerminalLocked(false);
+    setRevokedMessage(null);
+    setFriendsLocations({});
+    setWsStatus("idle");
+
+    if (!code) {
+      setSession(null);
+      return;
+    }
     try {
       const saved = localStorage.getItem(getGuestStorageKey(code));
-      if (!saved) return;
+      if (!saved) {
+        setSession(null);
+        return;
+      }
       const parsed = JSON.parse(saved) as Partial<GuestSession>;
       if (
         typeof parsed?.token === "string" &&
@@ -164,36 +281,58 @@ export default function JoinBarathonPage() {
         typeof parsed?.user_id === "number" &&
         typeof parsed?.barathon_id === "number"
       ) {
-        setSession(
-          sanitizeGuestSessionForStorage({
-            token: parsed.token,
-            user_id: parsed.user_id,
-            username: parsed.username,
-            barathon_id: parsed.barathon_id,
-            barathon_name: parsed.barathon_name || "",
-            assigned_role: parsed.assigned_role ?? null,
-          })
-        );
+        const cleanSession = sanitizeGuestSessionForStorage({
+          token: parsed.token,
+          user_id: parsed.user_id,
+          username: parsed.username,
+          barathon_id: parsed.barathon_id,
+          barathon_name: parsed.barathon_name || "",
+          assigned_role: parsed.assigned_role ?? null,
+        });
+        sessionRef.current = cleanSession;
+        sessionKeyRef.current = makeSessionKey(cleanSession);
+        setSession(cleanSession);
+      } else {
+        setSession(null);
       }
     } catch {
-      // Ignore malformed localStorage entries
+      setSession(null);
     }
   }, [code]);
 
-  // Load public barathon preview by join code
+  // Load public barathon preview by join code (strictly guarded against late/stale responses)
   const loadPreview = useCallback(
     async (silent = false) => {
-      if (!code) {
+      const codeAtStart = codeRef.current;
+      if (!codeAtStart) {
         setFetchError("Code d'invitation manquant.");
         setLoading(false);
         return;
       }
+      if (terminalLockedRef.current) {
+        if (!silent) setLoading(false);
+        return;
+      }
+
+      previewAbortRef.current?.abort();
+      const controller = new AbortController();
+      previewAbortRef.current = controller;
+      const versionAtStart = stateVersionRef.current;
+
       try {
         if (!silent) setLoading(true);
-        const res = await fetch(
-          `${API_BASE_URL}/barathons/by-code/${encodeURIComponent(code)}`,
-          { cache: "no-store" }
+        const res = await fetchWithTimeout(
+          `${API_BASE_URL}/barathons/by-code/${encodeURIComponent(codeAtStart)}`,
+          { cache: "no-store" },
+          controller,
+          REST_TIMEOUT_MS
         );
+
+        // Discard if code changed or terminal state locked while request was in flight
+        if (codeRef.current !== codeAtStart || terminalLockedRef.current) {
+          return;
+        }
+
         if (!res.ok) {
           const errJson = await res.json().catch(() => ({}));
           if (res.status === 404) {
@@ -206,19 +345,68 @@ export default function JoinBarathonPage() {
             errJson.detail || "Impossible de charger les informations du barathon."
           );
         }
+
         const data = (await res.json()) as BarathonPreviewByCode;
-        setPreview(data);
-        setFetchError(null);
-        setLastSyncAt(Date.now());
+        if (codeRef.current !== codeAtStart) {
+          return;
+        }
 
         // Enforce strict per-barathon session isolation
         const currentSession = sessionRef.current;
         if (currentSession && currentSession.barathon_id !== data.id) {
-          clearStoredSession(code);
+          clearStoredSession(codeAtStart);
+          sessionRef.current = null;
+          sessionKeyRef.current = null;
           setSession(null);
         }
+
+        // Terminal status is irreversible: a late non-terminal preview can NEVER reopen a closed session.
+        if (terminalLockedRef.current) {
+          return;
+        }
+
+        if (isTerminalBarathonStatus(data.status)) {
+          setPreview(data);
+          setFetchError(null);
+          setLastSyncAt(Date.now());
+          if (sessionRef.current) {
+            lockTerminalState(data.status);
+          }
+          return;
+        }
+
+        // If an authenticated session is already active and business state moved ahead via WS/REST,
+        // only fill missing public metadata (creator_username) without downgrading status.
+        if (
+          sessionRef.current &&
+          previewRef.current &&
+          versionAtStart !== stateVersionRef.current
+        ) {
+          setPreview((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  creator_username:
+                    data.creator_username || prev.creator_username,
+                }
+              : data
+          );
+          return;
+        }
+
+        setPreview((prev) => {
+          if (prev && isTerminalBarathonStatus(prev.status)) {
+            return prev;
+          }
+          return data;
+        });
+        setFetchError(null);
+        setLastSyncAt(Date.now());
       } catch (err: unknown) {
-        if (!silent && !previewRef.current) {
+        if (err instanceof Error && err.name === "AbortError") {
+          return;
+        }
+        if (!silent && !previewRef.current && codeRef.current === codeAtStart) {
           setFetchError(
             err instanceof Error
               ? err.message
@@ -226,149 +414,259 @@ export default function JoinBarathonPage() {
           );
         }
       } finally {
-        if (!silent) setLoading(false);
+        if (previewAbortRef.current === controller) {
+          previewAbortRef.current = null;
+        }
+        if (!silent && codeRef.current === codeAtStart) {
+          setLoading(false);
+        }
       }
     },
-    [code, clearStoredSession]
+    [clearStoredSession, lockTerminalState]
   );
 
   useEffect(() => {
     void loadPreview(false);
-  }, [loadPreview]);
+  }, [code, loadPreview]);
 
-  // Full authenticated REST reconciliation with AbortController + stale response guard
+  // Bounded, coalesced, version-guarded authenticated REST reconciliation
   const reconcileBarathonState = useCallback(
     async (
-      _reason: ReconcileReason,
+      reason: ReconcileReason,
+      connectionGen?: number,
       overrideSession?: GuestSession,
       overrideBarathonId?: number
     ): Promise<ReconcileOutcome> => {
+      const codeAtStart = codeRef.current;
       const activeSession = overrideSession ?? sessionRef.current;
+      const sessionKeyAtStart = makeSessionKey(activeSession);
       const targetBarathonId =
         overrideBarathonId ?? activeSession?.barathon_id ?? previewRef.current?.id;
 
-      if (!activeSession?.token || !targetBarathonId) {
+      if (!activeSession?.token || !sessionKeyAtStart || !targetBarathonId) {
         return "active";
+      }
+
+      const versionAtStart = stateVersionRef.current;
+
+      // Coalesce redundant concurrent reconciles for the same context & business version
+      const existing = inFlightReconcileRef.current;
+      if (
+        existing &&
+        reason !== "manual" &&
+        reason !== "close_1000" &&
+        reason !== "close_1008" &&
+        existing.code === codeAtStart &&
+        existing.sessionKey === sessionKeyAtStart &&
+        existing.stateVersion === versionAtStart
+      ) {
+        return existing.promise;
       }
 
       reconcileAbortRef.current?.abort();
       const controller = new AbortController();
       reconcileAbortRef.current = controller;
       const seq = ++reconcileSeqRef.current;
+      const isCloseProbe = reason === "close_1000" || reason === "close_1008";
 
-      setReconciling(true);
-      try {
-        const res = await fetch(
-          `${API_BASE_URL}/barathons/${targetBarathonId}`,
-          {
-            headers: {
-              Authorization: `Bearer ${activeSession.token}`,
-            },
-            cache: "no-store",
-            signal: controller.signal,
-          }
-        );
-
-        if (seq !== reconcileSeqRef.current) {
-          return "active";
-        }
-
-        if (res.status === 401 || res.status === 403 || res.status === 404) {
-          const msg =
-            res.status === 404
-              ? "Ce barathon a été supprimé ou n'existe plus."
-              : "Ta session a expiré ou tu as été retiré de ce barathon par l'organisateur.";
-          setRevokedMessage(msg);
-          setFriendsLocations({});
-          setWsStatus("revoked");
-          clearStoredSession(code);
-          wsClientRef.current?.stopPermanent("revoked");
-          return "revoked";
-        }
-
-        if (!res.ok) {
-          return "network_error";
-        }
-
-        const detail = (await res.json()) as BarathonDetail;
-        if (seq !== reconcileSeqRef.current) {
-          return "active";
-        }
-
-        const orderedStops = sortStops(
-          Array.isArray(detail.stops) ? detail.stops : []
-        );
-        setStops(orderedStops);
-        setLastSyncAt(Date.now());
-
-        setPreview((prev) => ({
-          id: detail.id,
-          name: detail.name || prev?.name || activeSession.barathon_name,
-          join_code: detail.join_code || prev?.join_code || code,
-          status: detail.status || prev?.status || "planned",
-          start_datetime: detail.start_datetime ?? prev?.start_datetime ?? null,
-          creator_username: prev?.creator_username || "Organisateur",
-          stops_count: orderedStops.length,
-          participants_count: Array.isArray(detail.participants)
-            ? detail.participants.length
-            : prev?.participants_count ?? 1,
-        }));
-
-        if (isTerminalBarathonStatus(detail.status)) {
-          setFriendsLocations({});
-          setWsStatus("closed_terminal");
-          wsClientRef.current?.stopPermanent("closed_terminal");
-          return "terminal";
-        }
-
-        // Fetch assigned role best-effort (never blocks core reconciliation)
+      const runPromise = (async (): Promise<ReconcileOutcome> => {
+        setReconciling(true);
         try {
-          const roleRes = await fetch(
-            `${API_BASE_URL}/barathons/${targetBarathonId}/my-role`,
+          const res = await fetchWithTimeout(
+            `${API_BASE_URL}/barathons/${targetBarathonId}`,
             {
               headers: {
                 Authorization: `Bearer ${activeSession.token}`,
               },
               cache: "no-store",
-              signal: controller.signal,
-            }
+            },
+            controller,
+            REST_TIMEOUT_MS
           );
-          if (roleRes.ok && seq === reconcileSeqRef.current) {
-            const roleData = (await roleRes.json()) as { role?: string | null };
-            const nextRole = roleData?.role ?? null;
-            if (nextRole !== (activeSession.assigned_role ?? null)) {
-              const updatedSession = sanitizeGuestSessionForStorage({
-                ...activeSession,
-                assigned_role: nextRole,
-              });
-              setSession(updatedSession);
-              try {
-                localStorage.setItem(
-                  getGuestStorageKey(code),
-                  JSON.stringify(updatedSession)
-                );
-              } catch {
-                // Ignore storage write errors
+
+          // Discard if context changed (different join code or session switched)
+          if (
+            codeRef.current !== codeAtStart ||
+            sessionKeyRef.current !== sessionKeyAtStart
+          ) {
+            return "active";
+          }
+
+          if (res.status === 401 || res.status === 403 || res.status === 404) {
+            if (terminalLockedRef.current) {
+              return "terminal";
+            }
+            const msg =
+              res.status === 404
+                ? "Ce barathon a été supprimé ou n'existe plus."
+                : "Ta session a expiré ou tu as été retiré de ce barathon par l'organisateur.";
+            lockRevokedState(msg, codeAtStart);
+            return "revoked";
+          }
+
+          if (!res.ok) {
+            return "network_error";
+          }
+
+          const detail = (await res.json()) as BarathonDetail;
+
+          if (
+            codeRef.current !== codeAtStart ||
+            sessionKeyRef.current !== sessionKeyAtStart
+          ) {
+            return "active";
+          }
+
+          const orderedStops = sortStops(
+            Array.isArray(detail.stops) ? detail.stops : []
+          );
+
+          // Terminal status from server is monotonic & irreversible: always apply.
+          if (isTerminalBarathonStatus(detail.status)) {
+            setStops(orderedStops);
+            setLastSyncAt(Date.now());
+            setPreview((prev) => ({
+              id: detail.id,
+              name: detail.name || prev?.name || activeSession.barathon_name,
+              join_code: detail.join_code || prev?.join_code || codeAtStart,
+              status: detail.status,
+              start_datetime: detail.start_datetime ?? prev?.start_datetime ?? null,
+              creator_username: prev?.creator_username || "Organisateur",
+              stops_count: orderedStops.length,
+              participants_count: Array.isArray(detail.participants)
+                ? detail.participants.length
+                : prev?.participants_count ?? 1,
+            }));
+            lockTerminalState(detail.status);
+            return "terminal";
+          }
+
+          // Never reopen an already terminal or revoked session with a late non-terminal REST response.
+          if (terminalLockedRef.current) {
+            return "terminal";
+          }
+          if (revokedRef.current && reason !== "manual") {
+            return "revoked";
+          }
+
+          // Discard stale REST snapshot if a newer WS business event arrived while in flight,
+          // or if a newer REST reconcile superseded it, or if WS connection generation moved on.
+          if (
+            seq !== reconcileSeqRef.current ||
+            versionAtStart !== stateVersionRef.current
+          ) {
+            return "active";
+          }
+          if (
+            !isCloseProbe &&
+            typeof connectionGen === "number" &&
+            wsClientRef.current &&
+            wsClientRef.current.getConnectionGeneration() !== connectionGen
+          ) {
+            return "active";
+          }
+
+          setStops(orderedStops);
+          setLastSyncAt(Date.now());
+          setPreview((prev) => {
+            if (prev && isTerminalBarathonStatus(prev.status)) {
+              return prev;
+            }
+            return {
+              id: detail.id,
+              name: detail.name || prev?.name || activeSession.barathon_name,
+              join_code: detail.join_code || prev?.join_code || codeAtStart,
+              status: detail.status || prev?.status || "planned",
+              start_datetime: detail.start_datetime ?? prev?.start_datetime ?? null,
+              creator_username: prev?.creator_username || "Organisateur",
+              stops_count: orderedStops.length,
+              participants_count: Array.isArray(detail.participants)
+                ? detail.participants.length
+                : prev?.participants_count ?? 1,
+            };
+          });
+
+          // Only query /my-role on initial load, BARATHON_STARTED, or explicit manual sync
+          // (avoids doubling REST traffic during steady-state polling for 30+ guests behind 1 IP).
+          const shouldFetchRole =
+            !roleFetchedRef.current ||
+            reason === "started" ||
+            reason === "manual";
+          if (shouldFetchRole && !isCloseProbe) {
+            try {
+              const roleController = new AbortController();
+              const roleRes = await fetchWithTimeout(
+                `${API_BASE_URL}/barathons/${targetBarathonId}/my-role`,
+                {
+                  headers: {
+                    Authorization: `Bearer ${activeSession.token}`,
+                  },
+                  cache: "no-store",
+                },
+                roleController,
+                REST_TIMEOUT_MS
+              );
+              if (
+                roleRes.ok &&
+                codeRef.current === codeAtStart &&
+                sessionKeyRef.current === sessionKeyAtStart &&
+                !terminalLockedRef.current
+              ) {
+                roleFetchedRef.current = true;
+                const roleData = (await roleRes.json()) as {
+                  role?: string | null;
+                };
+                const nextRole = roleData?.role ?? null;
+                if (nextRole !== (activeSession.assigned_role ?? null)) {
+                  const updatedSession = sanitizeGuestSessionForStorage({
+                    ...activeSession,
+                    assigned_role: nextRole,
+                  });
+                  setSession(updatedSession);
+                  try {
+                    localStorage.setItem(
+                      getGuestStorageKey(codeAtStart),
+                      JSON.stringify(updatedSession)
+                    );
+                  } catch {
+                    // Ignore storage write errors
+                  }
+                }
               }
+            } catch {
+              // Ignore best-effort role fetch failures
             }
           }
-        } catch {
-          // Ignore best-effort role fetch failures
-        }
 
-        return "active";
-      } catch (err: unknown) {
-        if (err instanceof Error && err.name === "AbortError") {
           return "active";
+        } catch (err: unknown) {
+          if (err instanceof Error && err.name === "AbortError") {
+            // Distinguish user/timeout abort: if this request was superseded by a newer one, return "active";
+            // if it timed out while still current, report "network_error" so backoff can proceed.
+            return seq === reconcileSeqRef.current ? "network_error" : "active";
+          }
+          return "network_error";
+        } finally {
+          if (inFlightReconcileRef.current?.seq === seq) {
+            inFlightReconcileRef.current = null;
+          }
+          if (seq === reconcileSeqRef.current) {
+            setReconciling(false);
+          }
         }
-        return "network_error";
-      } finally {
-        if (seq === reconcileSeqRef.current) {
-          setReconciling(false);
-        }
-      }
+      })();
+
+      inFlightReconcileRef.current = {
+        seq,
+        code: codeAtStart,
+        sessionKey: sessionKeyAtStart,
+        stateVersion: versionAtStart,
+        promise: runPromise,
+      };
+
+      return runPromise;
     },
-    [code, clearStoredSession]
+    [lockRevokedState, lockTerminalState]
   );
 
   // Transmit GPS coordinate over active WebSocket only
@@ -388,44 +686,95 @@ export default function JoinBarathonPage() {
     onTransmit: transmitLocation,
   });
 
-  // Handle incoming WebSocket messages
+  // Handle incoming WebSocket messages (every business event advances stateVersionRef
+  // and aborts older in-flight REST snapshots so stale REST data cannot overwrite WS updates).
   const handleWsMessage = useCallback(
     (msg: BarathonWSMessage) => {
+      if (terminalLockedRef.current) return;
       const currentSession = sessionRef.current;
 
       switch (msg.type) {
         case "BARATHON_STARTED": {
-          setPreview((prev) => (prev ? { ...prev, status: "started" } : prev));
+          stateVersionRef.current += 1;
+          reconcileAbortRef.current?.abort();
+          previewAbortRef.current?.abort();
+          setPreview((prev) =>
+            prev && !isTerminalBarathonStatus(prev.status)
+              ? { ...prev, status: "started" }
+              : prev
+          );
           showToast("Le barathon vient de démarrer ! C'est parti 🍻");
-          void reconcileBarathonState("event");
+
+          // Jittered reconciliation (300..2500ms) avoids 30-guest simultaneous spike on Traefik
+          if (startedReconcileTimerRef.current) {
+            clearTimeout(startedReconcileTimerRef.current);
+          }
+          const jitterMs = 300 + Math.floor(Math.random() * 2200);
+          startedReconcileTimerRef.current = setTimeout(() => {
+            startedReconcileTimerRef.current = null;
+            if (!terminalLockedRef.current && !revokedRef.current) {
+              void reconcileBarathonState(
+                "started",
+                wsClientRef.current?.getConnectionGeneration()
+              );
+            }
+          }, jitterMs);
           break;
         }
         case "BARATHON_NEXT_STEP": {
+          stateVersionRef.current += 1;
+          reconcileAbortRef.current?.abort();
           const completedId = msg.payload?.completed_stop_id;
+          const knownLocally =
+            typeof completedId === "number" &&
+            stopsRef.current.some((s) => s.id === completedId);
           if (completedId) {
             setStops((prev) => applyNextStepToStops(prev, completedId));
+            setLastSyncAt(Date.now());
           }
           showToast("Nouvelle étape en cours ! 🚀");
-          void reconcileBarathonState("event");
+          // Avoid 30-guest REST burst when WS payload already matches local stops
+          if (!knownLocally) {
+            void reconcileBarathonState(
+              "event",
+              wsClientRef.current?.getConnectionGeneration()
+            );
+          }
           break;
         }
         case "BARATHON_STOP_COMPLETED": {
+          stateVersionRef.current += 1;
+          reconcileAbortRef.current?.abort();
           const completedId =
             msg.payload?.stop_id ?? msg.payload?.completed_stop_id;
+          const knownLocally =
+            typeof completedId === "number" &&
+            stopsRef.current.some((s) => s.id === completedId);
           if (completedId) {
             setStops((prev) => applyNextStepToStops(prev, completedId));
+            setLastSyncAt(Date.now());
           }
           showToast("Étape validée ! Direction la suivante 🚀");
-          void reconcileBarathonState("event");
+          if (!knownLocally) {
+            void reconcileBarathonState(
+              "event",
+              wsClientRef.current?.getConnectionGeneration()
+            );
+          }
           break;
         }
         case "BARATHON_STOP_REPLACED": {
+          stateVersionRef.current += 1;
+          reconcileAbortRef.current?.abort();
           const { new_name, old_name, stops: payloadStops } = msg.payload || {};
           if (Array.isArray(payloadStops) && payloadStops.length > 0) {
             setStops(sortStops(payloadStops));
             setLastSyncAt(Date.now());
           } else {
-            void reconcileBarathonState("event");
+            void reconcileBarathonState(
+              "event",
+              wsClientRef.current?.getConnectionGeneration()
+            );
           }
           showToast(
             old_name && new_name
@@ -435,6 +784,8 @@ export default function JoinBarathonPage() {
           break;
         }
         case "BARATHON_STOP_ADDED": {
+          stateVersionRef.current += 1;
+          reconcileAbortRef.current?.abort();
           const { added_stop, stops: payloadStops } = msg.payload || {};
           if (Array.isArray(payloadStops) && payloadStops.length > 0) {
             setStops(sortStops(payloadStops));
@@ -443,7 +794,10 @@ export default function JoinBarathonPage() {
             );
             setLastSyncAt(Date.now());
           } else {
-            void reconcileBarathonState("event");
+            void reconcileBarathonState(
+              "event",
+              wsClientRef.current?.getConnectionGeneration()
+            );
           }
           showToast(
             `Nouvelle étape ajoutée : ${added_stop?.name || "Nouveau bar"} ➕`
@@ -476,8 +830,10 @@ export default function JoinBarathonPage() {
             loc.user_id !== currentSession?.user_id &&
             isValidCoordinate(loc.latitude, loc.longitude)
           ) {
-            const receivedAt = Date.now();
-            setNowMs(receivedAt);
+            const now = Date.now();
+            const receivedAt = computeFriendReceivedAt(loc, now);
+            if (receivedAt === null) break;
+            setNowMs(now);
             setFriendsLocations((prev) => ({
               ...prev,
               [loc.user_id]: { ...loc, receivedAt },
@@ -486,12 +842,12 @@ export default function JoinBarathonPage() {
           break;
         }
         case "FRIENDS_LOCATIONS_SNAPSHOT": {
-          // Always REPLACE (never merge) to eliminate disconnected or expired participants
+          // Always REPLACE (never merge) AND preserve each point's real server age
           const list = Array.isArray(msg.payload?.locations)
             ? msg.payload.locations
             : [];
-          const receivedAt = Date.now();
-          setNowMs(receivedAt);
+          const now = Date.now();
+          setNowMs(now);
           const nextMap: Record<number, FriendLocation> = {};
           for (const loc of list) {
             if (
@@ -500,7 +856,10 @@ export default function JoinBarathonPage() {
               loc.user_id !== currentSession?.user_id &&
               isValidCoordinate(loc.latitude, loc.longitude)
             ) {
-              nextMap[loc.user_id] = { ...loc, receivedAt };
+              const receivedAt = computeFriendReceivedAt(loc, now);
+              if (receivedAt !== null) {
+                nextMap[loc.user_id] = { ...loc, receivedAt };
+              }
             }
           }
           setFriendsLocations(nextMap);
@@ -522,12 +881,9 @@ export default function JoinBarathonPage() {
         case "BARATHON_FINISHED": {
           const nextStatus =
             msg.type === "BARATHON_FINISHED" ? "completed" : "stopped";
-          setFriendsLocations({});
-          setPreview((prev) => (prev ? { ...prev, status: nextStatus } : prev));
-          setWsStatus("closed_terminal");
-          wsClientRef.current?.stopPermanent("closed_terminal");
+          lockTerminalState(nextStatus);
           showToast("Le barathon est terminé ! Merci pour la soirée 🏁");
-          // One final REST read to align exact completed stops count
+          // Best-effort bounded final read to align exact completed stops count
           void reconcileBarathonState("close_1000");
           break;
         }
@@ -535,19 +891,36 @@ export default function JoinBarathonPage() {
           break;
       }
     },
-    [reconcileBarathonState, showToast]
+    [lockTerminalState, reconcileBarathonState, showToast]
+  );
+
+  // Synchronous close hook: cuts GPS, drops "En direct", and invalidates revoked JWT
+  // BEFORE any async REST call runs (guarantees REST failure/hang cannot leak GPS or tokens).
+  const handleImmediateWsClose = useCallback(
+    (info: ImmediateCloseInfo) => {
+      if (info.isTerminal || info.code === 1000) {
+        lockTerminalState("stopped");
+        return;
+      }
+      if (info.isRevoked || info.code === 1008) {
+        lockRevokedState(
+          "Ta session a expiré ou tu as été retiré de ce barathon par l'organisateur."
+        );
+      }
+    },
+    [lockRevokedState, lockTerminalState]
   );
 
   // Initial authenticated REST reconciliation when session & preview are available
   useEffect(() => {
-    if (!session?.token || !preview?.id) return;
-    void reconcileBarathonState("open", session, preview.id);
-  }, [session?.token, preview?.id, reconcileBarathonState]);
+    if (!session?.token || !preview?.id || isTerminal || isRevoked) return;
+    void reconcileBarathonState("open", undefined, session, preview.id);
+  }, [session?.token, preview?.id, isTerminal, isRevoked, reconcileBarathonState]);
 
   // Resilient WebSocket lifecycle (strictly one active client; never started if terminal/revoked)
   useEffect(() => {
     if (!session?.token || !preview?.id) return;
-    if (isTerminalBarathonStatus(preview.status)) {
+    if (terminalLockedRef.current || isTerminalBarathonStatus(preview.status)) {
       setFriendsLocations({});
       setWsStatus("closed_terminal");
       return;
@@ -563,9 +936,15 @@ export default function JoinBarathonPage() {
       barathonId: preview.id,
       token: session.token,
       onMessage: handleWsMessage,
+      onImmediateClose: handleImmediateWsClose,
       onStatusChange: (nextStatus) => {
         setWsStatus(nextStatus);
-        if (nextStatus === "closed_terminal" || nextStatus === "revoked") {
+        if (nextStatus === "closed_terminal") {
+          terminalLockedRef.current = true;
+          setTerminalLocked(true);
+          setRevokedMessage(null);
+          setFriendsLocations({});
+        } else if (nextStatus === "revoked") {
           setFriendsLocations({});
         }
       },
@@ -573,7 +952,7 @@ export default function JoinBarathonPage() {
         // Clear stale pins immediately on reconnect; server sends fresh snapshot only if non-empty
         setFriendsLocations({});
       },
-      onReconcile: (reason) => reconcileBarathonState(reason),
+      onReconcile: (reason, gen) => reconcileBarathonState(reason, gen),
     });
 
     wsClientRef.current = client;
@@ -588,21 +967,28 @@ export default function JoinBarathonPage() {
   }, [
     session?.token,
     preview?.id,
-    // Re-evaluate only if we transition into terminal/revoked
     isTerminal,
     revokedMessage,
     handleWsMessage,
+    handleImmediateWsClose,
     reconcileBarathonState,
   ]);
 
-  // Quiet REST fallback polling (>= 35s) ONLY while WebSocket is connected and barathon is active
+  // Quiet REST fallback polling (~60s +/-15% jitter) ONLY while WS is healthy and barathon is active
+  // (30 guests on 1 shared IP => ~30 req/min, safely under Traefik's 100 req/min cap).
   useEffect(() => {
     if (!session?.token || !preview?.id || isTerminal || isRevoked) return;
     if (wsStatus !== "connected") return;
 
+    const jitteredIntervalMs = Math.round(
+      QUIET_POLL_BASE_MS * (0.85 + Math.random() * 0.3)
+    );
     const timer = setInterval(() => {
-      void reconcileBarathonState("poll");
-    }, QUIET_POLL_INTERVAL_MS);
+      void reconcileBarathonState(
+        "poll",
+        wsClientRef.current?.getConnectionGeneration()
+      );
+    }, jitteredIntervalMs);
 
     return () => clearInterval(timer);
   }, [
@@ -614,7 +1000,7 @@ export default function JoinBarathonPage() {
     reconcileBarathonState,
   ]);
 
-  // Defensive client-side freshness ticker & stale friend pin cleanup
+  // Defensive client-side freshness ticker & stale friend pin cleanup (real 60s TTL)
   const friendCount = Object.keys(friendsLocations).length;
   useEffect(() => {
     if (friendCount === 0) return;
@@ -637,18 +1023,26 @@ export default function JoinBarathonPage() {
       return;
     }
 
+    const codeAtStart = codeRef.current;
+    const controller = new AbortController();
+
     try {
       setJoining(true);
       setJoinError(null);
 
-      const res = await fetch(`${API_BASE_URL}/barathons/join-guest`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          join_code: code,
-          username: cleanUsername,
-        }),
-      });
+      const res = await fetchWithTimeout(
+        `${API_BASE_URL}/barathons/join-guest`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            join_code: codeAtStart,
+            username: cleanUsername,
+          }),
+        },
+        controller,
+        REST_TIMEOUT_MS
+      );
 
       if (!res.ok) {
         const errJson = await res.json().catch(() => ({}));
@@ -672,6 +1066,14 @@ export default function JoinBarathonPage() {
       }
 
       const joinData = await res.json();
+      if (codeRef.current !== codeAtStart) return;
+
+      // Abort any older public preview request now that we are authenticated
+      previewAbortRef.current?.abort();
+      previewAbortRef.current = null;
+      stateVersionRef.current += 1;
+      roleFetchedRef.current = false;
+
       const newSession = sanitizeGuestSessionForStorage({
         token: joinData.access_token,
         user_id: joinData.user.id,
@@ -683,7 +1085,7 @@ export default function JoinBarathonPage() {
 
       try {
         localStorage.setItem(
-          getGuestStorageKey(code),
+          getGuestStorageKey(codeAtStart),
           JSON.stringify(newSession)
         );
       } catch {
@@ -693,8 +1095,12 @@ export default function JoinBarathonPage() {
       const initialStops = sortStops(
         Array.isArray(joinData.barathon?.stops) ? joinData.barathon.stops : []
       );
+      sessionRef.current = newSession;
+      sessionKeyRef.current = makeSessionKey(newSession);
       setStops(initialStops);
       setRevokedMessage(null);
+      setTerminalLocked(false);
+      terminalLockedRef.current = false;
       setSession(newSession);
       setLastSyncAt(Date.now());
       if (joinData.barathon?.status) {
@@ -704,12 +1110,12 @@ export default function JoinBarathonPage() {
                 ...prev,
                 status: joinData.barathon.status,
                 stops_count: initialStops.length || prev.stops_count,
+                participants_count: prev.participants_count + 1,
               }
             : prev
         );
       }
       showToast(`Bienvenue dans le barathon, ${newSession.username} ! 🍻`);
-      void loadPreview(true);
     } catch (err: unknown) {
       setJoinError(
         err instanceof Error
@@ -723,7 +1129,13 @@ export default function JoinBarathonPage() {
 
   function handleResetRevokedSession() {
     clearStoredSession(code);
+    stateVersionRef.current += 1;
+    roleFetchedRef.current = false;
+    terminalLockedRef.current = false;
+    setTerminalLocked(false);
     setRevokedMessage(null);
+    sessionRef.current = null;
+    sessionKeyRef.current = null;
     setSession(null);
     setFriendsLocations({});
     setWsStatus("idle");
@@ -798,16 +1210,14 @@ export default function JoinBarathonPage() {
     if (isTerminal) {
       return {
         label: "Terminé",
-        className:
-          "bg-slate-800 text-slate-300 border border-slate-700",
+        className: "bg-slate-800 text-slate-300 border border-slate-700",
         pulse: false,
       };
     }
     if (isRevoked) {
       return {
         label: "Session close",
-        className:
-          "bg-red-500/10 text-red-300 border border-red-500/30",
+        className: "bg-red-500/10 text-red-300 border border-red-500/30",
         pulse: false,
       };
     }
@@ -822,15 +1232,13 @@ export default function JoinBarathonPage() {
     if (wsStatus === "offline") {
       return {
         label: "Hors ligne",
-        className:
-          "bg-amber-500/10 text-amber-300 border border-amber-500/30",
+        className: "bg-amber-500/10 text-amber-300 border border-amber-500/30",
         pulse: false,
       };
     }
     return {
       label: "Reconnexion…",
-      className:
-        "bg-amber-500/10 text-amber-300 border border-amber-500/20",
+      className: "bg-amber-500/10 text-amber-300 border border-amber-500/20",
       pulse: false,
     };
   })();
@@ -848,9 +1256,13 @@ export default function JoinBarathonPage() {
       case "unavailable":
         return "Géolocalisation indisponible sur cet appareil";
       case "paused_background":
-        return preview.status !== "started"
-          ? "Partage prêt — démarrera dès le lancement du barathon"
-          : "Partage en pause (arrière-plan ou hors ligne)";
+        if (preview.status !== "started") {
+          return "Partage prêt — démarrera dès le lancement du barathon";
+        }
+        if (!wsConnected) {
+          return "Partage en pause (connexion temps réel indisponible)";
+        }
+        return "Partage en pause (arrière-plan ou hors ligne)";
       case "error":
         return "Signal GPS faible (intérieur / sous-sol)";
       case "stopped_terminal":
@@ -1189,7 +1601,7 @@ export default function JoinBarathonPage() {
                 <button
                   type="button"
                   onClick={() => {
-                    wsClientRef.current?.triggerForegroundRecovery();
+                    void wsClientRef.current?.triggerForegroundRecovery();
                     void reconcileBarathonState("manual");
                   }}
                   disabled={reconciling}
@@ -1206,8 +1618,8 @@ export default function JoinBarathonPage() {
             )}
 
             {/* ================================================================== */}
-            /* TERMINAL VIEW: BARATHON COMPLETED / STOPPED                        */
-            /* ================================================================== */
+            {/* TERMINAL VIEW: BARATHON COMPLETED / STOPPED                        */}
+            {/* ================================================================== */}
             {isTerminal ? (
               <div className="flex flex-col gap-4">
                 <div className="relative overflow-hidden rounded-3xl bg-gradient-to-b from-slate-900 via-slate-900/95 to-slate-950 border border-emerald-500/30 p-6 text-center shadow-2xl">
@@ -1224,7 +1636,10 @@ export default function JoinBarathonPage() {
                     Le partage GPS et la connexion temps réel ont été arrêtés automatiquement.
                   </p>
                   <div className="inline-flex items-center gap-2 px-4 py-2 rounded-2xl bg-slate-950/70 border border-slate-800 text-xs font-semibold text-amber-300">
-                    <CheckCircle2 className="w-4 h-4 text-emerald-400" aria-hidden="true" />
+                    <CheckCircle2
+                      className="w-4 h-4 text-emerald-400"
+                      aria-hidden="true"
+                    />
                     <span>
                       {completedCount} / {orderedStops.length} étape
                       {orderedStops.length > 1 ? "s" : ""} validée
@@ -1237,7 +1652,10 @@ export default function JoinBarathonPage() {
                 {orderedStops.length > 0 && (
                   <div className="rounded-3xl bg-slate-900/60 border border-slate-800/80 p-5">
                     <h2 className="text-sm font-bold text-white mb-3 flex items-center gap-2">
-                      <Beer className="w-4 h-4 text-amber-400" aria-hidden="true" />
+                      <Beer
+                        className="w-4 h-4 text-amber-400"
+                        aria-hidden="true"
+                      />
                       <span>Récapitulatif du parcours</span>
                     </h2>
                     <div className="flex flex-col gap-2.5">
@@ -1254,7 +1672,10 @@ export default function JoinBarathonPage() {
                             }`}
                           >
                             {stop.is_completed ? (
-                              <CheckCircle2 className="w-4 h-4" aria-hidden="true" />
+                              <CheckCircle2
+                                className="w-4 h-4"
+                                aria-hidden="true"
+                              />
                             ) : (
                               idx + 1
                             )}
@@ -1420,7 +1841,9 @@ export default function JoinBarathonPage() {
                     }`}
                   >
                     <List className="w-4 h-4" aria-hidden="true" />
-                    <span>Parcours ({completedCount}/{orderedStops.length})</span>
+                    <span>
+                      Parcours ({completedCount}/{orderedStops.length})
+                    </span>
                   </button>
 
                   <button
@@ -1438,7 +1861,8 @@ export default function JoinBarathonPage() {
                   >
                     <MapIcon className="w-4 h-4" aria-hidden="true" />
                     <span>
-                      Carte{friendsList.length > 0 ? ` (${friendsList.length})` : ""}
+                      Carte
+                      {friendsList.length > 0 ? ` (${friendsList.length})` : ""}
                     </span>
                   </button>
                 </div>

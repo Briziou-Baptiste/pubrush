@@ -1,3 +1,4 @@
+from datetime import datetime, timezone
 import time
 from collections import defaultdict
 from typing import Optional, Union
@@ -26,8 +27,12 @@ class WSManager:
 
         for uid, loc in list(locations.items()):
             ts = timestamps.get(uid, 0.0)
-            if now - ts <= max_age_seconds:
-                valid_locations.append(loc)
+            age_seconds = max(0.0, now - ts)
+            if age_seconds <= max_age_seconds:
+                enriched = dict(loc)
+                enriched["age_seconds"] = round(age_seconds, 1)
+                enriched["updated_at"] = datetime.fromtimestamp(ts, tz=timezone.utc).isoformat()
+                valid_locations.append(enriched)
             else:
                 expired_users.append(uid)
 
