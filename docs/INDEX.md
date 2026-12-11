@@ -6,7 +6,7 @@ Routage rapide pour éviter les lectures inutiles. Lire uniquement la section co
 
 | Type de tâche | Documents à lire en priorité | Notes |
 |---|---|---|
-| **Reprise / état du projet** | `docs/CURRENT_STATE.md`, `docs/BACKLOG.md` | Distingue `origin/main`, PR #6, local et prod. |
+| **Reprise / état du projet** | `docs/CURRENT_STATE.md`, `docs/BACKLOG.md` | Distingue `origin/main`, branches/PR actives, local et prod. |
 | **Correction ciblée backend / mobile** | `AGENTS.md` + fichiers code/tests concernés | Inutile de lire `docs/PROJECT.md` ou `docs/photo-001/`. |
 | **Modification `web/` (Next.js 16)** | `web/AGENTS.md` (+ `web/README.md` si build/routes) | `web/AGENTS.md` non auto-chargé depuis la racine. |
 | **Architecture / ADR** | `docs/PROJECT.md`, `docs/DECISIONS.md` | Contexte système, stack et choix d'architecture. |

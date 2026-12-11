@@ -15,24 +15,24 @@
 
 | Catégorie / Fichier | Avant (B) | Après (B) | Est. tok Avant | Est. tok Après | Delta | Chargement |
 |---|---:|---:|---:|---:|---:|---|
-| `AGENTS.md` | 2 663 | 2 189 | ~665 | ~547 | **-17,8 %** | Auto (Codex + Antigravity racine) |
+| `AGENTS.md` | 2 663 | 2 193 | ~665 | ~548 | **-17,6 %** | Auto (Codex + Antigravity racine) |
 | `GEMINI.md` | 1 303 | 558 | ~325 | ~139 | **-57,2 %** | Auto (Antigravity racine + Gemini CLI) |
-| **Total racine auto-chargé (Antigravity)** | **3 966** | **2 747** | **~991** | **~686** | **-30,7 %** | Inconditionnel à chaque tour racine |
-| `docs/CURRENT_STATE.md` | 9 336 | 3 391 | ~2 334 | ~847 | **-63,7 %** | À la demande (avant : quasi-forcé) |
+| **Total racine auto-chargé (Antigravity)** | **3 966** | **2 751** | **~991** | **~687** | **-30,6 %** | Inconditionnel à chaque tour racine |
+| `docs/CURRENT_STATE.md` | 9 336 | 4 155 | ~2 334 | ~1 038 | **-55,5 %** | À la demande (avant : quasi-forcé) |
 | `docs/PROJECT.md` | 6 311 | 2 952 | ~1 577 | ~738 | **-53,2 %** | À la demande |
 | `docs/DECISIONS.md` | 3 205 | 2 098 | ~801 | ~524 | **-34,5 %** | À la demande |
-| `docs/BACKLOG.md` | 5 569 | 1 617 | ~1 392 | ~404 | **-71,0 %** | À la demande |
-| `docs/INDEX.md` | 0 | 2 510 | 0 | ~627 | NEW | À la demande (routage par tâche) |
+| `docs/BACKLOG.md` | 5 569 | 1 915 | ~1 392 | ~478 | **-65,6 %** | À la demande |
+| `docs/INDEX.md` | 0 | 2 524 | 0 | ~631 | NEW | À la demande (routage par tâche) |
 | `README.md` | 2 670 | 1 858 | ~667 | ~464 | **-30,4 %** | À la demande |
 | `backend/README.md` | 1 209 | 508 | ~302 | ~127 | **-58,0 %** | À la demande |
 | `mobile/README.md` | 1 099 | 756 | ~274 | ~189 | **-31,2 %** | À la demande |
 | `web/README.md` | 1 450 | 665 | ~362 | ~166 | **-54,1 %** | À la demande |
 | `.agents/skills/pubrush-security-review/SKILL.md` | 0 | 1 683 | 0 | ~420 | NEW | Progressive disclosure (~140 B frontmatter) |
-| `.agents/skills/pubrush-release-prep/SKILL.md` | 0 | 1 829 | 0 | ~457 | NEW | Progressive disclosure (~140 B frontmatter) |
+| `.agents/skills/pubrush-release-prep/SKILL.md` | 0 | 1 887 | 0 | ~471 | NEW | Progressive disclosure (~140 B frontmatter) |
 | `web/AGENTS.md` + `web/CLAUDE.md` | 690 | 690 | ~172 | ~172 | 0 % | Conditionnel (CWD `web/`) / manuel |
 | `docs/store/*.md` (5 fichiers) | 8 654 | 8 654 | ~2 163 | ~2 163 | 0 % | À la demande (soumission stores) |
 | Archives historiques conservées (`docs/photo-001/*.md` + `bugfix-018`, `hotfix-010`, `places-*`, `ux-*`, `PROTOCOLE_*`) | 266 490 | 266 490 | ~66 622 | ~66 622 | 0 % | À la demande uniquement *(85,5 % des `.md` d'origine)* |
-| **Sous-total fichiers actifs modifiés/créés** *(hors archives & rapport)* | **34 815** | **22 614** | **~8 703** | **~5 653** | **-35,0 %** | — |
+| **Sous-total fichiers actifs modifiés/créés** *(hors archives & rapport)* | **34 815** | **23 752** | **~8 703** | **~5 938** | **-31,8 %** | — |
 
 ### B. Contexte global machine & configurations inaccessibles / non lues
 
@@ -76,8 +76,8 @@
   - `docs/places-005/` et `docs/places-008/` : **ne pas déplacer/supprimer** — `backend/tests/test_places_005.py`, `test_places_008.py`, `mobile/tests/places-005.test.cjs` et `places-008.test.cjs` y chargent leurs fixtures JSON.
 - **Réduits & actualisés** : `AGENTS.md`, `GEMINI.md`, `docs/CURRENT_STATE.md`, `docs/PROJECT.md`, `docs/DECISIONS.md`, `docs/BACKLOG.md`, `README.md`, `backend/README.md`, `mobile/README.md`, `web/README.md`. Suppression de toute redondance, de tout chemin local absolu et des affirmations obsolètes.
 - **Créés (strictement justifiés)** :
-  - `docs/INDEX.md` (2 510 B) : table de routage par type de tâche + démarcation explicite des archives historiques.
-  - `.agents/skills/pubrush-security-review/SKILL.md` (1 683 B) et `.agents/skills/pubrush-release-prep/SKILL.md` (1 829 B) : deux procédures récurrentes à fort risque extraites hors de `AGENTS.md` avec progressive disclosure.
+  - `docs/INDEX.md` (2 524 B) : table de routage par type de tâche + démarcation explicite des archives historiques.
+  - `.agents/skills/pubrush-security-review/SKILL.md` (1 683 B) et `.agents/skills/pubrush-release-prep/SKILL.md` (1 887 B) : deux procédures récurrentes à fort risque extraites hors de `AGENTS.md` avec progressive disclosure.
   - `docs/context-optimization-001/REPORT.md` : présent rapport durable.
 - **Non touchés (préservés)** : PR #6 (`feature/web-pilot-001`), branche/workspace principal `fix/chrono-stable` et ses fichiers non suivis/modifiés, ainsi que toute config globale Codex/Antigravity.
 
@@ -87,7 +87,7 @@
 
 ```text
 Racine (auto-chargé)
-├── AGENTS.md (2 189 B)         <- Source unique : invariants, routage à la demande, validation proportionnée
+├── AGENTS.md (2 193 B)         <- Source unique : invariants, routage à la demande, validation proportionnée
 ├── GEMINI.md (558 B)           <- Delta Antigravity/Gemini CLI (0 duplication, rappel web/AGENTS.md)
 └── .agents/skills/ (metadata ~275 car. au démarrage ; corps chargés uniquement si pertinent)
     ├── pubrush-security-review/SKILL.md
@@ -120,7 +120,7 @@ Racine (auto-chargé)
 
 ### A. Protocole & Honnêteté des Mesures
 - **Condition isolée** : deux worktrees créés depuis `origin/main@4d2c62c` (`wt-baseline` inchangé vs `wt-opt` sur `docs/context-optimization-001`).
-- **Mesures réelles Antigravity** : 10 exécutions `bench-worker` (`Model: "flash"`, 5 tâches × 2 états) avec métriques réelles extraites des journaux `transcript.jsonl` (`input_tokens` non-cachés, `cache_read_tokens`, `output_tokens`, appels d'outils, fichiers lus, durée). *Limite connue* : les sous-agents Antigravity héritent du `<user_rules>` du workspace parent ; l'économie de démarrage `-30,7 %` (`-305` est. tokens/tour) sur `AGENTS.md` + `GEMINI.md` s'ajoute donc au gain mesuré ci-dessous dans une session ouverte directement sur `wt-opt`.
+- **Mesures réelles Antigravity** : 10 exécutions `bench-worker` (`Model: "flash"`, 5 tâches × 2 états) avec métriques réelles extraites des journaux `transcript.jsonl` (`input_tokens` non-cachés, `cache_read_tokens`, `output_tokens`, appels d'outils, fichiers lus, durée). *Limite connue* : les sous-agents Antigravity héritent du `<user_rules>` du workspace parent ; l'économie de démarrage `-30,6 %` (`-304` est. tokens/tour) sur `AGENTS.md` + `GEMINI.md` s'ajoute donc au gain mesuré ci-dessous dans une session ouverte directement sur `wt-opt`. *(Note : les retouches C1 ultérieures ont été vérifiées par contrôles statiques sans relancer les benchmarks.)*
 - **Mesures réelles Codex CLI** : `codex exec --ephemeral --json` mesuré sur `wt-baseline` pour la sonde d'initialisation (`19 901` input tokens), la sonde état (`43 470` input tokens, `13,8 s`) et `1_simple_fix` (`190 142` input tokens dont `171 648` cachés, `745` output, `8` commandes, `43,29 s`). **Données indisponibles** pour le reste de la batterie Codex (limite de quota ChatGPT atteinte pendant `2_web_edit` jusqu'à 14h50). Gemini CLI a renvoyé des erreurs transitoires `503` et a été écarté.
 
 ### B. Tableau Comparatif Antigravity (`bench-worker` `flash`, mesures réelles)
@@ -180,7 +180,9 @@ Racine (auto-chargé)
 
 *(Aucune de ces configurations n'a été modifiée.)*
 
-1. **Désactiver ou restreindre `modern-web-guidance-plugin`** dans `~/.gemini/config/config.json` (`plugins.modern-web-guidance-plugin.enabled = false`, ou retrait du déclencheur `MANDATORY` en copie locale) — élimine ~27 Ko de lecture et 2–3 appels réseau `npx` sur les petites tâches `web/`.
+1. **Étude — Désactivation réversible de `modern-web-guidance-plugin` limitée à PubRush :**
+   - D'après la documentation Antigravity (`agy-customizations/docs/json_configs.md` et `plugins.md`), l'activation d'un plugin installé globalement est pilotée par `~/.gemini/config/config.json` (`plugins.modern-web-guidance-plugin.enabled`), tandis que `.agents/plugins.json` (`exclude`) ne filtre pas les plugins hérités de l'environnement utilisateur et que `~/.gemini/config/projects/<uuid>.json` ne porte pas de clé `plugins`.
+   - **Option réversible recommandée (avec votre accord) :** désactiver `modern-web-guidance-plugin` dans `~/.gemini/config/config.json` (`enabled: false`) et, si d'autres dépôts en ont besoin, l'activer uniquement dans ceux-ci via `.agents/plugins.json` ; aucune alternative 100 % locale au dépôt ne bloque son déclenchement global sur `web/` sans modifier `config.json`.
 2. **Désactiver `android-cli-plugin` et `google-antigravity-sdk`** dans `~/.gemini/config/config.json` — supprime 4 skills et 2 sidecars inutiles pour un projet React Native / Expo (réactivables à la demande).
 3. **Ajuster l'effort par défaut Codex** dans `~/.codex/config.toml` : passer `model_reasoning_effort` de `"medium"` à `"low"` par défaut (et monter à `"high"` uniquement sur sécurité/architecture) pour préserver le quota ChatGPT.
 4. **Nettoyer le workspace principal (branche `fix/chrono-stable`)** *(après revue de vos travaux locaux)* : aligner `main` local (`ed7f14b` -> `origin/main` `4d2c62c`) et trier/archiver les ~20 documents et scripts locaux non suivis.

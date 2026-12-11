@@ -1,23 +1,21 @@
 ---
 name: pubrush-release-prep
-description: Prepare or verify a PubRush PR, EAS preview delivery, or K8s monopod rollback check without unauthorized production mutations.
+description: Distinguish read-only delivery review, PR preparation, and authorized EAS/K8s release checks without unnecessary full-suite runs.
 ---
 
-# PubRush Release & Delivery Preparation
+# PubRush Release & Delivery Procedure
 
-Use this procedure when preparing a PR, verifying CI/EAS `preview` readiness, or simulating K8s Monopod/rollback steps. Never execute `git push main`, `eas update`, `eas build`, or mutating `kubectl` commands without explicit user approval.
+Never run `git push main`, `eas update`, `eas build`, or mutating `kubectl` commands without explicit owner approval.
 
-## 1. Verify Branch & Scope
-- Check `git status --short --branch` and `git diff --stat origin/main`.
-- Confirm PR #6 (`feature/web-pilot-001`) and local uncommitted files are untouched, and zero secrets or local `file:///...` paths appear in the diff.
+## 1. Revue ciblée / Simulation lecture seule
+- Inspect `git status --short --branch` and `git diff --stat origin/main` (preserve other active PR branches and local uncommitted work; zero secrets or local `file:///...` paths).
+- Run only checks directly tied to the review scope; do **not** run all 4 test suites when reviewing docs or simulating commands read-only.
 
-## 2. Required Verification Matrix
-- Backend: `cd backend && PYTHONPATH=. .venv/bin/pytest`
-- K8s Monopod scripts: `python3 -m unittest discover -s pubrush-k8s/monopod/tests -v`
-- Mobile: `cd mobile && (test -f expo-env.d.ts || printf '/// <reference types="expo/types" />\n' > expo-env.d.ts) && npx tsc --noEmit` (+ impacted `node --test mobile/tests/*.test.cjs`)
-- Web: `cd web && npx tsc --noEmit && node --test tests/join-page.test.cjs`
+## 2. Préparation de PR (validation proportionnée)
+- **Docs / skills only** : verify relative Markdown links, factual consistency, and `gitleaks` on changed files.
+- **Code / CI / K8s changes** : run impacted suites first (`pytest` for `backend/`, `npx tsc --noEmit` + `expo-env.d.ts` check for `mobile/`, `npx tsc --noEmit` + `node --test tests/join-page.test.cjs` for `web/`, `unittest` for `pubrush-k8s/`), and run the full cross-component matrix before opening a multi-component or release PR.
 
-## 3. Delivery & Rollback Rules
-- **EAS Preview (`@pubrush-tester/mobile`)**: Merge approved PR into `main`; `.github/workflows/deploy.yml` runs all checks and publishes `eas update --branch preview --environment preview` (iOS & Android, no Metro/Mac). Never publish directly to `--branch main`.
-- **EAS Rollback**: `cd mobile && eas update:republish --group <group-id> --destination-branch preview --non-interactive`.
-- **K8s Production**: Decoupled from `main` CI. Keep backend in Monopod `1/1` (`Recreate`) via `pubrush-k8s/monopod/switch-to-monopod.sh` / `rollback-backend.sh` until Redis Pub/Sub is deployed; never call `restore-multipod.sh` without explicit sign-off.
+## 3. Livraison effective (accord explicite requis)
+- **EAS Preview (`@pubrush-tester/mobile`)** : merge approved PR into `main`; `.github/workflows/deploy.yml` runs checks and publishes `eas update --branch preview --environment preview` (iOS & Android). Never target `--branch main`.
+- **EAS Rollback** : `cd mobile && eas update:republish --group <group-id> --destination-branch preview --non-interactive`.
+- **K8s Production** : decoupled from `main` CI. Keep backend in Monopod `1/1` (`Recreate`) via `pubrush-k8s/monopod/` (`rollback-backend.sh`); never apply raw `backend-deployment.yaml` / `hpa.yaml` or `restore-multipod.sh` without Redis Pub/Sub and explicit sign-off.
