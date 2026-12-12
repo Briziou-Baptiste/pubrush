@@ -6,9 +6,18 @@ export const OPENFREEMAP_DARK_STYLE_URL =
 export const OPENFREEMAP_ATTRIBUTION =
   'OpenFreeMap &copy; <a href="https://openmaptiles.org/">OpenMapTiles</a> Data from <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a>';
 
+export const MAPLIBRE_WORKER_PATH = "/maplibre-gl-worker.js";
+
 const STYLE_FETCH_TIMEOUT_MS = 8_000;
 const TILE_URL_COORDS_RE =
   /\/(\d+)\/(\d+)\/(\d+)\.(?:pbf|mvt|png|webp|jpe?g)(?:\?.*)?$/i;
+
+export function getMapLibreWorkerUrl(version?: string): string {
+  const cleanVersion = typeof version === "string" ? version.trim() : "";
+  return cleanVersion
+    ? `${MAPLIBRE_WORKER_PATH}?v=${encodeURIComponent(cleanVersion)}`
+    : MAPLIBRE_WORKER_PATH;
+}
 
 export function getConfiguredMapStyleUrl(): string {
   const configured =

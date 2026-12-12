@@ -2739,3 +2739,97 @@ test('[C4] Rollback, masked sleep and positions received 100ms before PONG', asy
   shown('AfterReconnect');
   absent('BeforeDisconnect|MissingReference|AfterClockStep');
 });
+
+test('[FIX-002] GuestBarathonMap configures MapLibre worker URL before Map init and preserves worker no-referrer privacy', async (t) => {
+  const mapStyle = loadTsModule(path.join(WEB_SRC, 'lib/barathon/mapStyle.ts'));
+  assert.equal(mapStyle.MAPLIBRE_WORKER_PATH, '/maplibre-gl-worker.js');
+  assert.equal(mapStyle.getMapLibreWorkerUrl('6.22.0'), '/maplibre-gl-worker.js?v=6.22.0');
+  assert.equal(mapStyle.getMapLibreWorkerUrl(''), '/maplibre-gl-worker.js');
+
+  const webRoot = path.resolve(WEB_SRC, '..');
+  const nextConfigSrc = fs.readFileSync(path.join(webRoot, 'next.config.ts'), 'utf8');
+  assert.match(nextConfigSrc, /source:\s*["']\/maplibre-gl-worker\.js["']/);
+  assert.match(nextConfigSrc, /Referrer-Policy/);
+  assert.match(nextConfigSrc, /no-referrer/);
+
+  const pkg = JSON.parse(fs.readFileSync(path.join(webRoot, 'package.json'), 'utf8'));
+  assert.match(pkg.scripts['sync:maplibre-worker'] || '', /maplibre-gl-worker\.mjs/);
+  assert.match(pkg.scripts.prebuild || '', /sync:maplibre-worker/);
+
+  const callOrder = [];
+  const workerUrls = [];
+  const origFetch = global.fetch;
+  global.fetch = async (url) => ({
+    ok: true,
+    status: 200,
+    json: async () =>
+      String(url).includes('/planet')
+        ? { tiles: ['https://tiles.openfreemap.org/planet/20261122/{z}/{x}/{y}.pbf'], minzoom: 0, maxzoom: 14 }
+        : { version: 8, sources: { openmaptiles: { type: 'vector', url: 'https://tiles.openfreemap.org/planet' } }, layers: [] },
+  });
+
+  const mockMapLibre = {
+    getVersion: () => '6.22.0',
+    setWorkerUrl: (url) => {
+      callOrder.push('setWorkerUrl');
+      workerUrls.push(url);
+    },
+    LngLatBounds: class {
+      constructor(sw, ne) { this.sw = sw; this.ne = ne; }
+      extend() { return this; }
+    },
+    NavigationControl: class {},
+    AttributionControl: class {},
+    Popup: class { setHTML() { return this; } },
+    Marker: class {
+      setLngLat() { return this; }
+      setPopup() { return this; }
+      addTo() { return this; }
+      remove() {}
+    },
+    Map: class {
+      constructor() { callOrder.push('Map'); }
+      on(ev, fn) { if (ev === 'load') fn(); }
+      addControl() {}
+      getSource() { return null; }
+      getLayer() { return null; }
+      addSource() {}
+      addLayer() {}
+      resize() {}
+      setMaxBounds() {}
+      fitBounds() {}
+      jumpTo() {}
+      remove() {}
+    },
+  };
+
+  const mapMod = loadTsModule(path.join(WEB_SRC, 'components/barathon/GuestBarathonMap.tsx'), {
+    'maplibre-gl': mockMapLibre,
+    'maplibre-gl/dist/maplibre-gl.css': {},
+    'lucide-react': new Proxy({}, { get: () => () => null }),
+  });
+
+  const container = document.createElement('div');
+  document.body.appendChild(container);
+  const root = createRoot(container);
+  t.after(async () => {
+    global.fetch = origFetch;
+    await flush(() => root.unmount());
+    document.body.removeChild(container);
+  });
+
+  await flush(() =>
+    root.render(
+      React.createElement(mapMod.default, {
+        stops: [{ id: 1, name: 'Bar 1', latitude: 43.601, longitude: 1.441, stop_order: 1, is_completed: false }],
+        currentStopId: 1,
+        friendsLocations: {},
+        localPosition: null,
+      })
+    )
+  );
+  await new Promise((r) => setTimeout(r, 30));
+
+  assert.deepEqual(callOrder, ['setWorkerUrl', 'Map'], 'setWorkerUrl must run before Map construction');
+  assert.deepEqual(workerUrls, ['/maplibre-gl-worker.js?v=6.22.0']);
+});

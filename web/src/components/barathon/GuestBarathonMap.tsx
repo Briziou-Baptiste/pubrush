@@ -20,8 +20,8 @@ import {
   sortStops,
 } from "@/lib/barathon/types";
 import {
-  OPENFREEMAP_ATTRIBUTION,
   getConfiguredMapStyleUrl,
+  getMapLibreWorkerUrl,
   isTileUrlAllowedForRouteBounds,
   loadPrivacyClampedMapStyle,
 } from "@/lib/barathon/mapStyle";
@@ -185,6 +185,11 @@ export default function GuestBarathonMap({
         if (cancelled || !containerRef.current || !routeBoundsRef.current) return;
 
         maplibreRef.current = maplibre;
+        if (typeof maplibre.setWorkerUrl === "function") {
+          const workerVersion =
+            typeof maplibre.getVersion === "function" ? maplibre.getVersion() : "";
+          maplibre.setWorkerUrl(getMapLibreWorkerUrl(workerVersion));
+        }
         const activeBounds = routeBoundsRef.current;
 
         mapInstance = new maplibre.Map({
@@ -222,7 +227,6 @@ export default function GuestBarathonMap({
         mapInstance.addControl(
           new maplibre.AttributionControl({
             compact: true,
-            customAttribution: OPENFREEMAP_ATTRIBUTION,
           }),
           "bottom-right"
         );

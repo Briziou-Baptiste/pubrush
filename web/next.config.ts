@@ -31,6 +31,15 @@ const nextConfig: NextConfig = {
         source: "/join/:path*",
         headers: privateNoStoreHeaders,
       },
+      {
+        source: "/maplibre-gl-worker.js",
+        headers: [
+          {
+            key: "Referrer-Policy",
+            value: "no-referrer",
+          },
+        ],
+      },
     ];
   },
 };

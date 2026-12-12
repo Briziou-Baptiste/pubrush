@@ -3,7 +3,10 @@
   "version": "0.1.0",
   "private": true,
   "scripts": {
+    "sync:maplibre-worker": "node -e \"const fs=require('fs');fs.mkdirSync('public',{recursive:true});fs.copyFileSync('node_modules/maplibre-gl/dist/maplibre-gl-worker.mjs','public/maplibre-gl-worker.js');\"",
+    "predev": "npm run sync:maplibre-worker",
     "dev": "next dev",
+    "prebuild": "npm run sync:maplibre-worker",
     "build": "next build --webpack",
     "start": "next start",
     "lint": "eslint"
