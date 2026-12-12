@@ -20,6 +20,7 @@ export interface GuestBarathonMapProps {
   localPosition: LocalGpsPosition | null;
   onFallbackToList?: () => void;
   nowMs?: number;
+  monoNowMs?: number;
 }
 
 function escapeHtml(text: string): string {
@@ -63,6 +64,7 @@ export default function GuestBarathonMap({
   localPosition,
   onFallbackToList,
   nowMs = Date.now(),
+  monoNowMs,
 }: GuestBarathonMapProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const leafletRef = useRef<typeof import("leaflet") | null>(null);
@@ -332,7 +334,10 @@ export default function GuestBarathonMap({
         popupAnchor: [0, -14],
       });
 
-      const freshness = formatRelativeFreshness(friend.receivedAt, nowMs);
+      const freshness =
+        friend.recordedAtMonoMs !== undefined && monoNowMs !== undefined
+          ? formatRelativeFreshness(friend.recordedAtMonoMs, monoNowMs)
+          : formatRelativeFreshness(friend.receivedAt, nowMs);
       const roleTag = friend.is_guest ? "Invité web" : "Participant mobile";
       const popupHtml = `
         <div style="font-family:system-ui,-apple-system,sans-serif;color:#0f172a;">
@@ -353,7 +358,7 @@ export default function GuestBarathonMap({
         .bindPopup(popupHtml, { autoPan: false, keepInView: false })
         .addTo(layer);
     }
-  }, [mapReady, friendsList, nowMs]);
+  }, [mapReady, friendsList, nowMs, monoNowMs]);
 
   // Render local opt-in user GPS marker purely client-side (RAM only; never moves viewport)
   useEffect(() => {

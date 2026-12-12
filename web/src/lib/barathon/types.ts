@@ -89,7 +89,11 @@ export interface FriendLocation {
   age_seconds?: number;
   /** Server-reported ISO-8601 UTC timestamp of last location update. */
   updated_at?: string;
-  /** Client-side effective timestamp of the point (now - realAgeMs; RAM only). */
+  /** Conservative client monotonic timestamp corresponding to recording instant (RAM only). */
+  recordedAtMonoMs?: number;
+  /** Strict conservative monotonic expiration deadline (recordedAtMonoMs + 60_000; RAM only). */
+  expiresAtMonoMs?: number;
+  /** Legacy/standalone map display timestamp (RAM only). */
   receivedAt?: number;
 }
 
@@ -136,6 +140,8 @@ export type ReconcileOutcome = "active" | "terminal" | "revoked" | "network_erro
 export type BarathonWSMessage =
   | {
       type: "PONG";
+      ping_id?: number | string;
+      server_time?: string;
     }
   | {
       type: "BARATHON_STARTED";
@@ -210,11 +216,13 @@ export type BarathonWSMessage =
   | {
       type: "FRIEND_LOCATION_UPDATE";
       barathon_id?: number;
+      server_time?: string;
       payload?: FriendLocation;
     }
   | {
       type: "FRIENDS_LOCATIONS_SNAPSHOT";
       barathon_id?: number;
+      server_time?: string;
       payload?: {
         locations?: FriendLocation[];
       };
@@ -426,12 +434,276 @@ export const GPS_MIN_TRANSMIT_INTERVAL_MS = 15_000;
 export const GPS_MIN_TRANSMIT_DISTANCE_METERS = 10;
 /** Matches backend 60s GPS TTL so stale points are never artificially extended. */
 export const FRIEND_LOCATION_STALE_MS = 60_000;
+/** Maximum RTT accepted for a causal server-clock calibration probe (matches WS pong timeout). */
+export const MAX_CALIBRATION_RTT_MS = 10_000;
+/** Maximum duration a clock calibration remains valid without a fresh PONG refresh. */
+export const MAX_CLOCK_SYNC_AGE_MS = 45_000;
+/** Wall-vs-monotonic divergence threshold triggering discontinuity detection (OS sleep / clock step). */
+export const CLOCK_JUMP_THRESHOLD_MS = 1_500;
+/** Tolerance for minor wall-clock NTP micro-slew before invalidating clock calibration. */
+export const BACKWARD_WALL_TOLERANCE_MS = 250;
+/** Conservative oscillator rate drift allowance (500 ppm = 0.5 ms/s). */
+export const CLOCK_DRIFT_PPM = 0.0005;
+/** Minimal ISO millisecond parsing / server rounding quantization margin (not a fixed transit guess). */
+export const TIMESTAMP_QUANTIZATION_MS = 50;
+
+export interface ClockSample {
+  reliable: boolean;
+  monoMs: number;
+  wallMs: number;
+  clockDiscontinuity: boolean;
+  suspendedGapMs: number;
+}
+
 /**
- * Conservative safety margin deducted from remaining GPS TTL to account for
- * network transit latency, serialization delay, and client/server clock uncertainty.
- * Guarantees points expire slightly early rather than ever exceeding the 60s TTL.
+ * Monotonic client time tracker for local GPS expiration deadlines.
+ *
+ * - Rejects missing, NaN, negative, or regressing `performance.now()` clocks (fail-closed).
+ * - Ignores backward wall-clock steps (`Date.now()` set backwards) so deadlines never extend.
+ * - Advances conservatively by `max(deltaMono, deltaWall)` across OS suspension so a frozen
+ *   `performance.now()` during device sleep cannot under-count elapsed time.
+ * - Flags any wall-vs-monotonic discontinuity so server-clock calibrations are immediately invalidated.
  */
-export const GPS_EXPIRATION_SAFETY_MARGIN_MS = 2_000;
+export class MonotonicClockTracker {
+  private readonly monoNowFn: () => number;
+  private readonly wallNowFn: () => number;
+  private readonly jumpThresholdMs: number;
+  private readonly backwardWallToleranceMs: number;
+
+  private reliable = true;
+  private prevRawMono: number | null = null;
+  private prevRawWall: number | null = null;
+  private effectiveMonoMs = 0;
+  private discontinuityCount = 0;
+
+  constructor(options?: {
+    monoNowFn?: () => number;
+    wallNowFn?: () => number;
+    jumpThresholdMs?: number;
+    backwardWallToleranceMs?: number;
+  }) {
+    this.monoNowFn =
+      options?.monoNowFn ??
+      (() =>
+        typeof performance !== "undefined" &&
+        typeof performance.now === "function"
+          ? performance.now()
+          : Number.NaN);
+    this.wallNowFn = options?.wallNowFn ?? (() => Date.now());
+    this.jumpThresholdMs = options?.jumpThresholdMs ?? CLOCK_JUMP_THRESHOLD_MS;
+    this.backwardWallToleranceMs =
+      options?.backwardWallToleranceMs ?? BACKWARD_WALL_TOLERANCE_MS;
+  }
+
+  public isReliable(): boolean {
+    return this.reliable;
+  }
+
+  public getDiscontinuityCount(): number {
+    return this.discontinuityCount;
+  }
+
+  public sample(): ClockSample {
+    let rawMono = Number.NaN;
+    let rawWall = Number.NaN;
+    try {
+      rawMono = this.monoNowFn();
+      rawWall = this.wallNowFn();
+    } catch {
+      this.reliable = false;
+      return {
+        reliable: false,
+        monoMs: Number.NaN,
+        wallMs: Number.NaN,
+        clockDiscontinuity: true,
+        suspendedGapMs: 0,
+      };
+    }
+
+    if (
+      !this.reliable ||
+      !Number.isFinite(rawMono) ||
+      rawMono < 0 ||
+      !Number.isFinite(rawWall)
+    ) {
+      this.reliable = false;
+      return {
+        reliable: false,
+        monoMs: Number.NaN,
+        wallMs: Number.NaN,
+        clockDiscontinuity: true,
+        suspendedGapMs: 0,
+      };
+    }
+
+    if (this.prevRawMono === null || this.prevRawWall === null) {
+      this.prevRawMono = rawMono;
+      this.prevRawWall = rawWall;
+      this.effectiveMonoMs = rawMono;
+      return {
+        reliable: true,
+        monoMs: this.effectiveMonoMs,
+        wallMs: rawWall,
+        clockDiscontinuity: false,
+        suspendedGapMs: 0,
+      };
+    }
+
+    const deltaMono = rawMono - this.prevRawMono;
+    if (deltaMono < 0) {
+      // Non-monotonic reference -> fail-closed
+      this.reliable = false;
+      return {
+        reliable: false,
+        monoMs: Number.NaN,
+        wallMs: Number.NaN,
+        clockDiscontinuity: true,
+        suspendedGapMs: 0,
+      };
+    }
+
+    const deltaWall = rawWall - this.prevRawWall;
+    const clockDiscontinuity =
+      deltaWall < -this.backwardWallToleranceMs ||
+      Math.abs(deltaWall - deltaMono) > this.jumpThresholdMs;
+    if (clockDiscontinuity) {
+      this.discontinuityCount += 1;
+    }
+    const suspendedGapMs =
+      deltaWall - deltaMono > this.jumpThresholdMs ? deltaWall - deltaMono : 0;
+
+    // Conservative monotonic progress across sleep even if raw monotonic clock froze,
+    // while completely immune to backward wall-clock steps.
+    const effectiveDelta = Math.max(deltaMono, deltaWall);
+    this.effectiveMonoMs += effectiveDelta;
+    this.prevRawMono = rawMono;
+    this.prevRawWall = rawWall;
+
+    return {
+      reliable: true,
+      monoMs: this.effectiveMonoMs,
+      wallMs: rawWall,
+      clockDiscontinuity,
+      suspendedGapMs,
+    };
+  }
+}
+
+export interface ServerClockCalibration {
+  reliable: boolean;
+  /** Proven causal upper bound: serverTimeMs <= maxServerOffsetMs + monoMs (+ drift). */
+  maxServerOffsetMs: number;
+  /** Proven causal lower bound: serverTimeMs >= minServerOffsetMs + monoMs. */
+  minServerOffsetMs: number;
+  rttMs: number;
+  calibratedAtMonoMs: number;
+  source: "pong" | "connect_snapshot";
+}
+
+/**
+ * Establishes a causal Cristian RTT-bounded mapping from client monotonic time
+ * to server wall-clock time without ever trusting client wall-clock (`Date.now()`).
+ */
+export function calibrateServerClockFromProbe(
+  reqMonoMs: number,
+  respMonoMs: number,
+  serverTimeIsoOrMs: string | number | undefined | null,
+  source: "pong" | "connect_snapshot" = "pong",
+  existing: ServerClockCalibration | null = null,
+  maxCalibrationRttMs = MAX_CALIBRATION_RTT_MS
+): { calibration: ServerClockCalibration | null; serverClockStepped: boolean } {
+  if (
+    !Number.isFinite(reqMonoMs) ||
+    !Number.isFinite(respMonoMs) ||
+    reqMonoMs < 0 ||
+    respMonoMs < reqMonoMs
+  ) {
+    return { calibration: null, serverClockStepped: false };
+  }
+
+  const rttMs = respMonoMs - reqMonoMs;
+  if (!Number.isFinite(rttMs) || rttMs > maxCalibrationRttMs) {
+    return { calibration: null, serverClockStepped: false };
+  }
+
+  const serverTimeMs =
+    typeof serverTimeIsoOrMs === "number"
+      ? serverTimeIsoOrMs
+      : typeof serverTimeIsoOrMs === "string" && serverTimeIsoOrMs.length > 0
+      ? Date.parse(serverTimeIsoOrMs)
+      : Number.NaN;
+  if (!Number.isFinite(serverTimeMs) || serverTimeMs <= 0) {
+    return { calibration: null, serverClockStepped: false };
+  }
+
+  const candidateMaxOffset = serverTimeMs - reqMonoMs;
+  const candidateMinOffset = serverTimeMs - respMonoMs;
+
+  if (
+    existing &&
+    existing.reliable &&
+    respMonoMs >= existing.calibratedAtMonoMs &&
+    respMonoMs - existing.calibratedAtMonoMs <= MAX_CLOCK_SYNC_AGE_MS
+  ) {
+    const elapsed = respMonoMs - existing.calibratedAtMonoMs;
+    const driftTol = Math.ceil(elapsed * CLOCK_DRIFT_PPM) + 200;
+    const consistent =
+      candidateMinOffset <= existing.maxServerOffsetMs + driftTol &&
+      candidateMaxOffset >= existing.minServerOffsetMs - driftTol;
+
+    if (!consistent) {
+      return {
+        calibration: {
+          reliable: true,
+          maxServerOffsetMs: candidateMaxOffset,
+          minServerOffsetMs: candidateMinOffset,
+          rttMs,
+          calibratedAtMonoMs: respMonoMs,
+          source,
+        },
+        serverClockStepped: true,
+      };
+    }
+
+    const adjustedOldMax =
+      existing.maxServerOffsetMs + Math.ceil(elapsed * CLOCK_DRIFT_PPM);
+    const useNew = candidateMaxOffset < adjustedOldMax;
+
+    return {
+      calibration: {
+        reliable: true,
+        maxServerOffsetMs: useNew ? candidateMaxOffset : adjustedOldMax,
+        minServerOffsetMs: Math.max(
+          existing.minServerOffsetMs - Math.ceil(elapsed * CLOCK_DRIFT_PPM),
+          candidateMinOffset
+        ),
+        rttMs: useNew ? rttMs : existing.rttMs,
+        calibratedAtMonoMs: respMonoMs,
+        source: source === "pong" || existing.source === "pong" ? "pong" : source,
+      },
+      serverClockStepped: false,
+    };
+  }
+
+  return {
+    calibration: {
+      reliable: true,
+      maxServerOffsetMs: candidateMaxOffset,
+      minServerOffsetMs: candidateMinOffset,
+      rttMs,
+      calibratedAtMonoMs: respMonoMs,
+      source,
+    },
+    serverClockStepped: false,
+  };
+}
+
+export interface ConservativeLocationTiming {
+  recordedAtMonoMs: number;
+  expiresAtMonoMs: number;
+  conservativeAgeMs: number;
+  remainingTtlMs: number;
+}
 
 export function shouldTransmitLocation(
   prev: { latitude: number; longitude: number; timestamp: number } | null,
@@ -466,69 +738,156 @@ export function shouldTransmitLocation(
 }
 
 /**
- * Computes the conservative effective timestamp of a friend location integrating
- * server-reported age (`age_seconds`), wall-clock transport delay (`nowMs - updated_at`),
- * and clock uncertainty (`safetyMarginMs`).
+ * Computes a mathematically conservative upper bound on the real age of a friend
+ * location, integrating:
+ * - server age at emission (`age_seconds`)
+ * - actual one-way transport delay (bounded via causal RTT-calibrated server clock)
+ * - clock offset & oscillator drift uncertainty (immune to client wall-clock skew)
+ * - local monotonic expiration deadline (`expiresAtMonoMs`)
  *
- * Never extends the 60 s TTL — always favors conservative (earlier) expiration.
- * Returns null if the point is already expired at receipt.
+ * Fail-closed: rejects (`null`) any position whose freshness cannot be guaranteed
+ * (missing/unreliable monotonic clock, missing/stale/unbounded server calibration,
+ * missing/malformed `updated_at`, inconsistent server clock, or conservative age >= 60 s).
  */
-export function computeFriendReceivedAt(
+export function computeConservativeFriendDeadline(
   loc: FriendLocation,
-  nowMs: number,
-  maxAgeMs = FRIEND_LOCATION_STALE_MS,
-  safetyMarginMs = GPS_EXPIRATION_SAFETY_MARGIN_MS
-): number | null {
-  const safeMarginMs = Math.max(0, safetyMarginMs);
+  monoNowMs: number,
+  clockSync: ServerClockCalibration | null,
+  options?: {
+    maxAgeMs?: number;
+    maxClockSyncAgeMs?: number;
+    maxCalibrationRttMs?: number;
+    messageServerTime?: string | number | null;
+  }
+): ConservativeLocationTiming | null {
+  const maxAgeMs = options?.maxAgeMs ?? FRIEND_LOCATION_STALE_MS;
+  const maxClockSyncAgeMs = options?.maxClockSyncAgeMs ?? MAX_CLOCK_SYNC_AGE_MS;
+  const maxCalibrationRttMs =
+    options?.maxCalibrationRttMs ?? MAX_CALIBRATION_RTT_MS;
 
-  const hasAgeSeconds =
-    typeof loc.age_seconds === "number" && Number.isFinite(loc.age_seconds);
-  const ageFromServerMs = hasAgeSeconds
-    ? Math.max(0, loc.age_seconds! * 1000)
-    : null;
+  if (!Number.isFinite(monoNowMs) || monoNowMs < 0) {
+    return null;
+  }
+  if (!clockSync || !clockSync.reliable) {
+    return null;
+  }
+  if (
+    !Number.isFinite(clockSync.maxServerOffsetMs) ||
+    !Number.isFinite(clockSync.calibratedAtMonoMs) ||
+    !Number.isFinite(clockSync.rttMs) ||
+    clockSync.rttMs < 0 ||
+    clockSync.rttMs > maxCalibrationRttMs
+  ) {
+    return null;
+  }
 
-  let wallClockAgeMs: number | null = null;
-  if (typeof loc.updated_at === "string" && loc.updated_at.length > 0) {
-    const parsed = Date.parse(loc.updated_at);
-    if (Number.isFinite(parsed)) {
-      wallClockAgeMs = nowMs - parsed;
+  const elapsedSinceSyncMs = monoNowMs - clockSync.calibratedAtMonoMs;
+  if (elapsedSinceSyncMs < 0 || elapsedSinceSyncMs > maxClockSyncAgeMs) {
+    return null;
+  }
+
+  if (typeof loc.updated_at !== "string" || loc.updated_at.length === 0) {
+    return null;
+  }
+  const recordedAtServerMs = Date.parse(loc.updated_at);
+  if (!Number.isFinite(recordedAtServerMs)) {
+    return null;
+  }
+
+  let ageFromServerMs = 0;
+  if (loc.age_seconds !== undefined && loc.age_seconds !== null) {
+    if (
+      typeof loc.age_seconds !== "number" ||
+      !Number.isFinite(loc.age_seconds) ||
+      loc.age_seconds < 0
+    ) {
+      return null;
+    }
+    ageFromServerMs = loc.age_seconds * 1000;
+  }
+
+  const driftAndQuantizationMs =
+    Math.ceil(elapsedSinceSyncMs * CLOCK_DRIFT_PPM) + TIMESTAMP_QUANTIZATION_MS;
+  const serverNowUpperMs =
+    clockSync.maxServerOffsetMs + monoNowMs + driftAndQuantizationMs;
+
+  // Reject if server position timestamp is materially ahead of our proven causal upper bound
+  if (recordedAtServerMs > serverNowUpperMs + 500) {
+    return null;
+  }
+
+  if (
+    options?.messageServerTime !== undefined &&
+    options.messageServerTime !== null
+  ) {
+    const msgServerMs =
+      typeof options.messageServerTime === "number"
+        ? options.messageServerTime
+        : Date.parse(options.messageServerTime);
+    if (!Number.isFinite(msgServerMs)) {
+      return null;
+    }
+    if (
+      msgServerMs < recordedAtServerMs - 500 ||
+      msgServerMs > serverNowUpperMs + 500
+    ) {
+      return null;
     }
   }
 
-  let baseAgeMs = 0;
-  if (ageFromServerMs !== null && wallClockAgeMs !== null) {
-    // Take the older (more conservative) estimate:
-    // - If wallClockAgeMs > ageFromServerMs: incorporates real network transit delay (or ahead clock).
-    // - If wallClockAgeMs < ageFromServerMs: client clock lags server; keep ageFromServerMs so TTL is never extended.
-    baseAgeMs = Math.max(ageFromServerMs, wallClockAgeMs);
-  } else if (ageFromServerMs !== null) {
-    baseAgeMs = ageFromServerMs;
-  } else if (wallClockAgeMs !== null) {
-    // Without age_seconds, a future updated_at reveals client clock lag by |wallClockAgeMs|.
-    // Deduct that uncertainty conservatively instead of clamping to 0 and extending TTL.
-    baseAgeMs = wallClockAgeMs >= 0 ? wallClockAgeMs : Math.abs(wallClockAgeMs);
-  }
+  const ageFromClockSyncMs = Math.max(0, serverNowUpperMs - recordedAtServerMs);
+  const conservativeAgeMs = Math.max(ageFromClockSyncMs, ageFromServerMs);
 
-  const effectiveAgeMs = baseAgeMs + safeMarginMs;
-  if (effectiveAgeMs >= maxAgeMs) {
+  if (!Number.isFinite(conservativeAgeMs) || conservativeAgeMs >= maxAgeMs) {
     return null;
   }
-  return nowMs - effectiveAgeMs;
+
+  const remainingTtlMs = maxAgeMs - conservativeAgeMs;
+  return {
+    recordedAtMonoMs: monoNowMs - conservativeAgeMs,
+    expiresAtMonoMs: monoNowMs + remainingTtlMs,
+    conservativeAgeMs,
+    remainingTtlMs,
+  };
+}
+
+export function getFriendExpiryMonoMs(
+  loc: FriendLocation,
+  maxAgeMs = FRIEND_LOCATION_STALE_MS
+): number | null {
+  if (
+    typeof loc.expiresAtMonoMs === "number" &&
+    Number.isFinite(loc.expiresAtMonoMs)
+  ) {
+    return loc.expiresAtMonoMs;
+  }
+  if (
+    typeof loc.recordedAtMonoMs === "number" &&
+    Number.isFinite(loc.recordedAtMonoMs)
+  ) {
+    return loc.recordedAtMonoMs + maxAgeMs;
+  }
+  return null;
 }
 
 /**
- * Returns the delay in ms until the earliest friend location expires,
+ * Returns the monotonic delay in ms until the earliest friend location expires,
  * allowing exact deadline pruning instead of waiting for a coarse interval tick.
  */
 export function getNextFriendExpiryDelayMs(
   locations: Record<number, FriendLocation>,
-  nowMs: number,
+  monoNowMs: number,
   maxAgeMs = FRIEND_LOCATION_STALE_MS
 ): number | null {
+  const entries = Object.values(locations);
+  if (entries.length === 0) return null;
+  if (!Number.isFinite(monoNowMs)) return 0;
+
   let earliestRemainingMs: number | null = null;
-  for (const loc of Object.values(locations)) {
-    const receivedAt = loc.receivedAt ?? nowMs;
-    const remainingMs = Math.max(0, receivedAt + maxAgeMs - nowMs);
+  for (const loc of entries) {
+    const expiryMono = getFriendExpiryMonoMs(loc, maxAgeMs);
+    const remainingMs =
+      expiryMono === null ? 0 : Math.max(0, expiryMono - monoNowMs);
     if (earliestRemainingMs === null || remainingMs < earliestRemainingMs) {
       earliestRemainingMs = remainingMs;
     }
@@ -553,14 +912,21 @@ export function sanitizeGuestSessionForStorage(session: GuestSession): GuestSess
 
 export function pruneStaleFriendLocations(
   locations: Record<number, FriendLocation>,
-  nowMs: number,
+  monoNowMs: number,
   maxAgeMs = FRIEND_LOCATION_STALE_MS
 ): Record<number, FriendLocation> {
+  const entries = Object.entries(locations);
+  if (entries.length === 0) return locations;
+  if (!Number.isFinite(monoNowMs)) {
+    // Unreliable monotonic clock -> clear positions whose freshness cannot be guaranteed
+    return {};
+  }
+
   let changed = false;
   const next: Record<number, FriendLocation> = {};
-  for (const [key, loc] of Object.entries(locations)) {
-    const receivedAt = loc.receivedAt ?? nowMs;
-    if (nowMs - receivedAt < maxAgeMs) {
+  for (const [key, loc] of entries) {
+    const expiryMono = getFriendExpiryMonoMs(loc, maxAgeMs);
+    if (expiryMono !== null && monoNowMs < expiryMono) {
       next[Number(key)] = loc;
     } else {
       changed = true;

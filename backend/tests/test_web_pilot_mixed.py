@@ -333,3 +333,105 @@ def test_uvicorn_access_and_error_logs_redact_synthetic_jwt():
     assert synthetic_jwt not in formatted_bearer
     assert "Bearer [REDACTED]" in formatted_bearer
 
+
+def test_ping_with_ping_id_returns_server_time_and_locations_include_server_time(
+    client, db_session, test_user
+):
+    from datetime import datetime
+
+    barathon = _create_barathon(db_session, test_user, "PILOT-TIME", status="started")
+    orga_token = create_access_token({"sub": str(test_user.id)})
+
+    join_res = client.post(
+        "/barathons/join-guest",
+        json={"join_code": "PILOT-TIME", "username": "ClockGuest"},
+    )
+    assert join_res.status_code == 201
+    guest_token = join_res.json()["access_token"]
+
+    ws_manager.set_user_location(
+        barathon.id,
+        test_user.id,
+        {
+            "user_id": test_user.id,
+            "username": test_user.username,
+            "latitude": 43.6041,
+            "longitude": 1.4441,
+            "is_guest": False,
+        },
+    )
+
+    with client.websocket_connect(
+        f"/ws/barathons/{barathon.id}?token={guest_token}"
+    ) as ws_guest:
+        snap = ws_guest.receive_json()
+        assert snap["type"] == "FRIENDS_LOCATIONS_SNAPSHOT"
+        assert isinstance(snap.get("server_time"), str)
+        datetime.fromisoformat(snap["server_time"])
+
+        # Legacy PING without ping_id preserves exact {"type": "PONG"} mobile contract
+        ws_guest.send_json({"type": "PING"})
+        assert ws_guest.receive_json() == {"type": "PONG"}
+
+        # Calibrated PING with ping_id returns ping_id + server_time ISO-8601 UTC
+        ws_guest.send_json({"type": "PING", "ping_id": 42})
+        pong = ws_guest.receive_json()
+        assert pong["type"] == "PONG"
+        assert pong["ping_id"] == 42
+        assert isinstance(pong.get("server_time"), str)
+        datetime.fromisoformat(pong["server_time"])
+
+        # Live UPDATE_LOCATION broadcasts server_time on envelope
+        ws_guest.send_json(
+            {"type": "UPDATE_LOCATION", "latitude": 43.6048, "longitude": 1.4448}
+        )
+        upd = ws_guest.receive_json()
+        assert upd["type"] == "FRIEND_LOCATION_UPDATE"
+        assert isinstance(upd.get("server_time"), str)
+        datetime.fromisoformat(upd["server_time"])
+
+    with client.websocket_connect(f"/ws/me?token={orga_token}") as ws_me:
+        ws_me.send_json({"type": "PING", "ping_id": "me-1"})
+        me_pong = ws_me.receive_json()
+        assert me_pong["type"] == "PONG"
+        assert me_pong["ping_id"] == "me-1"
+        assert isinstance(me_pong.get("server_time"), str)
+
+    ws_manager.clear_barathon_locations(barathon.id)
+
+
+def test_ws_manager_monotonic_ttl_ignores_backward_wall_clock_step(monkeypatch):
+    from app.websocket import manager as manager_mod
+
+    wall_clock = 1_700_000_000.0
+    mono_clock = 1_000.0
+
+    monkeypatch.setattr(manager_mod.time, "time", lambda: wall_clock)
+    monkeypatch.setattr(manager_mod.time, "monotonic", lambda: mono_clock)
+
+    mgr = manager_mod.WSManager()
+    mgr.set_user_location(
+        77,
+        9,
+        {"user_id": 9, "username": "MonoUser", "latitude": 43.6, "longitude": 1.4},
+    )
+
+    # Wall clock steps BACKWARDS by 45s while monotonic clock advances +60.5s
+    wall_clock -= 45.0
+    mono_clock += 60.5
+
+    # Monotonic TTL guarantees expiration despite backward wall-clock jump!
+    assert mgr.get_barathon_locations(77, max_age_seconds=60.0) == []
+
+    # Also verify proactive purge at exact 60.0s monotonic threshold
+    mgr.set_user_location(
+        77,
+        10,
+        {"user_id": 10, "username": "ExactUser", "latitude": 43.6, "longitude": 1.4},
+    )
+    wall_clock -= 30.0
+    mono_clock += 60.0
+    expired = mgr.purge_expired_locations(max_age_seconds=60.0)
+    assert 10 in expired.get(77, [])
+
+

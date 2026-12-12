@@ -1,9 +1,9 @@
-# PubRush — WEB-PILOT-001 (Rapport d'implémentation & correctifs C1 / C2 — Lot 1)
+# PubRush — WEB-PILOT-001 (Rapport d'implémentation & correctifs C1 / C2 / C3 — Lot 1)
 
-**Date :** 11 décembre 2026 *(implémentation initiale le 4 décembre 2026, correctifs C1 et C2 PR #6 le 11 décembre 2026)*  
+**Date :** 12 décembre 2026 *(implémentation initiale le 4 décembre 2026, C1/C2 le 11 décembre 2026, correctifs C3 PR #6 le 12 décembre 2026)*  
 **Branche :** `feature/web-pilot-001` (créée depuis `origin/main` = `4d2c62cf995d1f8a01951b15782c442cb9cc7484`)  
 **PR :** https://github.com/Briziou-Baptiste/pubrush/pull/6  
-**Verdict :** `READY_FOR_REVIEW` *(les 5 blocages résiduels C2 identifiés sur `966900d` ainsi que les blocages C1 et l'échec CI #90 sont corrigés et démontrés par tests comportementaux — dont moteur Leaflet 1.9.4 réel — et par recette HTTPS/WSS locale privée avec masquage JWT proxy + uvicorn ; la recette physique iPhone Safari + Chrome Android + Gate 0 Expo Go n'a pas encore été exécutée — ne pas fusionner ni déployer avant nouvelle revue et recette physique)*
+**Verdict :** `READY_FOR_REVIEW` *(les 2 anomalies résiduelles C3 identifiées sur `88c6c1c` — routage recette mobile `/api-proxy` + ACL Tailscale/Funnel et expiration GPS monotone avec calibration RTT/horloge — sont corrigées et démontrées par tests unitaires, comportementaux et recette locale HTTPS/WSS sur stack réelle ; les 4 corrections validées C1/C2 restent intactes ; la recette physique sur iPhone + Android + Tailscale actif reste à exécuter — ne pas fusionner ni déployer avant nouvelle revue et recette physique)*
 
 ---
 
@@ -32,7 +32,18 @@ Les courses asynchrones partagent une cause racine commune (absence d'époque de
 | C2-2 | **Rattrapage d'étapes manqué à la reconnexion** : un `BARATHON_NEXT_STEP` reçu pendant la réconciliation `"open"` annulait celle-ci et sautait la resynchronisation lorsque `completed_stop_id` existait déjà localement | **P1** | Ajout de `needsCatchupReconcileRef` + `hasOpenedWsOnceRef` (garantissant un rattrapage complet post-abonnement sur chaque reconnexion, même si un `reconcile("online")` pré-handshake avait réussi), garde de génération sur la mutualisation `inFlightReconcileRef`, et helper pur `isStepEventConsistentLocally()` détectant tout trou de continuité (étape antérieure non validée, `next_stop_id` / `next_stop_index` incohérent, statut `!== "started"`). En régime établi sain, un `BARATHON_NEXT_STEP` contigu reste à **0 requête REST** (budget Traefik 30 invités préservé). | `web/tests/join-page.test.cjs` · `[Codex C2 P1 #2]` : **FAIL** sur `966900d` (rattrapage perdu malgré `completed_stop_id=2` connu), **PASS** après correction (`Bar Un` & `Bar Deux` validés, `Bar Trois Remplacé Offline` actif, et 0 REST en régime établi). |
 | C2-3 | **Confidentialité Leaflet (`autoPanOnFocus` & `Popup.autoPan`)** : le focus clavier ou l'ouverture d'un popup sur un marqueur GPS déplaçait le viewport vers les coordonnées personnelles | **P1** | `GuestBarathonMap.tsx` désactive `autoPanOnFocus: false` sur tous les marqueurs GPS (personnel et amis), `{ autoPan: false, keepInView: false }` sur tous leurs `bindPopup()`, `interactive: false` sur le cercle de précision local, et maintient `tileLayerRef.current.options.bounds` aligné sur les étapes publiques uniquement. | `web/tests/join-page.test.cjs` · `[Codex C2 P1 #3]` avec le **vrai moteur Leaflet 1.9.4** (`node_modules/leaflet`) : **FAIL** sur `966900d` (déplacement latitude `43.610 -> 43.5959` vers GPS personnel), **PASS** après correction (centre bit-à-bit identique et ensemble exact des URLs de tuiles CARTO **100 % identique** à la référence sans GPS). |
 | C2-4 | **Timeout REST 8 s relâché dès les en-têtes** : `fetchWithTimeout` effaçait le timer dans `.finally()` avant `res.json()`, laissant une lecture de corps bloquée sans limite | **P2** | Nouveau module `web/src/lib/barathon/http.ts` (`fetchJsonWithTimeout`, `REST_TIMEOUT_MS = 8_000`) maintenant un unique délai de 8 s jusqu'à la consommation complète du corps JSON (succès et erreurs), avec course sur `AbortSignal` et `clearTimeout` exclusivement dans `finally` après lecture complète. Utilisé partout dans `page.tsx` (`loadPreview`, `/barathons/{id}`, `/my-role`, `join-guest`). | `web/tests/join-page.test.cjs` · `[Codex C2 P2 #4]` : **PASS** (headers résolus + `res.json()` bloqué -> `AbortController` déclenché et rejet `AbortError` au délai, pour réponses 2xx et 5xx). |
-| C2-5 | **Expiration GPS non conservatrice** : délai de transport et incertitude d'horloge ignorés lorsque `age_seconds` était présent, horloge retardée bornée à `0`, et purge cliente décalée jusqu'à 10 s | **P2** | `computeFriendReceivedAt()` combine de façon conservatrice `age_seconds`, le délai de transport mesuré via `nowMs - Date.parse(updated_at)`, la détection de décalage futur (`updated_at > nowMs`) et une marge de sécurité `GPS_EXPIRATION_SAFETY_MARGIN_MS = 2_000 ms` (sans jamais prolonger le TTL de 60 s). `page.tsx` ajoute un timer d'échéance exacte (`getNextFriendExpiryDelayMs`) pour purger les marqueurs à leur deadline réelle sans attendre le tick 10 s. Côté backend (`manager.py`/`ws.py`), `age_seconds` est arrondi au dixième supérieur (`math.ceil`) avec exclusion stricte `< 60.0 s`. | `web/tests/join-page.test.cjs` · `[Codex C2 P2 #5]` : **FAIL** sur `966900d` (snapshot 55 s + 6 s de transit accepté au lieu d'expiré), **PASS** après correction (rejet immédiat, décalages d'horloge conservateurs, purge exacte en `< 350 ms` sans délai 10 s) ; `backend/tests/test_web_pilot_mixed.py` PASS. |
+| C2-5 | **Expiration GPS non conservatrice** : délai de transport et incertitude d'horloge ignorés lorsque `age_seconds` était présent, horloge retardée bornée à `0`, et purge cliente décalée jusqu'à 10 s | **P2** | Voir durcissement complet C3 ci-dessous (`MonotonicClockTracker` + calibration RTT `PING/PONG` + rejet fail-closed). | Remplacé et étendu par `[Codex C3 P2]`. |
+
+---
+
+## 1ter. Tableau des 2 anomalies résiduelles C3 (`88c6c1c`) et preuves de correction (`WEB-PILOT-001-C3`)
+
+Les 4 corrections validées C1/C2 (`C2-1` révocation/époque de session, `C2-2` rattrapage post-reconnexion, `C2-3` confidentialité Leaflet `autoPanOnFocus`/`Popup.autoPan`, `C2-4` timeout REST 8 s corps JSON inclus) sont inchangées et leurs preuves sont réutilisées.
+
+| # | Anomalie résiduelle C3 (`88c6c1c`) | Gravité | Correction appliquée | Preuve automatisée (vs limites physiques) |
+|---|---|---|---|---|
+| C3-1 | **Recette mobile cassée sur origine partagée** : `REPORT.md` indiquait `EXPO_PUBLIC_API_URL=https://<mac>.<tailnet>.ts.net` sans `/api-proxy`, routant `POST /login` et `/register` du mobile vers Next.js au lieu de FastAPI ; absence de vérification `X-Forwarded-For` / `Tailscale-Funnel-Request` lorsque `tailscale serve` passe par loopback `127.0.0.1` | **P1** | Procédure de recette corrigée vers `EXPO_PUBLIC_API_URL=https://<hôte>.ts.net/api-proxy` (et `NEXT_PUBLIC_API_URL="https://<hôte>.ts.net/api-proxy"`). `private-recette-proxy.mjs` normalise le préfixe `/api-proxy` pour REST (`/api-proxy/login`, `/api-proxy/register`, `/api-proxy/me`, `/api-proxy/barathons/...`) et WSS (`/api-proxy/ws/me`, `/api-proxy/ws/barathons/{id}`) tout en gardant `/login` web sur Next.js, et ajoute `authorizeRecetteRequest()` refusant `403` sur `Tailscale-Funnel-Request` ou toute IP publique dans `remoteAddress` / `X-Forwarded-For` / `X-Real-IP` / `Forwarded`. Distribution EAS Preview (`@pubrush-tester/mobile`) et URL de production (`api.pubrush.com`, `pubrush.com`) strictement préservées. | `web/tests/recette-proxy.test.cjs` · `[Codex C3 P1]` (3/3 PASS : routage réel `api.ts`/`apiClient.ts`/`webSocket.service.ts` dont `login`/`register`/WSS, contraste échec sans `/api-proxy`, ACL Tailnet/Funnel HTTP+WS, préservation prod/EAS) + recette locale réelle `uvicorn` + Next.js standalone (`C3_REAL_STACK_MOBILE_AND_WEB_HTTPS_WSS_E2E_PASS`). *Limite : téléphone physique + Tailscale daemon actif non exécutés ici (`Tailscale is stopped`).* |
+| C3-2 | **Expiration GPS vulnérable au décalage d'horloge client et aux changements d'horloge** : `Date.now()` utilisé pour la borne d'âge et les échéances locales acceptait un snapshot 55 s + 6 s de transit avec horloge client `-8 s` (`53 s` observés), sous-estimait une mise à jour retardée de 10 s avec horloge `-20 s` à `2 s`, et acceptait des positions sans référence temporelle fiable | **P2** | Remplacement de l'heuristique fixe 2 s (`computeFriendReceivedAt`) par une borne causale conservatrice (`calibrateServerClockFromProbe` via `PING`/`PONG` `server_time` borné à `RTT <= 10 s` + borne causale de connexion `connect_snapshot`, dérive `500 ppm` + quantification `50 ms`) et référence temporelle **monotone** (`MonotonicClockTracker` basé sur `performance.now()` + progression conservatrice `max(deltaMono, deltaWall)` en reprise de veille). Côté backend (`manager.py`/`ws.py`), suivi monotone `time.monotonic()`, purge `>= 60.0 s`, et `server_time` additif sur `PONG` (quand `ping_id` est présent — contrat mobile/legacy `{"type": "PONG"}` préservé), `FRIENDS_LOCATIONS_SNAPSHOT` et `FRIEND_LOCATION_UPDATE`. Rejet **fail-closed** dès qu'une position manque de référence fiable, de `updated_at`, ou dépasse 60 s. | `web/tests/join-page.test.cjs` · `[Codex C3 P2]` PASS : reproduction exacte des 2 scénarios Codex (`55 s + 6 s transit / -8 s` rejeté ; `10 s transit / -20 s` borné `<= 50 s` restants), absence de `performance.now()` / régression / `PONG` sans `server_time` / `RTT > 10 s` / `updated_at` manquant rejetés, recul `-120 s` & avance `+70 s` d'horloge, veille `70 s` avec `performance.now()` figée, purge exacte `< 350 ms`. `backend/tests/test_web_pilot_mixed.py` (6/6 PASS dont TTL monotone backend + `server_time`). |
 
 ---
 
@@ -41,21 +52,22 @@ Les courses asynchrones partagent une cause racine commune (absence d'époque de
 ### Commit CI dédié
 - `.github/workflows/deploy.yml` — `python-version: '3.9'` -> `'3.11'` (1 ligne).
 
-### Pilote web & durcissements C1 / C2
+### Pilote web & durcissements C1 / C2 / C3
 - `web/src/lib/barathon/http.ts` — Primitif HTTP `fetchJsonWithTimeout` maintenant le timeout 8 s jusqu'à la consommation complète du corps JSON (2xx & erreurs).
-- `web/src/lib/barathon/types.ts` — Contrat API/WSS, `computeRouteTileBounds`, `isStepEventConsistentLocally`, `computeFriendReceivedAt` conservateur (transport + incertitude d'horloge + marge `2 s`, TTL max 60 s), `getNextFriendExpiryDelayMs`, plafond GPS strict `5 s` / `15 s` / `10 m`, assainissement session RGPD.
-- `web/src/lib/barathon/wsClient.ts` — Client WebSocket résilient (singleton, arrêt immédiat avant REST sur `1000`/`1008`/`1006`, single-flight recovery, préservation `CONNECTING`, `handshakeTimeoutMs`, `reconcileTimeoutMs`, heartbeat `15 s / 10 s`, backoff+jitter `1 s -> 15 s`).
+- `web/src/lib/barathon/types.ts` — Contrat API/WSS (`server_time`, `ping_id`), `MonotonicClockTracker`, `calibrateServerClockFromProbe`, `computeConservativeFriendDeadline` (borne causale RTT + dérive + rejet fail-closed sans référence fiable, TTL monotone 60 s), `getNextFriendExpiryDelayMs`, `pruneStaleFriendLocations`, `computeRouteTileBounds`, `isStepEventConsistentLocally`, plafond GPS strict `5 s` / `15 s` / `10 m`, assainissement session RGPD.
+- `web/src/lib/barathon/wsClient.ts` — Client WebSocket résilient (singleton, arrêt immédiat avant REST sur `1000`/`1008`/`1006`, single-flight recovery, préservation `CONNECTING`, `handshakeTimeoutMs`, `reconcileTimeoutMs`, heartbeat `15 s / 10 s`, sonde `PING`/`ping_id` dès `onopen` et sur reprise/discontinuité d'horloge, backoff+jitter `1 s -> 15 s`).
 - `web/src/lib/barathon/useGuestGeolocation.ts` — Hook GPS opt-in conditionné à `wsConnected`, garde générationnelle anti-callbacks tardifs, zéro persistance.
-- `web/src/components/barathon/GuestBarathonMap.tsx` — Carte Leaflet client-only strictement bornée au périmètre des étapes (`autoPanOnFocus: false`, `Popup { autoPan: false, keepInView: false }`, cercle de précision non interactif, zéro requête de tuiles guidée par le GPS personnel/amis) + fallback liste.
+- `web/src/components/barathon/GuestBarathonMap.tsx` — Carte Leaflet client-only strictement bornée au périmètre des étapes (`autoPanOnFocus: false`, `Popup { autoPan: false, keepInView: false }`, cercle de précision non interactif, zéro requête de tuiles guidée par le GPS personnel/amis) + support fraîcheur monotone (`monoNowMs`).
 - `web/src/app/join/page.tsx` — Saisie de code d'invitation.
-- `web/src/app/join/[code]/page.tsx` — Compagnon invité live avec époque de session synchrone (`sessionEpochRef`, `revokedRef`, `roleAbortRef`), rattrapage garanti post-reconnexion (`needsCatchupReconcileRef`, `hasOpenedWsOnceRef`), timeout REST 8 s corps inclus, purge GPS à échéance exacte et budget Traefik 30 invités.
+- `web/src/app/join/[code]/page.tsx` — Compagnon invité live avec époque de session synchrone (`sessionEpochRef`, `revokedRef`, `roleAbortRef`), rattrapage garanti post-reconnexion (`needsCatchupReconcileRef`, `hasOpenedWsOnceRef`), timeout REST 8 s corps inclus, file d'attente pré-calibration bornée, rejet fail-closed sans référence temporelle fiable, purge immédiate à la reprise de veille et purge monotone à échéance exacte.
 - `web/next.config.ts` — `Referrer-Policy: no-referrer` et `Cache-Control: no-store` sur `/join`, `/join/:path*` et `/photo-capture`.
-- `web/tests/join-page.test.cjs` — 22 tests comportementaux automatisés (17 C1 + 5 C2 dont moteur Leaflet 1.9.4 réel).
+- `web/tests/join-page.test.cjs` — 22 tests comportementaux automatisés (dont moteur Leaflet 1.9.4 réel, C2-1..4 et C3 P2 complet).
+- `web/tests/recette-proxy.test.cjs` — 3 tests automatisés C3 P1 (ACL Tailscale/Funnel, routage REST/WSS réel des modules mobile `api.ts`/`apiClient.ts`/`webSocket.service.ts` avec `/api-proxy`, préservation EAS Preview et URL de production).
 - `backend/app/api/routes/barathons.py` — Diffusion `FRIEND_LOCATION_EXPIRED` à la révocation `DELETE /{id}/participants/{user_id}`.
-- `backend/app/websocket/manager.py` & `backend/app/api/routes/ws.py` — Ajout additif rétrocompatible mobile `age_seconds` (arrondi supérieur conservateur, `< 60.0 s`) et `updated_at` aligné sur le timestamp stocké.
+- `backend/app/websocket/manager.py` & `backend/app/api/routes/ws.py` — Suivi monotone backend (`time.monotonic()`), purge stricte `>= 60.0 s`, `age_seconds`/`updated_at` conservateurs, `server_time` additif sur `FRIENDS_LOCATIONS_SNAPSHOT`, `FRIEND_LOCATION_UPDATE`, et `PONG` (quand `ping_id` fourni ; `{"type": "PONG"}` préservé pour mobile/legacy).
 - `backend/app/core/logging_filter.py` — Correction compatibilité `uvicorn.logging.AccessFormatter` (5-tuple) + masquage `token=`/`token%3D`/`Bearer`.
-- `backend/tests/test_web_pilot_mixed.py` — 4 tests d'intégration mixte (GPS, étapes, expiration stricte 60 s, révocation, isolation, RBAC, Photo Mystère, `age_seconds`, redaction uvicorn).
-- `docs/web-pilot-001/private-recette-proxy.mjs` — Reverse-proxy HTTPS/WSS privé de recette (ACL réseaux privés/Tailnet uniquement, rejet 403 des IP publiques, masquage JWT `token=[REDACTED]` / `Bearer [REDACTED]` dans tous les journaux proxy).
+- `backend/tests/test_web_pilot_mixed.py` — 6 tests d'intégration mixte (GPS, étapes, expiration stricte 60 s, TTL monotone backend, `server_time`, révocation, isolation, RBAC, Photo Mystère, `age_seconds`, redaction uvicorn).
+- `docs/web-pilot-001/private-recette-proxy.mjs` — Reverse-proxy HTTPS/WSS privé de recette (routage `/api-proxy` pour mobile REST/WSS vs `/login` web, `authorizeRecetteRequest` refusant `403` sur IP publiques, `Tailscale-Funnel-Request` et `X-Forwarded-For` non privés, masquage JWT `token=[REDACTED]` / `Bearer [REDACTED]`).
 - `docs/web-pilot-001/REPORT.md` — Présent rapport.
 
 ### Périmètres explicitement préservés (0 modification)
@@ -70,13 +82,14 @@ Les courses asynchrones partagent une cause racine commune (absence d'époque de
 
 | Contrôle | Commande | Résultat |
 |---|---|---|
-| Tests web (C1 + 5 C2 comportementaux + vrai moteur Leaflet 1.9.4) | `cd web && node --test tests/join-page.test.cjs` | **PASS — 22/22** |
+| Tests web (C1 + C2 + C3 GPS monotone + vrai moteur Leaflet 1.9.4 + proxy recette/mobile) | `cd web && node --test tests/join-page.test.cjs tests/recette-proxy.test.cjs` | **PASS — 25/25** |
 | TypeScript web | `cd web && npx tsc --noEmit` | **PASS — 0 erreur** |
 | Build Next.js standalone | `cd web && npm run build` | **PASS — 16/16 pages**, `.next/standalone/server.js` |
-| Tests backend complets (incl. Photo Mystère, mixte, expiration 60 s, logs uvicorn) | `cd backend && PYTHONPATH=. .venv/bin/pytest` | **PASS — 200 passed, 1 skipped** |
+| Tests backend complets (incl. Photo Mystère, mixte, expiration monotone 60 s, `server_time`, logs uvicorn) | `cd backend && PYTHONPATH=. .venv/bin/pytest` | **PASS — 202 passed, 1 skipped** |
 | Tests scripts Monopod *(preuve C1 réutilisée — 0 modification `pubrush-k8s/`)* | `python -m unittest discover -s pubrush-k8s/monopod/tests -v` | **PASS — 26/26 OK (C1)** |
 | TypeScript mobile | `cd mobile && npx tsc --noEmit` | **PASS — 0 erreur** |
-| Recette locale privée HTTPS/WSS + proxy redacting + Next.js standalone + capture journaux proxy & uvicorn (jeton synthétique) | `docs/web-pilot-001/private-recette-proxy.mjs` TLS devant FastAPI/uvicorn SQLite éphémère + Next.js standalone (`server.js`), zéro exposition internet, zéro prod | **PASS (`PRIVATE_HTTPS_WSS_PROXY_AND_UVICORN_JWT_REDACTION_PASS`)** : `/join` (`200`, `no-store`, `no-referrer`), ACL IP privée/Tailnet (`8.8.8.8` -> rejeté `403`, `100.88.12.34` -> autorisé), REST HTTPS `Bearer <JWT_SYNTHETIQUE>` et WSS `token=<JWT_SYNTHETIQUE>` + `token%3D<JWT_SYNTHETIQUE>` : **0 fuite JWT dans les journaux proxy ET uvicorn**, présence vérifiée de `Bearer [REDACTED]` et `token=[REDACTED]` + `0 ValueError`. *(Scénarios fonctionnels E2E C1 réutilisés : `PING/PONG`, GPS bidirectionnel, révocation, étapes, clôture.)* |
+| Recette locale privée HTTPS/WSS sur stack réelle (`uvicorn` + Next.js standalone + `private-recette-proxy.mjs` + vrais modules mobiles `api.ts`/`apiClient.ts`/`webSocket.service.ts`) | `EXPO_PUBLIC_API_URL=https://127.0.0.1:18591/api-proxy` devant FastAPI SQLite éphémère + Next.js `server.js`, zéro prod, zéro exposition publique | **PASS (`C3_REAL_STACK_MOBILE_AND_WEB_HTTPS_WSS_E2E_PASS`)** : mobile `check-username`, `register` (`201`), `login` (`200` JWT), `me` (`200`), `POST /barathons` (`201`), `start`, WSS `/api-proxy/ws/me` (`101`), WSS `/api-proxy/ws/barathons/{id}` (`101`) + GPS vers invité `/join` calibré `PING/PONG` `server_time` ; `/login` sans préfixe servi par Next.js (`200` HTML) ; rejet `403` sur `Tailscale-Funnel-Request: ?1` et `X-Forwarded-For: 8.8.8.8` ; autorisation `100.88.12.34` ; **0 fuite JWT dans proxy ET uvicorn** (`Bearer [REDACTED]`, `token=[REDACTED]`, `0 ValueError`). |
+| Vérification locale Tailscale CLI | `tailscale status` & `tailscale funnel status` | **Funnel désactivé** (`No serve config`, `Tailscale is stopped` — recette sur téléphone physique via Tailnet non exécutée ici). |
 
 ---
 
@@ -112,18 +125,20 @@ Les courses asynchrones partagent une cause racine commune (absence d'époque de
    ```bash
    tailscale up
    tailscale status
-   # Vérifier l'URL privée HTTPS Let's Encrypt du Mac : https://<mac>.<tailnet>.ts.net
+   tailscale funnel status   # Doit indiquer aucune exposition Funnel ("No serve config" / OFF)
+   # Vérifier l'URL privée HTTPS Let's Encrypt du Mac : https://<hôte>.ts.net (ex. https://<mac>.<tailnet>.ts.net)
    # NE JAMAIS activer `tailscale funnel` (la cible doit rester 100 % privée au Tailnet).
    ```
 3. **Construire et démarrer le serveur Next.js standalone sur la même origine privée HTTPS :**
    ```bash
    cd web
-   NEXT_PUBLIC_API_URL="https://<mac>.<tailnet>.ts.net" npm run build
+   NEXT_PUBLIC_API_URL="https://<hôte>.ts.net/api-proxy" npm run build
    cp -R public .next/standalone/public
    cp -R .next/static .next/standalone/.next/static
    PORT=3001 HOSTNAME=127.0.0.1 node .next/standalone/server.js
    ```
-4. **Démarrer le reverse-proxy privé redacting (ACL loopback/Tailnet + masquage JWT sur tous les logs HTTP/WSS) :**
+   *(Le préfixe `/api-proxy` sépare strictement les appels API de la page Next.js `/login`, tout en permettant aussi `/delete-account` et `/photo-capture` sur la même origine.)*
+4. **Démarrer le reverse-proxy privé redacting (ACL loopback/Tailnet + blocage Funnel + masquage JWT sur tous les logs HTTP/WSS) :**
    ```bash
    node docs/web-pilot-001/private-recette-proxy.mjs \
      --host 127.0.0.1 --port 18443 \
@@ -135,24 +150,34 @@ Les courses asynchrones partagent une cause racine commune (absence d'époque de
    ```bash
    tailscale serve --bg --https=443 http://127.0.0.1:18443
    tailscale serve status
+   tailscale funnel status   # Confirmer Funnel toujours OFF avant de commencer
    ```
    *(Alternative uniquement si Tailscale indisponible : Cloudflare Tunnel **nommé** protégé par une politique **Cloudflare Access Zero Trust** limitant l'accès aux emails des testeurs, avec `--loglevel warn`, pointé vers `http://127.0.0.1:18443`. **Ne jamais utiliser `*.trycloudflare.com` sans authentification.**)*
 6. **Mettre à jour `backend/.env.staging` et recréer le conteneur staging** *(un simple `restart` ne recharge pas `env_file` !)* :
-   - Définir `ALLOWED_ORIGINS=https://<mac>.<tailnet>.ts.net`
-   - Pour tester Photo Mystère en recette : définir `PHOTO_MYSTERY_ENABLED=true`, `PHOTO_MYSTERY_ALLOWLIST=<comptes-test-dedies>`, et pointer l'URL web de capture sur `https://<mac>.<tailnet>.ts.net/photo-capture`.
+   - Définir `ALLOWED_ORIGINS=https://<hôte>.ts.net`
+   - Pour tester Photo Mystère en recette : définir `PHOTO_MYSTERY_ENABLED=true`, `PHOTO_MYSTERY_ALLOWLIST=<comptes-test-dedies>`, et pointer l'URL web de capture sur `https://<hôte>.ts.net/photo-capture`.
    - Recréer le conteneur backend staging :
      ```bash
      docker compose -p pubrush-photo-staging -f pubrush-k8s/staging/docker-compose.staging.yml up -d --force-recreate backend-photo
      ```
-   - **Vérifier le masquage JWT avant la recette avec un jeton synthétique :**
+   - **Vérifier le masquage JWT et le routage `/api-proxy` avant la recette avec un jeton synthétique :**
      ```bash
-     curl -sk -H "Authorization: Bearer SYNTHETIC_TEST_JWT" https://<mac>.<tailnet>.ts.net/barathons/999 >/dev/null
+     curl -sk -H "Authorization: Bearer SYNTHETIC_TEST_JWT" https://<hôte>.ts.net/api-proxy/barathons/999 >/dev/null
+     curl -sk -I https://<hôte>.ts.net/login | head -n 1   # Doit rester HTTP 200 (page Next.js)
+     curl -sk -H "Tailscale-Funnel-Request: ?1" -o /dev/null -w "%{http_code}\n" https://<hôte>.ts.net/api-proxy/health   # Doit renvoyer 403
      grep -F "SYNTHETIC_TEST_JWT" /tmp/pubrush-recette-proxy.log || echo "OK: 0 fuite proxy"
      docker logs pubrush-photo-staging-backend 2>&1 | grep -F "SYNTHETIC_TEST_JWT" || echo "OK: 0 fuite uvicorn"
      ```
 7. **Client organisateur pour les scénarios mixtes (P1–P7) :**
-   - **Gate 0 (distribution EAS existante)** s'exécute **séparément** sur la preview déjà publiée de `@pubrush-tester/mobile` (groupes iOS `e8e67ef8-...` et Android `497d829e-...`, sans Metro ni Mac allumé, vers `api.pubrush.com` en lecture/accueil).
-   - **Scénarios mixtes (P1–P7)** : lancer le bundle organisateur pointé sur `EXPO_PUBLIC_API_URL=https://<mac>.<tailnet>.ts.net` (et `EXPO_PUBLIC_WEB_URL=https://<mac>.<tailnet>.ts.net/photo-capture` pour Photo Mystère) avec des comptes de test dédiés afin de ne jamais écrire en production.
+   - **Gate 0 (distribution EAS existante)** s'exécute **séparément** sur la preview déjà publiée de `@pubrush-tester/mobile` (groupes iOS `e8e67ef8-...` et Android `497d829e-...`, sans Metro ni Mac allumé, vers `https://api.pubrush.com` — distribution EAS Preview et URL de production inchangées).
+   - **Scénarios mixtes (P1–P7)** : lancer Metro avec `EXPO_PUBLIC_API_URL=https://<hôte>.ts.net/api-proxy` (sans slash final, obligatoire pour que `POST /login`, `POST /register`, `/me` et `WSS /ws/me`, `/ws/barathons/{id}` routent vers FastAPI plutôt que Next.js) et `EXPO_PUBLIC_WEB_URL=https://<hôte>.ts.net/photo-capture`, avec des comptes de test dédiés :
+     ```bash
+     cd mobile
+     EXPO_PUBLIC_API_URL=https://<hôte>.ts.net/api-proxy \
+     EXPO_PUBLIC_WEB_URL=https://<hôte>.ts.net/photo-capture \
+     npx expo start
+     ```
+   - *(Note : `InviteFriendsModal.tsx` conserve l'URL de production `https://pubrush.com/join/<CODE>` ; pendant la recette privée, ouvrir `https://<hôte>.ts.net/join/<CODE>` dans Safari iOS / Chrome Android.)*
 8. **Nettoyage en fin de recette :**
    ```bash
    tailscale serve reset
@@ -177,5 +202,6 @@ Les courses asynchrones partagent une cause racine commune (absence d'époque de
 - **Lot initial `WEB-PILOT-001` (4 déc. 2026) :** `14 min 28 s` (`18:40:51Z -> 18:55:19Z`).
 - **Passe de correction `WEB-PILOT-001-C1` (11 déc. 2026) :** `~14 min` (`09:02:09Z -> ~09:16:00Z`).
 - **Passe de correction `WEB-PILOT-001-C2` (11 déc. 2026) :** `~19 min` (`10:29:04Z -> ~10:48:00Z` ; métrique tokens non exposée par l'environnement runtime).
-- **Cumul total agent :** `~47 min (~0,78 h)`.
+- **Passe de correction `WEB-PILOT-001-C3` (12 déc. 2026) :** `~18 min` (`10:03:46Z -> ~10:22Z`).
+- **Cumul total agent :** `~65 min (~1,09 h)`.
 - **Estimation temps humain restant :** `3 à 5 h` (relecture PR #6, activation `tailscale serve` + staging, recette physique G0 + P1–P7 sur iPhone et Android).

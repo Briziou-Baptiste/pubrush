@@ -29,7 +29,15 @@ async def ws_me(websocket: WebSocket):
             data = await websocket.receive_json()
 
             if data.get("type") == "PING":
-                await websocket.send_json({"type": "PONG"})
+                ping_id = data.get("ping_id")
+                if ping_id is not None:
+                    await websocket.send_json({
+                        "type": "PONG",
+                        "ping_id": ping_id,
+                        "server_time": datetime.now(timezone.utc).isoformat(),
+                    })
+                else:
+                    await websocket.send_json({"type": "PONG"})
     except WebSocketDisconnect:
         logger.debug("[WS][ROUTE] disconnected user_id=%s", user.id)
         ws_manager.disconnect_user(user.id, websocket)
@@ -59,6 +67,7 @@ async def ws_barathon(websocket: WebSocket, barathon_id: int):
                 await websocket.send_json({
                     "type": "FRIENDS_LOCATIONS_SNAPSHOT",
                     "barathon_id": barathon_id,
+                    "server_time": datetime.now(timezone.utc).isoformat(),
                     "payload": {
                         "locations": existing_locations,
                     },
@@ -71,7 +80,15 @@ async def ws_barathon(websocket: WebSocket, barathon_id: int):
             data = await websocket.receive_json()
             msg_type = data.get("type")
             if msg_type == "PING":
-                await websocket.send_json({"type": "PONG"})
+                ping_id = data.get("ping_id")
+                if ping_id is not None:
+                    await websocket.send_json({
+                        "type": "PONG",
+                        "ping_id": ping_id,
+                        "server_time": datetime.now(timezone.utc).isoformat(),
+                    })
+                else:
+                    await websocket.send_json({"type": "PONG"})
             elif msg_type == "UPDATE_LOCATION":
                 # Strict privacy check: only accept and broadcast location if barathon is active ('started')
                 curr_status, still_allowed = await get_barathon_participant_info(barathon_id=barathon_id, user_id=user.id)
@@ -90,6 +107,9 @@ async def ws_barathon(websocket: WebSocket, barathon_id: int):
                         continue
 
                     recorded_at = time.time()
+                    updated_at_iso = datetime.fromtimestamp(
+                        recorded_at, tz=timezone.utc
+                    ).isoformat()
                     loc_payload = {
                         "user_id": user.id,
                         "username": user.username,
@@ -97,9 +117,7 @@ async def ws_barathon(websocket: WebSocket, barathon_id: int):
                         "longitude": flng,
                         "is_guest": getattr(user, "is_guest", False),
                         "age_seconds": 0.0,
-                        "updated_at": datetime.fromtimestamp(
-                            recorded_at, tz=timezone.utc
-                        ).isoformat(),
+                        "updated_at": updated_at_iso,
                     }
                     ws_manager.set_user_location(
                         barathon_id, user.id, loc_payload, recorded_at=recorded_at
@@ -107,6 +125,7 @@ async def ws_barathon(websocket: WebSocket, barathon_id: int):
                     event = {
                         "type": "FRIEND_LOCATION_UPDATE",
                         "barathon_id": barathon_id,
+                        "server_time": updated_at_iso,
                         "payload": loc_payload,
                     }
                     await ws_manager.broadcast_to_barathon(barathon_id, event)
