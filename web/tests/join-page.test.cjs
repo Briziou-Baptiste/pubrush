@@ -2833,3 +2833,34 @@ test('[FIX-002] GuestBarathonMap configures MapLibre worker URL before Map init 
   assert.deepEqual(callOrder, ['setWorkerUrl', 'Map'], 'setWorkerUrl must run before Map construction');
   assert.deepEqual(workerUrls, ['/maplibre-gl-worker.js?v=6.22.0']);
 });
+
+test('[FIX-002] Home page exposes visible Rejoindre un barathon CTA linked to /join', async (t) => {
+  const homeMod = loadTsModule(path.join(WEB_SRC, 'app/page.tsx'), {
+    'next/image': (props) => React.createElement('img', { src: props.src, alt: props.alt }),
+    'next/link': (props) => React.createElement('a', { href: props.href, className: props.className, onClick: props.onClick }, props.children),
+    './page.module.css': new Proxy({}, { get: (_, prop) => (prop === '__esModule' ? false : String(prop)) }),
+    '../components/Footer': () => React.createElement('footer', null, 'Footer'),
+    'lucide-react': new Proxy({}, { get: () => () => null }),
+  });
+
+  const container = document.createElement('div');
+  document.body.appendChild(container);
+  const root = createRoot(container);
+  t.after(async () => {
+    await flush(() => root.unmount());
+    document.body.removeChild(container);
+  });
+
+  await flush(() => root.render(React.createElement(homeMod.default)));
+
+  const links = nodes(container, (n) => n.nodeName === 'A');
+  const joinLinks = links.filter(
+    (a) => a.getAttribute('href') === '/join' && /Rejoindre un barathon/i.test(a.textContent || '')
+  );
+  assert.ok(joinLinks.length >= 2, 'Expected visible Rejoindre un barathon links in navbar and hero');
+  assert.equal(
+    joinLinks.some((a) => String(a.getAttribute('class') || a.className || '').includes('heroJoinBtn')),
+    true,
+    'Expected prominent hero CTA button linked to /join'
+  );
+});

@@ -33,31 +33,39 @@
 }
 
 .desktopLinks {
-  @apply hidden md:flex items-center gap-8;
+  @apply hidden lg:flex items-center gap-5 xl:gap-7;
 }
 
 .navLink {
-  @apply text-sm font-semibold text-slate-300 hover:text-white transition-colors no-underline;
+  @apply text-sm font-semibold text-slate-300 hover:text-white transition-colors no-underline whitespace-nowrap;
+}
+
+.navBtnJoin {
+  @apply text-sm font-bold px-4 py-2 rounded-xl bg-amber-500/15 border border-amber-500/35 hover:bg-amber-500/25 text-amber-300 hover:text-amber-200 transition-all no-underline whitespace-nowrap shrink-0;
 }
 
 .navBtnLogin {
-  @apply text-sm font-semibold px-4 py-2 rounded-lg bg-slate-900 border border-slate-800 hover:border-slate-700 text-slate-300 hover:text-white transition-all no-underline;
+  @apply text-sm font-semibold px-4 py-2 rounded-lg bg-slate-900 border border-slate-800 hover:border-slate-700 text-slate-300 hover:text-white transition-all no-underline whitespace-nowrap shrink-0;
 }
 
 .navBtnDownload {
-  @apply text-sm font-bold bg-gradient-to-r from-rose-500 to-violet-600 hover:from-rose-600 hover:to-violet-700 text-white px-5 py-2.5 rounded-xl transition-all hover:shadow-lg hover:shadow-rose-500/15 no-underline;
+  @apply text-sm font-bold bg-gradient-to-r from-rose-500 to-violet-600 hover:from-rose-600 hover:to-violet-700 text-white px-5 py-2.5 rounded-xl transition-all hover:shadow-lg hover:shadow-rose-500/15 no-underline whitespace-nowrap shrink-0;
 }
 
 .burgerBtn {
-  @apply md:hidden p-2 rounded-lg bg-slate-900 border border-slate-800 text-slate-300 hover:text-white;
+  @apply lg:hidden p-2 rounded-lg bg-slate-900 border border-slate-800 text-slate-300 hover:text-white;
 }
 
 .mobileDropdown {
-  @apply md:hidden border-t border-slate-900 bg-slate-950 px-6 py-6 flex flex-col gap-4;
+  @apply lg:hidden border-t border-slate-900 bg-slate-950 px-6 py-6 flex flex-col gap-4;
 }
 
 .mobileNavLink {
   @apply text-lg font-medium py-2 text-slate-300 hover:text-white no-underline;
+}
+
+.mobileNavBtnJoin {
+  @apply w-full text-center font-bold bg-amber-500 hover:bg-amber-400 text-slate-950 py-3.5 rounded-xl mt-2 block no-underline transition;
 }
 
 .mobileNavBtnDownload {
@@ -89,8 +97,16 @@
   @apply mt-6 text-lg md:text-xl text-slate-400 leading-relaxed max-w-xl;
 }
 
+.heroJoinContainer {
+  @apply mt-8 flex justify-center lg:justify-start w-full;
+}
+
+.heroJoinBtn {
+  @apply inline-flex items-center justify-center gap-2.5 min-h-[48px] px-6 py-3.5 rounded-xl bg-gradient-to-r from-amber-500 to-amber-600 hover:from-amber-400 hover:to-amber-500 text-slate-950 font-black text-sm sm:text-base shadow-lg shadow-amber-500/25 transition-all duration-200 hover:-translate-y-0.5 w-full sm:w-auto no-underline;
+}
+
 .downloadContainer {
-  @apply mt-10 flex flex-wrap gap-4 justify-center lg:justify-start w-full;
+  @apply mt-6 flex flex-wrap gap-4 justify-center lg:justify-start w-full;
 }
 
 .downloadBtn {

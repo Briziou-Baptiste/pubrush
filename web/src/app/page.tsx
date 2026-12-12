@@ -19,7 +19,8 @@ import {
   X,
   Search,
   UtensilsCrossed,
-  ArrowDown
+  ArrowDown,
+  KeyRound
 } from "lucide-react";
 import styles from "./page.module.css";
 import Footer from "../components/Footer";
@@ -77,6 +78,9 @@ export default function Home() {
             <a href="#features" className={styles.navLink}>Fonctionnalités</a>
             <a href="#events" className={styles.navLink}>Événements</a>
             <a href="#contact" className={styles.navLink}>Contact</a>
+            <Link href="/join" className={styles.navBtnJoin}>
+              Rejoindre un barathon
+            </Link>
             <Link href="/login" className={styles.navBtnLogin}>
               Connexion
             </Link>
@@ -119,6 +123,13 @@ export default function Home() {
               Contact
             </a>
             <Link 
+              href="/join" 
+              onClick={() => setMobileMenuOpen(false)}
+              className={styles.mobileNavBtnJoin}
+            >
+              Rejoindre un barathon
+            </Link>
+            <Link 
               href="/login" 
               onClick={() => setMobileMenuOpen(false)}
               className={styles.mobileNavLink}
@@ -151,6 +162,15 @@ export default function Home() {
           <p className={styles.heroDesc}>
             PubRush est un outil pour planifier vos parcours de bars. Créez des parcours personnalisés, découvrez des bars à proximité sur une carte interactive, et gérez vos comptes facilement.
           </p>
+
+          {/* Direct Web Join CTA (manual invitation code entry via /join) */}
+          <div className={styles.heroJoinContainer}>
+            <Link href="/join" className={styles.heroJoinBtn}>
+              <KeyRound className="w-4 h-4 shrink-0" aria-hidden="true" />
+              <span>Rejoindre un barathon</span>
+              <ArrowRight className="w-4 h-4 shrink-0" aria-hidden="true" />
+            </Link>
+          </div>
 
           {/* Premium Redesigned Download CTAs */}
           <div id="download" className={styles.downloadContainer}>
