@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { AlertTriangle, Crosshair, List, MapPin, Navigation } from "lucide-react";
 import {
   BarathonStop,
@@ -309,8 +309,8 @@ export default function GuestBarathonMap({
     }
   }, [mapReady, validStops, currentStopId, routeBounds]);
 
-  // Render ephemeral friends GPS markers purely client-side (never alters viewport/tiles)
-  useEffect(() => {
+  // Reconcile GPS layers before painting, including on foreground invalidation.
+  useLayoutEffect(() => {
     const L = leafletRef.current;
     const layer = friendsLayerRef.current;
     if (!mapReady || !L || !layer) return;
@@ -361,7 +361,7 @@ export default function GuestBarathonMap({
   }, [mapReady, friendsList, nowMs, monoNowMs]);
 
   // Render local opt-in user GPS marker purely client-side (RAM only; never moves viewport)
-  useEffect(() => {
+  useLayoutEffect(() => {
     const L = leafletRef.current;
     const layer = selfLayerRef.current;
     if (!mapReady || !L || !layer) return;

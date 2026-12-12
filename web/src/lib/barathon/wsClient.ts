@@ -8,6 +8,7 @@ import {
   ServerClockCalibration,
   WsConnectionStatus,
   calibrateServerClockFromProbe,
+  isSameLocationClockEpoch,
   isValidCoordinate,
 } from "./types";
 
@@ -50,11 +51,8 @@ export interface ImmediateCloseInfo {
 
 export interface WsMessageMeta {
   monoNowMs: number;
-  clockReliable: boolean;
   clockSync: ServerClockCalibration | null;
-  connectStartMonoMs: number | null;
-  clockSyncUnsupported: boolean;
-  isCalibrationPending: boolean;
+  canBufferLocation: boolean;
 }
 
 export interface BarathonWsClientOptions {
@@ -71,11 +69,8 @@ export interface BarathonWsClientOptions {
     connectionGen: number
   ) => Promise<ReconcileOutcome>;
   clockTracker?: MonotonicClockTracker;
-  onClockSyncChange?: (
-    calibration: ServerClockCalibration | null,
-    info: { reason: string; serverClockStepped?: boolean }
-  ) => void;
-  onClockDiscontinuity?: (sample: ClockSample) => void;
+  onLocationReset?: (beforePaint: boolean) => void;
+  onClockSync?: (calibration: ServerClockCalibration, sample: ClockSample) => void;
   pingIntervalMs?: number;
   pongTimeoutMs?: number;
   handshakeTimeoutMs?: number;
@@ -189,10 +184,9 @@ export class BarathonWsClient {
   private recoveryInFlight: Promise<void> | null = null;
   private listenersAttached = false;
   private pingSeq = 0;
-  private pendingPings = new Map<number, number>();
-  private connectStartMonoMs: number | null = null;
+  private pendingProbe: { id: number; sentAtMonoMs: number } | null = null;
   private clockSync: ServerClockCalibration | null = null;
-  private clockSyncUnsupported = false;
+  private gpsSuspended = false;
   private lastSeenDiscontinuityCount = 0;
 
   constructor(options: BarathonWsClientOptions) {
@@ -303,91 +297,46 @@ export class BarathonWsClient {
 
   public triggerForegroundRecovery(): Promise<void> {
     if (this.disposed || this.permanentlyStopped) return Promise.resolve();
-    this.sampleClock();
-    this.invalidateClockSync("resume", true);
-    if (this.isBrowserOffline()) {
-      this.setStatus("offline");
-      return Promise.resolve();
-    }
+    this.refreshLocationClock();
     return this.recoverConnection("foreground");
   }
 
-  public getClockSync(): ServerClockCalibration | null {
-    const sample = this.sampleClock();
-    if (!sample.reliable) return null;
-    return this.getValidClockSync(sample.monoMs);
-  }
-
-  public isCalibrationPending(): boolean {
-    return (
-      this.clockTracker.isReliable() &&
-      !this.clockSyncUnsupported &&
-      this.pendingPings.size > 0
-    );
-  }
-
   public recalibrateOnClockChange(): void {
-    if (this.disposed || this.permanentlyStopped) return;
-    const currentCount = this.clockTracker.getDiscontinuityCount();
-    if (currentCount !== this.lastSeenDiscontinuityCount) {
-      this.lastSeenDiscontinuityCount = currentCount;
-      this.invalidateClockSync("discontinuity", true);
-      if (this.isConnected()) {
-        this.sendPingProbe(this.generation);
-      }
+    if (this.isConnected() && !this.isGpsSuspended()) {
+      this.sendPingProbe(this.generation);
     }
   }
 
   private sampleClock(): ClockSample {
     const sample = this.clockTracker.sample();
-    const currentDiscontinuityCount = this.clockTracker.getDiscontinuityCount();
-    const sawDiscontinuity =
-      sample.clockDiscontinuity ||
-      currentDiscontinuityCount !== this.lastSeenDiscontinuityCount;
-    this.lastSeenDiscontinuityCount = currentDiscontinuityCount;
-    if (!sample.reliable || sawDiscontinuity) {
-      this.invalidateClockSync(
-        sample.reliable ? "discontinuity" : "unreliable",
-        true
-      );
-      this.options.onClockDiscontinuity?.({
-        ...sample,
-        clockDiscontinuity: sawDiscontinuity || sample.clockDiscontinuity,
-      });
-    }
-    return {
-      ...sample,
-      clockDiscontinuity: sawDiscontinuity || sample.clockDiscontinuity,
-    };
+    const count = this.clockTracker.getDiscontinuityCount();
+    const clockDiscontinuity = count !== this.lastSeenDiscontinuityCount;
+    this.lastSeenDiscontinuityCount = count;
+    if (!sample.reliable || clockDiscontinuity) this.resetLocationClock();
+    return { ...sample, clockDiscontinuity };
   }
 
-  private invalidateClockSync(reason: string, clearPendingPings = false): void {
-    const hadSync = this.clockSync !== null;
+  private resetLocationClock(beforePaint = false): void {
     this.clockSync = null;
-    if (clearPendingPings) {
-      this.pendingPings.clear();
-    }
-    if (hadSync || reason === "discontinuity" || reason === "unreliable" || reason === "unsupported" || reason === "resume") {
-      this.options.onClockSyncChange?.(null, { reason });
+    this.pendingProbe = null;
+    if (!this.disposed) this.options.onLocationReset?.(beforePaint);
+  }
+
+  private isGpsSuspended(): boolean {
+    return this.gpsSuspended || this.documentTarget?.visibilityState === "hidden";
+  }
+
+  private refreshLocationClock(): void {
+    this.resetLocationClock(true);
+    if (this.isConnected() && !this.isGpsSuspended()) {
+      this.sendPingProbe(this.generation);
     }
   }
 
   private getValidClockSync(monoNowMs: number): ServerClockCalibration | null {
-    if (
-      !this.clockTracker.isReliable() ||
-      this.clockTracker.getDiscontinuityCount() !==
-        this.lastSeenDiscontinuityCount ||
-      !this.clockSync ||
-      !this.clockSync.reliable ||
-      !Number.isFinite(monoNowMs)
-    ) {
-      return null;
-    }
-    const elapsed = monoNowMs - this.clockSync.calibratedAtMonoMs;
-    if (elapsed < 0 || elapsed > MAX_CLOCK_SYNC_AGE_MS) {
-      return null;
-    }
-    return this.clockSync;
+    if (!this.clockSync) return null;
+    const elapsed = monoNowMs - this.clockSync.pongReceivedMonoMs;
+    return elapsed >= 0 && elapsed <= MAX_CLOCK_SYNC_AGE_MS ? this.clockSync : null;
   }
 
   private setStatus(next: WsConnectionStatus): void {
@@ -413,10 +362,7 @@ export class BarathonWsClient {
     this.generation += 1;
     this.clearHandshakeTimer();
     this.clearHeartbeatTimers();
-    this.connectStartMonoMs = null;
-    this.pendingPings.clear();
-    this.clockSyncUnsupported = false;
-    this.invalidateClockSync("teardown", true);
+    this.resetLocationClock();
 
     if (!prev) return;
     prev.onopen = null;
@@ -449,8 +395,6 @@ export class BarathonWsClient {
     this.teardownCurrentSocket(1000, "Superseded");
     const gen = this.generation;
     this.setStatus(this.attempt === 0 ? "connecting" : "reconnecting");
-    const startSample = this.sampleClock();
-    this.connectStartMonoMs = startSample.reliable ? startSample.monoMs : null;
 
     const wsUrl = buildBarathonWsUrl(
       this.options.apiBaseUrl,
@@ -506,94 +450,36 @@ export class BarathonWsClient {
 
         const sample = this.sampleClock();
 
-        if (parsed.type === "PONG") {
-          this.clearPongTimer();
-          let reqMonoMs: number | undefined;
-          if (parsed.ping_id !== undefined && parsed.ping_id !== null) {
-            const numericId = Number(parsed.ping_id);
-            if (Number.isFinite(numericId) && this.pendingPings.has(numericId)) {
-              reqMonoMs = this.pendingPings.get(numericId);
-              for (const k of [...this.pendingPings.keys()]) {
-                if (k <= numericId) {
-                  this.pendingPings.delete(k);
-                }
-              }
-            }
-          } else if (this.pendingPings.size > 0) {
-            const oldestKey = this.pendingPings.keys().next().value;
-            if (oldestKey !== undefined) {
-              reqMonoMs = this.pendingPings.get(oldestKey);
-              this.pendingPings.delete(oldestKey);
-            }
-          }
+        this.clearPongTimer();
+        const canUseClock = sample.reliable && !this.isGpsSuspended();
+        if (canUseClock && sample.clockDiscontinuity) this.sendPingProbe(gen);
 
-          if (sample.reliable && reqMonoMs !== undefined) {
-            if (parsed.server_time) {
-              const { calibration, serverClockStepped } =
-                calibrateServerClockFromProbe(
-                  reqMonoMs,
-                  sample.monoMs,
-                  parsed.server_time,
-                  "pong",
-                  this.clockSync
-                );
-              if (calibration) {
-                this.clockSyncUnsupported = false;
-                this.clockSync = calibration;
-                this.options.onClockSyncChange?.(calibration, {
-                  reason: "pong",
-                  serverClockStepped,
-                });
-              } else {
-                this.invalidateClockSync("unbounded_rtt");
-              }
+        if (parsed.type === "PONG") {
+          const probe = this.pendingProbe;
+          if (canUseClock && probe && parsed.ping_id === probe.id) {
+            this.pendingProbe = null;
+            const calibration = calibrateServerClockFromProbe(
+              probe.sentAtMonoMs,
+              sample.monoMs,
+              parsed.server_mono_ms
+            );
+            if (!calibration) {
+              this.resetLocationClock();
+            } else if (this.clockSync && !isSameLocationClockEpoch(this.clockSync, calibration)) {
+              this.resetLocationClock(true);
+              this.sendPingProbe(gen);
             } else {
-              this.clockSyncUnsupported = true;
-              this.invalidateClockSync("unsupported");
+              this.clockSync = calibration;
+              this.options.onClockSync?.(calibration, sample);
             }
-          } else if (sample.reliable && sample.clockDiscontinuity) {
-            // Discontinuity cleared in-flight ping; immediately issue a fresh probe.
-            this.sendPingProbe(gen);
           }
           return;
         }
 
-        if (sample.reliable && sample.clockDiscontinuity) {
-          this.sendPingProbe(gen);
-        }
-
-        this.clearPongTimer();
-
-        let effectiveClockSync = this.getValidClockSync(sample.monoMs);
-        if (
-          parsed.type === "FRIENDS_LOCATIONS_SNAPSHOT" &&
-          sample.reliable &&
-          !effectiveClockSync &&
-          this.connectStartMonoMs !== null &&
-          parsed.server_time
-        ) {
-          const { calibration } = calibrateServerClockFromProbe(
-            this.connectStartMonoMs,
-            sample.monoMs,
-            parsed.server_time,
-            "connect_snapshot",
-            null
-          );
-          if (calibration) {
-            effectiveClockSync = calibration;
-          }
-        }
-
         this.options.onMessage(parsed, {
           monoNowMs: sample.monoMs,
-          clockReliable: sample.reliable,
-          clockSync: effectiveClockSync,
-          connectStartMonoMs: this.connectStartMonoMs,
-          clockSyncUnsupported: this.clockSyncUnsupported,
-          isCalibrationPending:
-            sample.reliable &&
-            !this.clockSyncUnsupported &&
-            this.pendingPings.size > 0,
+          clockSync: canUseClock ? this.getValidClockSync(sample.monoMs) : null,
+          canBufferLocation: canUseClock && this.pendingProbe !== null,
         });
       } catch {
         // Ignore malformed JSON frames
@@ -610,7 +496,7 @@ export class BarathonWsClient {
       this.socket = null;
       this.clearHandshakeTimer();
       this.clearHeartbeatTimers();
-      this.invalidateClockSync("close", true);
+      this.resetLocationClock();
       const closeCode = typeof event?.code === "number" ? event.code : 1006;
       void this.handleDisconnectAndReconcile(closeCode, gen);
     };
@@ -770,9 +656,9 @@ export class BarathonWsClient {
     const sample = this.sampleClock();
 
     try {
-      if (sample.reliable) {
+      if (sample.reliable && !this.isGpsSuspended()) {
         const pingId = ++this.pingSeq;
-        this.pendingPings.set(pingId, sample.monoMs);
+        this.pendingProbe = { id: pingId, sentAtMonoMs: sample.monoMs };
         this.socket.send(JSON.stringify({ type: "PING", ping_id: pingId }));
       } else {
         this.socket.send(JSON.stringify({ type: "PING" }));
@@ -822,10 +708,7 @@ export class BarathonWsClient {
       if (this.disposed || this.permanentlyStopped) return;
       if (outcome === "terminal" || outcome === "revoked") return;
 
-      if (this.isConnected()) {
-        this.sendPingProbe(this.generation);
-        return;
-      }
+      if (this.isConnected()) return;
 
       // Preserve an in-progress CONNECTING handshake (protected by handshakeTimeoutMs).
       if (this.isConnecting()) {
@@ -844,29 +727,28 @@ export class BarathonWsClient {
     return run;
   }
 
-  private readonly handleVisibilityChange = (): void => {
-    if (this.disposed || this.permanentlyStopped) return;
-    if (this.documentTarget?.visibilityState === "visible") {
-      this.sampleClock();
-      this.invalidateClockSync("resume", true);
-      void this.recoverConnection("foreground");
-    }
+  private readonly handleGpsSuspend = (): void => {
+    this.gpsSuspended = true;
+    this.resetLocationClock(true);
   };
 
-  private readonly handlePageShow = (event: Event): void => {
-    if (this.disposed || this.permanentlyStopped) return;
-    const persisted = (event as { persisted?: boolean })?.persisted;
-    if (persisted || this.documentTarget?.visibilityState === "visible") {
-      this.sampleClock();
-      this.invalidateClockSync("resume", true);
-      void this.recoverConnection("foreground");
+  private readonly handleGpsResume = (): void => {
+    if (this.disposed || this.permanentlyStopped || this.documentTarget?.visibilityState === "hidden") return;
+    this.gpsSuspended = false;
+    void this.triggerForegroundRecovery();
+  };
+
+  private readonly handleVisibilityChange = (): void => {
+    if (this.documentTarget?.visibilityState === "hidden") {
+      this.handleGpsSuspend();
+    } else {
+      this.handleGpsResume();
     }
   };
 
   private readonly handleOnline = (): void => {
     if (this.disposed || this.permanentlyStopped) return;
-    this.sampleClock();
-    this.invalidateClockSync("resume", true);
+    this.refreshLocationClock();
     void this.recoverConnection("online");
   };
 
@@ -887,7 +769,10 @@ export class BarathonWsClient {
     );
     this.windowTarget?.addEventListener("online", this.handleOnline);
     this.windowTarget?.addEventListener("offline", this.handleOffline);
-    this.windowTarget?.addEventListener("pageshow", this.handlePageShow);
+    this.windowTarget?.addEventListener("pagehide", this.handleGpsSuspend);
+    this.windowTarget?.addEventListener("pageshow", this.handleGpsResume);
+    this.documentTarget?.addEventListener("freeze", this.handleGpsSuspend);
+    this.documentTarget?.addEventListener("resume", this.handleGpsResume);
   }
 
   private detachLifecycleListeners(): void {
@@ -900,7 +785,10 @@ export class BarathonWsClient {
     );
     this.windowTarget?.removeEventListener("online", this.handleOnline);
     this.windowTarget?.removeEventListener("offline", this.handleOffline);
-    this.windowTarget?.removeEventListener("pageshow", this.handlePageShow);
+    this.windowTarget?.removeEventListener("pagehide", this.handleGpsSuspend);
+    this.windowTarget?.removeEventListener("pageshow", this.handleGpsResume);
+    this.documentTarget?.removeEventListener("freeze", this.handleGpsSuspend);
+    this.documentTarget?.removeEventListener("resume", this.handleGpsResume);
   }
 
   private clearHandshakeTimer(): void {

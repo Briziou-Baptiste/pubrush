@@ -6,6 +6,13 @@ from typing import Optional, Union
 from fastapi import WebSocket
 
 
+def location_clock_ms() -> float:
+    # Linux CLOCK_BOOTTIME keeps counting through host suspend and ignores wall-clock steps.
+    if hasattr(time, "CLOCK_BOOTTIME"):
+        return time.clock_gettime(time.CLOCK_BOOTTIME) * 1000
+    return time.monotonic() * 1000
+
+
 class WSManager:
     def __init__(self):
         self.user_connections: dict[int, set[WebSocket]] = defaultdict(set)
@@ -14,7 +21,6 @@ class WSManager:
         self.socket_barathon_user: dict[WebSocket, tuple[int, int]] = {}
         self.barathon_locations: dict[int, dict[int, dict]] = defaultdict(dict)
         self.barathon_location_timestamps: dict[int, dict[int, float]] = defaultdict(dict)
-        self.barathon_location_monotonic: dict[int, dict[int, tuple[float, float]]] = defaultdict(dict)
 
     def set_user_location(
         self,
@@ -22,39 +28,33 @@ class WSManager:
         user_id: int,
         location_data: dict,
         recorded_at: Optional[float] = None,
-    ):
+    ) -> dict:
         wall_ts = recorded_at if recorded_at is not None else time.time()
-        mono_ts = time.monotonic()
-        self.barathon_locations[barathon_id][user_id] = location_data
+        mono_ts = location_clock_ms()
+        location = {**location_data, "recorded_at_server_mono_ms": mono_ts}
+        self.barathon_locations[barathon_id][user_id] = location
         self.barathon_location_timestamps[barathon_id][user_id] = wall_ts
-        self.barathon_location_monotonic[barathon_id][user_id] = (wall_ts, mono_ts)
+        return location
 
-    def _effective_age_seconds(
-        self,
-        barathon_id: int,
-        user_id: int,
-        wall_now: float,
-        mono_now: float,
-    ) -> float:
-        wall_ts = self.barathon_location_timestamps.get(barathon_id, {}).get(user_id, 0.0)
+    @staticmethod
+    def _effective_age_seconds(loc: dict, wall_ts: float, wall_now: float, mono_now_ms: float) -> float:
         wall_age = max(0.0, wall_now - wall_ts)
-        mono_entry = self.barathon_location_monotonic.get(barathon_id, {}).get(user_id)
-        if mono_entry is not None and abs(mono_entry[0] - wall_ts) < 1e-6:
-            return max(wall_age, max(0.0, mono_now - mono_entry[1]))
-        return wall_age
+        mono_ts = loc.get("recorded_at_server_mono_ms")
+        if mono_ts is None:
+            return wall_age
+        return max(wall_age, (mono_now_ms - mono_ts) / 1000)
 
     def get_barathon_locations(self, barathon_id: int, max_age_seconds: float = 60.0) -> list[dict]:
         wall_now = time.time()
-        mono_now = time.monotonic()
+        mono_now_ms = location_clock_ms()
         locations = self.barathon_locations.get(barathon_id, {})
         timestamps = self.barathon_location_timestamps.get(barathon_id, {})
-        monotonic_map = self.barathon_location_monotonic.get(barathon_id, {})
         valid_locations = []
         expired_users = []
 
         for uid, loc in list(locations.items()):
             ts = timestamps.get(uid, 0.0)
-            age_seconds = self._effective_age_seconds(barathon_id, uid, wall_now, mono_now)
+            age_seconds = self._effective_age_seconds(loc, ts, wall_now, mono_now_ms)
             if age_seconds < max_age_seconds:
                 enriched = dict(loc)
                 # Conservative ceiling to 0.1s so reported age never under-estimates elapsed TTL
@@ -67,7 +67,6 @@ class WSManager:
         for uid in expired_users:
             locations.pop(uid, None)
             timestamps.pop(uid, None)
-            monotonic_map.pop(uid, None)
 
         return valid_locations
 
@@ -77,29 +76,27 @@ class WSManager:
         a mapping of barathon_id -> list of expired user_ids.
         """
         wall_now = time.time()
-        mono_now = time.monotonic()
+        mono_now_ms = location_clock_ms()
         expired_by_barathon: dict[int, list[int]] = defaultdict(list)
 
         for barathon_id in list(self.barathon_locations.keys()):
             locations = self.barathon_locations.get(barathon_id, {})
             timestamps = self.barathon_location_timestamps.get(barathon_id, {})
-            monotonic_map = self.barathon_location_monotonic.get(barathon_id, {})
             expired_users = []
 
-            for uid in list(locations.keys()):
-                if self._effective_age_seconds(barathon_id, uid, wall_now, mono_now) >= max_age_seconds:
+            for uid, loc in locations.items():
+                ts = timestamps.get(uid, 0.0)
+                if self._effective_age_seconds(loc, ts, wall_now, mono_now_ms) >= max_age_seconds:
                     expired_users.append(uid)
 
             for uid in expired_users:
                 locations.pop(uid, None)
                 timestamps.pop(uid, None)
-                monotonic_map.pop(uid, None)
                 expired_by_barathon[barathon_id].append(uid)
 
             if not locations:
                 self.barathon_locations.pop(barathon_id, None)
                 self.barathon_location_timestamps.pop(barathon_id, None)
-                self.barathon_location_monotonic.pop(barathon_id, None)
 
         return dict(expired_by_barathon)
 
@@ -108,8 +105,6 @@ class WSManager:
             self.barathon_locations[barathon_id].pop(user_id, None)
         if barathon_id in self.barathon_location_timestamps:
             self.barathon_location_timestamps[barathon_id].pop(user_id, None)
-        if barathon_id in self.barathon_location_monotonic:
-            self.barathon_location_monotonic[barathon_id].pop(user_id, None)
 
     def clear_user_all_locations(self, user_id: int):
         for barathon_id in list(self.barathon_locations.keys()):
@@ -118,7 +113,6 @@ class WSManager:
     def clear_barathon_locations(self, barathon_id: int):
         self.barathon_locations.pop(barathon_id, None)
         self.barathon_location_timestamps.pop(barathon_id, None)
-        self.barathon_location_monotonic.pop(barathon_id, None)
 
     async def connect_user(self, user_id: int, websocket: WebSocket):
         try:

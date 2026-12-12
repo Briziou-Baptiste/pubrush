@@ -1,6 +1,7 @@
 "use client";
 
-import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { flushSync } from "react-dom";
 import dynamic from "next/dynamic";
 import { useParams } from "next/navigation";
 import Link from "next/link";
@@ -30,10 +31,8 @@ import {
   BarathonPreviewByCode,
   BarathonStop,
   BarathonWSMessage,
-  ClockSample,
   FriendLocation,
   GuestSession,
-  MAX_CALIBRATION_RTT_MS,
   MonotonicClockTracker,
   ReconcileOutcome,
   ReconcileReason,
@@ -44,7 +43,6 @@ import {
   findCurrentStop,
   formatRelativeFreshness,
   getExternalDirectionsUrl,
-  getFriendExpiryMonoMs,
   getNextFriendExpiryDelayMs,
   isStepEventConsistentLocally,
   isTerminalBarathonStatus,
@@ -84,6 +82,7 @@ const API_BASE_URL =
 /** Steady-state fallback poll interval when WS is healthy (60s +/-15% jitter => ~30 req/min for 30 guests on 1 IP). */
 const QUIET_POLL_BASE_MS = 60_000;
 const FRESHNESS_TICK_INTERVAL_MS = 10_000;
+const MAX_PENDING_LOCATIONS = 100;
 
 function getGuestStorageKey(code: string): string {
   return `pubrush_guest_${code}`;
@@ -116,7 +115,7 @@ export default function JoinBarathonPage() {
   const [lastSyncAt, setLastSyncAt] = useState<number | null>(null);
   const [reconciling, setReconciling] = useState(false);
   const [activeView, setActiveView] = useState<"route" | "map">("route");
-  const [friendsLocations, setFriendsLocations] = useState<
+  const [sharedLocations, setSharedLocations] = useState<
     Record<number, FriendLocation>
   >({});
   const clockTrackerRef = useRef<MonotonicClockTracker | null>(null);
@@ -130,18 +129,7 @@ export default function JoinBarathonPage() {
     () => getClockTracker().sample().monoMs
   );
   const [wallNowMs, setWallNowMs] = useState<number>(() => Date.now());
-  const pendingFriendUpdatesRef = useRef<
-    Array<{
-      loc: FriendLocation;
-      receivedAtMonoMs: number;
-      messageServerTime?: string | null;
-    }>
-  >([]);
-  const pendingSnapshotRef = useRef<{
-    locations: FriendLocation[];
-    receivedAtMonoMs: number;
-    messageServerTime?: string | null;
-  } | null>(null);
+  const pendingLocationsRef = useRef(new Map<number, FriendLocation>());
 
   const wsClientRef = useRef<BarathonWsClient | null>(null);
   const mountedRef = useRef(true);
@@ -212,32 +200,27 @@ export default function JoinBarathonPage() {
   }, []);
 
   const clearPendingLocations = useCallback(() => {
-    pendingFriendUpdatesRef.current = [];
-    pendingSnapshotRef.current = null;
+    pendingLocationsRef.current.clear();
   }, []);
 
-  const buildValidatedFriendLocation = useCallback(
-    (
-      loc: FriendLocation,
-      monoAtReceipt: number,
-      clockSync: ServerClockCalibration | null,
-      messageServerTime?: string | null
-    ): FriendLocation | null => {
-      const timing = computeConservativeFriendDeadline(
-        loc,
-        monoAtReceipt,
-        clockSync,
-        { messageServerTime }
-      );
-      if (!timing) return null;
-      return {
-        ...loc,
-        recordedAtMonoMs: timing.recordedAtMonoMs,
-        expiresAtMonoMs: timing.expiresAtMonoMs,
-      };
-    },
-    []
-  );
+  const applySharedLocations = useCallback((
+    locations: FriendLocation[],
+    monoNow: number,
+    clockSync: ServerClockCalibration,
+    replace = false
+  ) => {
+    const confirmed: Record<number, FriendLocation> = {};
+    for (const loc of locations) {
+      const timing = computeConservativeFriendDeadline(loc, monoNow, clockSync);
+      if (timing) confirmed[loc.user_id] = { ...loc, ...timing };
+    }
+    setMonoNowMs(monoNow);
+    setWallNowMs(Date.now());
+    setSharedLocations((prev) => replace ? confirmed : {
+      ...pruneStaleFriendLocations(prev, monoNow),
+      ...confirmed,
+    });
+  }, []);
 
   const clearStoredSession = useCallback((targetCode: string) => {
     if (!targetCode) return;
@@ -290,7 +273,7 @@ export default function JoinBarathonPage() {
       }
       setRevokedMessage(null);
       clearPendingLocations();
-      setFriendsLocations({});
+      setSharedLocations({});
       setWsStatus("closed_terminal");
       setPreview((prev) =>
         prev
@@ -321,7 +304,7 @@ export default function JoinBarathonPage() {
       }
       setRevokedMessage(message);
       clearPendingLocations();
-      setFriendsLocations({});
+      setSharedLocations({});
       setWsStatus("revoked");
       clearStoredSession(targetCode ?? codeRef.current);
       wsClientRef.current?.stopPermanent("revoked");
@@ -358,7 +341,7 @@ export default function JoinBarathonPage() {
     setTerminalLocked(false);
     setRevokedMessage(null);
     clearPendingLocations();
-    setFriendsLocations({});
+    setSharedLocations({});
     setWsStatus("idle");
 
     if (!code) {
@@ -1046,133 +1029,45 @@ export default function JoinBarathonPage() {
           }
           break;
         }
-        case "FRIEND_LOCATION_UPDATE": {
-          const loc = msg.payload;
-          if (
-            loc &&
-            typeof loc.user_id === "number" &&
-            loc.user_id !== currentSession?.user_id &&
-            isValidCoordinate(loc.latitude, loc.longitude)
-          ) {
-            const sample =
-              meta !== undefined
-                ? { reliable: meta.clockReliable, monoMs: meta.monoNowMs }
-                : getClockTracker().sample();
-            if (!sample.reliable || !Number.isFinite(sample.monoMs)) {
-              clearPendingLocations();
-              setFriendsLocations({});
-              break;
-            }
-            const clockSync =
-              meta !== undefined
-                ? meta.clockSync
-                : wsClientRef.current?.getClockSync() ?? null;
-            if (clockSync) {
-              const validated = buildValidatedFriendLocation(
-                loc,
-                sample.monoMs,
-                clockSync,
-                msg.server_time
-              );
-              if (!validated) break;
-              setMonoNowMs(sample.monoMs);
-              setWallNowMs(Date.now());
-              setFriendsLocations((prev) => ({
-                ...prev,
-                [loc.user_id]: validated,
-              }));
-            } else if (
-              meta?.isCalibrationPending &&
-              !meta.clockSyncUnsupported
-            ) {
-              const filtered = pendingFriendUpdatesRef.current.filter(
-                (entry) => entry.loc.user_id !== loc.user_id
-              );
-              filtered.push({
-                loc,
-                receivedAtMonoMs: sample.monoMs,
-                messageServerTime: msg.server_time ?? null,
-              });
-              pendingFriendUpdatesRef.current = filtered.slice(-100);
-            }
-          }
-          break;
-        }
+        case "FRIEND_LOCATION_UPDATE":
         case "FRIENDS_LOCATIONS_SNAPSHOT": {
-          // Always REPLACE (never merge) AND enforce strict conservative freshness
-          const list = Array.isArray(msg.payload?.locations)
-            ? msg.payload.locations
-            : [];
-          pendingFriendUpdatesRef.current = [];
-          const sample =
-            meta !== undefined
-              ? { reliable: meta.clockReliable, monoMs: meta.monoNowMs }
-              : getClockTracker().sample();
-          if (!sample.reliable || !Number.isFinite(sample.monoMs)) {
-            clearPendingLocations();
-            setFriendsLocations({});
-            break;
-          }
-          const clockSync =
-            meta !== undefined
-              ? meta.clockSync
-              : wsClientRef.current?.getClockSync() ?? null;
-          if (clockSync) {
-            pendingSnapshotRef.current = null;
-            setMonoNowMs(sample.monoMs);
-            setWallNowMs(Date.now());
-            const nextMap: Record<number, FriendLocation> = {};
-            for (const loc of list) {
-              if (
-                loc &&
-                typeof loc.user_id === "number" &&
-                loc.user_id !== currentSession?.user_id &&
-                isValidCoordinate(loc.latitude, loc.longitude)
-              ) {
-                const validated = buildValidatedFriendLocation(
-                  loc,
-                  sample.monoMs,
-                  clockSync,
-                  msg.server_time
-                );
-                if (validated) {
-                  nextMap[loc.user_id] = validated;
+          const replace = msg.type === "FRIENDS_LOCATIONS_SNAPSHOT";
+          const entries = msg.type === "FRIENDS_LOCATIONS_SNAPSHOT"
+            ? msg.payload?.locations
+            : [msg.payload];
+          const locations = (Array.isArray(entries) ? entries : []).filter(
+            (loc): loc is FriendLocation => Boolean(
+              loc && typeof loc.user_id === "number" &&
+              typeof loc.recorded_at_server_mono_ms === "number" &&
+              Number.isFinite(loc.recorded_at_server_mono_ms) &&
+              isValidCoordinate(loc.latitude, loc.longitude)
+            )
+          );
+
+          if (replace) clearPendingLocations();
+          if (meta?.clockSync) {
+            applySharedLocations(locations, meta.monoNowMs, meta.clockSync, replace);
+          } else {
+            if (replace) setSharedLocations({});
+            if (meta?.canBufferLocation) {
+              const pending = pendingLocationsRef.current;
+              for (const loc of locations) {
+                pending.delete(loc.user_id);
+                pending.set(loc.user_id, loc);
+                if (pending.size > MAX_PENDING_LOCATIONS) {
+                  const oldest = pending.keys().next();
+                  if (!oldest.done) pending.delete(oldest.value);
                 }
               }
             }
-            setFriendsLocations(nextMap);
-          } else if (
-            meta?.isCalibrationPending &&
-            !meta.clockSyncUnsupported
-          ) {
-            pendingSnapshotRef.current = {
-              locations: list,
-              receivedAtMonoMs: sample.monoMs,
-              messageServerTime: msg.server_time ?? null,
-            };
-          } else {
-            // Unreliable/uncalibrated time reference -> reject positions whose freshness cannot be guaranteed
-            pendingSnapshotRef.current = null;
-            setFriendsLocations({});
           }
           break;
         }
         case "FRIEND_LOCATION_EXPIRED": {
           const expiredId = msg.payload?.user_id;
           if (typeof expiredId === "number") {
-            pendingFriendUpdatesRef.current =
-              pendingFriendUpdatesRef.current.filter(
-                (entry) => entry.loc.user_id !== expiredId
-              );
-            if (pendingSnapshotRef.current) {
-              pendingSnapshotRef.current = {
-                ...pendingSnapshotRef.current,
-                locations: pendingSnapshotRef.current.locations.filter(
-                  (loc) => loc?.user_id !== expiredId
-                ),
-              };
-            }
-            setFriendsLocations((prev) => {
+            pendingLocationsRef.current.delete(expiredId);
+            setSharedLocations((prev) => {
               if (!(expiredId in prev)) return prev;
               const next = { ...prev };
               delete next[expiredId];
@@ -1197,9 +1092,8 @@ export default function JoinBarathonPage() {
     },
     [
       abortInFlightReconcileAndRole,
-      buildValidatedFriendLocation,
+      applySharedLocations,
       clearPendingLocations,
-      getClockTracker,
       lockTerminalState,
       reconcileBarathonState,
       showToast,
@@ -1236,12 +1130,12 @@ export default function JoinBarathonPage() {
   useEffect(() => {
     if (!session?.token || !preview?.id) return;
     if (terminalLockedRef.current || isTerminalBarathonStatus(preview.status)) {
-      setFriendsLocations({});
+      setSharedLocations({});
       setWsStatus("closed_terminal");
       return;
     }
     if (revokedMessage) {
-      setFriendsLocations({});
+      setSharedLocations({});
       setWsStatus("revoked");
       return;
     }
@@ -1253,148 +1147,18 @@ export default function JoinBarathonPage() {
       clockTracker: getClockTracker(),
       onMessage: handleWsMessage,
       onImmediateClose: handleImmediateWsClose,
-      onClockDiscontinuity: (sample: ClockSample) => {
+      onLocationReset: (beforePaint) => {
         clearPendingLocations();
-        if (!sample.reliable || !Number.isFinite(sample.monoMs)) {
-          setFriendsLocations({});
-          return;
-        }
-        setMonoNowMs(sample.monoMs);
-        setWallNowMs(sample.wallMs);
-        setFriendsLocations((prev) =>
-          pruneStaleFriendLocations(prev, sample.monoMs)
-        );
+        if (beforePaint) flushSync(() => setSharedLocations({}));
+        else setSharedLocations({});
       },
-      onClockSyncChange: (calibration, info) => {
-        if (!calibration) {
-          if (
-            info.reason === "unsupported" ||
-            info.reason === "unreliable" ||
-            info.reason === "unbounded_rtt" ||
-            info.reason === "teardown" ||
-            info.reason === "close" ||
-            info.reason === "discontinuity"
-          ) {
-            clearPendingLocations();
-          }
-          if (info.reason === "unsupported" || info.reason === "unreliable") {
-            setFriendsLocations({});
-          }
-          return;
-        }
-
-        const nowSample = getClockTracker().sample();
-        if (!nowSample.reliable || !Number.isFinite(nowSample.monoMs)) {
-          clearPendingLocations();
-          setFriendsLocations({});
-          return;
-        }
-
-        const pendingSnap = pendingSnapshotRef.current;
-        const pendingUpdates = pendingFriendUpdatesRef.current;
+      onClockSync: (calibration, sample) => {
+        const pending = Array.from(pendingLocationsRef.current.values());
         clearPendingLocations();
-
-        setMonoNowMs(nowSample.monoMs);
-        setWallNowMs(nowSample.wallMs);
-
-        const activeSessionId = sessionRef.current?.user_id;
-        setFriendsLocations((prev) => {
-          let base: Record<number, FriendLocation> = pruneStaleFriendLocations(
-            prev,
-            nowSample.monoMs
-          );
-
-          if (info.serverClockStepped) {
-            const revalidated: Record<number, FriendLocation> = {};
-            for (const [key, loc] of Object.entries(base)) {
-              const check = buildValidatedFriendLocation(
-                loc,
-                nowSample.monoMs,
-                calibration
-              );
-              const prevExpiry = getFriendExpiryMonoMs(loc);
-              if (check && prevExpiry !== null) {
-                const strictExpiry = Math.min(
-                  prevExpiry,
-                  check.expiresAtMonoMs!
-                );
-                if (nowSample.monoMs < strictExpiry) {
-                  revalidated[Number(key)] = {
-                    ...loc,
-                    expiresAtMonoMs: strictExpiry,
-                    recordedAtMonoMs: Math.min(
-                      loc.recordedAtMonoMs ?? check.recordedAtMonoMs!,
-                      check.recordedAtMonoMs!
-                    ),
-                  };
-                }
-              }
-            }
-            base = revalidated;
-          }
-
-          if (
-            pendingSnap &&
-            nowSample.monoMs - pendingSnap.receivedAtMonoMs <=
-              MAX_CALIBRATION_RTT_MS
-          ) {
-            const snapMap: Record<number, FriendLocation> = {};
-            for (const loc of pendingSnap.locations) {
-              if (
-                loc &&
-                typeof loc.user_id === "number" &&
-                loc.user_id !== activeSessionId &&
-                isValidCoordinate(loc.latitude, loc.longitude)
-              ) {
-                const validated = buildValidatedFriendLocation(
-                  loc,
-                  pendingSnap.receivedAtMonoMs,
-                  calibration,
-                  pendingSnap.messageServerTime
-                );
-                if (
-                  validated &&
-                  validated.expiresAtMonoMs !== undefined &&
-                  nowSample.monoMs < validated.expiresAtMonoMs
-                ) {
-                  snapMap[loc.user_id] = validated;
-                }
-              }
-            }
-            base = snapMap;
-          }
-
-          if (pendingUpdates.length > 0) {
-            let next = { ...base };
-            let mutated = false;
-            for (const entry of pendingUpdates) {
-              if (
-                nowSample.monoMs - entry.receivedAtMonoMs >
-                MAX_CALIBRATION_RTT_MS
-              ) {
-                continue;
-              }
-              if (entry.loc.user_id === activeSessionId) continue;
-              const validated = buildValidatedFriendLocation(
-                entry.loc,
-                entry.receivedAtMonoMs,
-                calibration,
-                entry.messageServerTime
-              );
-              if (
-                validated &&
-                validated.expiresAtMonoMs !== undefined &&
-                nowSample.monoMs < validated.expiresAtMonoMs
-              ) {
-                next[entry.loc.user_id] = validated;
-                mutated = true;
-              }
-            }
-            if (mutated) base = next;
-          }
-
-          return base;
-        });
+        if (pending.length && !terminalLockedRef.current && !revokedRef.current) {
+          // Evaluate at PONG receipt. This counts all time spent in the queue.
+          applySharedLocations(pending, sample.monoMs, calibration);
+        }
       },
       onStatusChange: (nextStatus) => {
         setWsStatus(nextStatus);
@@ -1404,11 +1168,11 @@ export default function JoinBarathonPage() {
           setTerminalLocked(true);
           setRevokedMessage(null);
           clearPendingLocations();
-          setFriendsLocations({});
+          setSharedLocations({});
         } else if (nextStatus === "revoked") {
           revokedRef.current = true;
           clearPendingLocations();
-          setFriendsLocations({});
+          setSharedLocations({});
         } else if (nextStatus === "offline" || nextStatus === "reconnecting") {
           needsCatchupReconcileRef.current = true;
           clearPendingLocations();
@@ -1421,9 +1185,6 @@ export default function JoinBarathonPage() {
         } else {
           hasOpenedWsOnceRef.current = true;
         }
-        // Clear stale pins immediately on reconnect; server sends fresh snapshot only if non-empty
-        clearPendingLocations();
-        setFriendsLocations({});
       },
       onReconcile: (reason, gen) => reconcileBarathonState(reason, gen),
     });
@@ -1442,7 +1203,7 @@ export default function JoinBarathonPage() {
     preview?.id,
     isTerminal,
     revokedMessage,
-    buildValidatedFriendLocation,
+    applySharedLocations,
     clearPendingLocations,
     getClockTracker,
     handleWsMessage,
@@ -1476,106 +1237,39 @@ export default function JoinBarathonPage() {
     reconcileBarathonState,
   ]);
 
-  // Defensive monotonic freshness ticker, resume prune, AND exact-deadline pruning
-  // (guarantees conservative 60s TTL expiry right on schedule regardless of clock steps or OS sleep).
-  const friendCount = Object.keys(friendsLocations).length;
-  useEffect(() => {
-    if (typeof document === "undefined" && typeof window === "undefined") {
-      return;
-    }
-    const handleResumePrune = () => {
-      if (
-        typeof document !== "undefined" &&
-        document.visibilityState === "hidden"
-      ) {
-        return;
-      }
+  useLayoutEffect(() => {
+    if (!Object.keys(sharedLocations).length) return;
+    let timer: ReturnType<typeof setTimeout>;
+
+    function checkFreshness(fromTimer = false) {
       const sample = getClockTracker().sample();
-      if (!sample.reliable || !Number.isFinite(sample.monoMs)) {
+      if (!sample.reliable || sample.clockDiscontinuity) {
         clearPendingLocations();
-        setFriendsLocations({});
+        if (fromTimer) flushSync(() => setSharedLocations({}));
+        else setSharedLocations({});
+        wsClientRef.current?.recalibrateOnClockChange();
         return;
       }
-      if (sample.clockDiscontinuity) {
-        clearPendingLocations();
-        wsClientRef.current?.recalibrateOnClockChange();
+
+      const delay = getNextFriendExpiryDelayMs(sharedLocations, sample.monoMs);
+      if (delay === null) return;
+      if (delay === 0) {
+        const prune = () => setSharedLocations((prev) => pruneStaleFriendLocations(prev, sample.monoMs));
+        if (fromTimer) flushSync(prune);
+        else prune();
+      } else {
+        timer = setTimeout(
+          () => checkFreshness(true),
+          Math.min(FRESHNESS_TICK_INTERVAL_MS, Math.ceil(delay))
+        );
       }
       setMonoNowMs(sample.monoMs);
       setWallNowMs(sample.wallMs);
-      setFriendsLocations((prev) =>
-        pruneStaleFriendLocations(prev, sample.monoMs)
-      );
-    };
-    document?.addEventListener("visibilitychange", handleResumePrune);
-    window?.addEventListener("pageshow", handleResumePrune);
-    return () => {
-      document?.removeEventListener("visibilitychange", handleResumePrune);
-      window?.removeEventListener("pageshow", handleResumePrune);
-    };
-  }, [clearPendingLocations, getClockTracker]);
-
-  useEffect(() => {
-    if (friendCount === 0) return;
-
-    const ticker = setInterval(() => {
-      const sample = getClockTracker().sample();
-      if (!sample.reliable || !Number.isFinite(sample.monoMs)) {
-        clearPendingLocations();
-        setFriendsLocations({});
-        return;
-      }
-      if (sample.clockDiscontinuity) {
-        clearPendingLocations();
-        wsClientRef.current?.recalibrateOnClockChange();
-      }
-      setMonoNowMs(sample.monoMs);
-      setWallNowMs(sample.wallMs);
-      setFriendsLocations((prev) =>
-        pruneStaleFriendLocations(prev, sample.monoMs)
-      );
-    }, FRESHNESS_TICK_INTERVAL_MS);
-
-    return () => clearInterval(ticker);
-  }, [friendCount, clearPendingLocations, getClockTracker]);
-
-  useEffect(() => {
-    if (friendCount === 0) return;
-    const sample = getClockTracker().sample();
-    if (!sample.reliable || !Number.isFinite(sample.monoMs)) {
-      clearPendingLocations();
-      setFriendsLocations({});
-      return;
     }
-    if (sample.clockDiscontinuity) {
-      clearPendingLocations();
-      wsClientRef.current?.recalibrateOnClockChange();
-    }
-    const nextDelayMs = getNextFriendExpiryDelayMs(
-      friendsLocations,
-      sample.monoMs
-    );
-    if (nextDelayMs === null) return;
 
-    const expiryTimer = setTimeout(() => {
-      const nowSample = getClockTracker().sample();
-      if (!nowSample.reliable || !Number.isFinite(nowSample.monoMs)) {
-        clearPendingLocations();
-        setFriendsLocations({});
-        return;
-      }
-      if (nowSample.clockDiscontinuity) {
-        clearPendingLocations();
-        wsClientRef.current?.recalibrateOnClockChange();
-      }
-      setMonoNowMs(nowSample.monoMs);
-      setWallNowMs(nowSample.wallMs);
-      setFriendsLocations((prev) =>
-        pruneStaleFriendLocations(prev, nowSample.monoMs)
-      );
-    }, nextDelayMs + 10);
-
-    return () => clearTimeout(expiryTimer);
-  }, [friendsLocations, friendCount, clearPendingLocations, getClockTracker]);
+    checkFreshness();
+    return () => clearTimeout(timer);
+  }, [sharedLocations, clearPendingLocations, getClockTracker]);
 
   // Handle guest join submission
   async function handleJoinSubmit(e: React.FormEvent) {
@@ -1744,7 +1438,7 @@ export default function JoinBarathonPage() {
     sessionKeyRef.current = null;
     setSession(null);
     clearPendingLocations();
-    setFriendsLocations({});
+    setSharedLocations({});
     setWsStatus("idle");
     void loadPreview(false);
   }
@@ -1763,6 +1457,24 @@ export default function JoinBarathonPage() {
     () => orderedStops.filter((s) => s.is_completed).length,
     [orderedStops]
   );
+  const ownSharedLocation = session ? sharedLocations[session.user_id] : undefined;
+  const friendsLocations = useMemo(
+    () => Object.fromEntries(
+      Object.entries(sharedLocations).filter(([id]) => Number(id) !== session?.user_id)
+    ),
+    [sharedLocations, session?.user_id]
+  );
+  // The personal pin uses the same proven deadline as other shared positions.
+  const ownMapPosition = gps.optIn && gps.localPosition && ownSharedLocation && wsConnected
+    ? {
+        latitude: ownSharedLocation.latitude,
+        longitude: ownSharedLocation.longitude,
+        accuracy: gps.localPosition.latitude === ownSharedLocation.latitude &&
+          gps.localPosition.longitude === ownSharedLocation.longitude ? gps.localPosition.accuracy : null,
+        timestamp: gps.localPosition.timestamp,
+      }
+    : null;
+
   const friendsList = useMemo(
     () => Object.values(friendsLocations),
     [friendsLocations]
@@ -2481,7 +2193,7 @@ export default function JoinBarathonPage() {
                       stops={orderedStops}
                       currentStopId={currentStop?.id ?? null}
                       friendsLocations={friendsLocations}
-                      localPosition={gps.localPosition}
+                      localPosition={ownMapPosition}
                       onFallbackToList={() => setActiveView("route")}
                       nowMs={wallNowMs}
                       monoNowMs={monoNowMs}

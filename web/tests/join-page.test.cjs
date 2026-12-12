@@ -288,69 +288,16 @@ test('types helpers enforce RGPD sanitization, coordinate validation, throttling
   // Invalid coordinates rejected
   assert.equal(types.shouldTransmitLocation(null, { latitude: 95, longitude: 1.4 }, t0), false);
 
-  // Monotonic clock + Cristian RTT calibration + conservative deadline + strict stale pruning
-  const baseWall = 1_700_000_000_000;
-  const cal = types.calibrateServerClockFromProbe(
-    1_000,
-    1_100,
-    new Date(baseWall).toISOString(),
-    'pong'
-  );
-  assert.ok(cal.calibration && cal.calibration.reliable);
-  const agedTiming = types.computeConservativeFriendDeadline(
-    {
-      user_id: 7,
-      username: 'Old',
-      latitude: 43.6,
-      longitude: 1.4,
-      age_seconds: 50,
-      updated_at: new Date(baseWall - 50_000).toISOString(),
-    },
-    1_100,
-    cal.calibration
-  );
-  assert.ok(agedTiming !== null);
-  assert.ok(agedTiming.remainingTtlMs > 9_500 && agedTiming.remainingTtlMs < 10_000);
-
-  // Uncalibrated (clockSync=null) or missing updated_at or >= 60s MUST be rejected immediately
-  assert.equal(
-    types.computeConservativeFriendDeadline(
-      {
-        user_id: 7,
-        username: 'Uncalibrated',
-        latitude: 43.6,
-        longitude: 1.4,
-        age_seconds: 10,
-        updated_at: new Date(baseWall - 10_000).toISOString(),
-      },
-      1_100,
-      null
-    ),
-    null
-  );
-  assert.equal(
-    types.computeConservativeFriendDeadline(
-      { user_id: 8, username: 'Undated', latitude: 43.6, longitude: 1.4, age_seconds: 10 },
-      1_100,
-      cal.calibration
-    ),
-    null
-  );
-  assert.equal(
-    types.computeConservativeFriendDeadline(
-      {
-        user_id: 8,
-        username: 'Expired',
-        latitude: 43.6,
-        longitude: 1.4,
-        age_seconds: 61,
-        updated_at: new Date(baseWall - 61_000).toISOString(),
-      },
-      1_100,
-      cal.calibration
-    ),
-    null
-  );
+  const cal = types.calibrateServerClockFromProbe(1_000, 1_100, 100_000);
+  assert.ok(cal);
+  const agedLocation = { recorded_at_server_mono_ms: 50_000 };
+  const agedTiming = types.computeConservativeFriendDeadline(agedLocation, 1_100, cal);
+  assert.ok(agedTiming);
+  assert.ok(agedTiming.expiresAtMonoMs - 1_100 > 9_500);
+  assert.ok(agedTiming.expiresAtMonoMs - 1_100 < 10_000);
+  assert.equal(types.computeConservativeFriendDeadline(agedLocation, 1_100, null), null);
+  assert.equal(types.computeConservativeFriendDeadline({ updated_at: new Date().toISOString() }, 1_100, cal), null);
+  assert.equal(types.computeConservativeFriendDeadline({ recorded_at_server_mono_ms: 39_000 }, 1_100, cal), null);
 
   // Defensive monotonic stale pruning (60s TTL; 50s-old snapshot expires 11s later, and uncalibrated entries are purged!)
   const pruned = types.pruneStaleFriendLocations(
@@ -786,6 +733,23 @@ test('GPS opt-in respects granted/denied permissions, background pause, closure 
   assert.equal(locationMsgs[0].latitude, 43.6047);
   assert.equal(locationMsgs[0].longitude, 1.4442);
 
+  const mapTab = nodes(container, (node) => node.nodeName === 'BUTTON').find(
+    (node) => reactProps(node).id === 'tab-map'
+  );
+  await flush(() => reactProps(mapTab).onClick());
+  assert.match(container.textContent, /self=no/, 'Unconfirmed local fix must not show on the map');
+  const ws = env.sockets[0];
+  const probe = ws.sent.find((entry) => entry.type === 'PING');
+  await flush(() => {
+    const stamp = performance.now();
+    ws.receive({ type: 'PONG', ping_id: probe.ping_id, server_mono_ms: stamp });
+    ws.receive({ type: 'FRIEND_LOCATION_UPDATE', payload: {
+      user_id: 19, username: 'Invité', latitude: 43.6047, longitude: 1.4442,
+      recorded_at_server_mono_ms: stamp,
+    } });
+  });
+  assert.match(container.textContent, /friends=0 self=yes/, 'Own echo uses its GPS deadline without a duplicate friend marker');
+
   // RGPD invariant: zero GPS coordinates persisted in localStorage
   for (const [k, v] of env.storage.map.entries()) {
     assert.equal(v.includes('43.6047'), false, `GPS latitude leaked in localStorage key ${k}`);
@@ -800,6 +764,7 @@ test('GPS opt-in respects granted/denied permissions, background pause, closure 
   });
   await flush(() => global.document.dispatchEvent(new Event('visibilitychange')));
   assert.ok(clearWatchCalls > clearBeforeHide, 'clearWatch must run immediately when tab is hidden');
+  assert.match(container.textContent, /self=no/, 'Suspension clears the personal pin too');
 
   // Return to foreground -> resumes watch; then simulate PERMISSION_DENIED
   Object.defineProperty(global.document, 'visibilityState', {
@@ -889,7 +854,7 @@ test('handles BARATHON_STARTED, step changes, snapshot replacement, FRIEND_LOCAT
     env.sockets[0].receive({
       type: 'PONG',
       ping_id: initPing.ping_id,
-      server_time: new Date().toISOString(),
+      server_mono_ms: performance.now(),
     })
   );
 
@@ -912,6 +877,7 @@ test('handles BARATHON_STARTED, step changes, snapshot replacement, FRIEND_LOCAT
         is_guest: false,
         age_seconds: 0.0,
         updated_at: freshIso,
+        recorded_at_server_mono_ms: performance.now(),
       },
     })
   );
@@ -931,6 +897,7 @@ test('handles BARATHON_STARTED, step changes, snapshot replacement, FRIEND_LOCAT
             is_guest: false,
             age_seconds: 0.0,
             updated_at: freshIso,
+            recorded_at_server_mono_ms: performance.now(),
           },
           {
             user_id: 19,
@@ -940,6 +907,7 @@ test('handles BARATHON_STARTED, step changes, snapshot replacement, FRIEND_LOCAT
             is_guest: true,
             age_seconds: 0.0,
             updated_at: freshIso,
+            recorded_at_server_mono_ms: performance.now(),
           },
         ],
       },
@@ -1011,6 +979,7 @@ test('handles BARATHON_STARTED, step changes, snapshot replacement, FRIEND_LOCAT
         is_guest: false,
         age_seconds: 0.0,
         updated_at: freshIso2,
+        recorded_at_server_mono_ms: performance.now(),
       },
     })
   );
@@ -2586,600 +2555,202 @@ test('[Codex C2 P2 #4] REST 8s timeout stays active until full response body (re
   }
 });
 
-test('[Codex C3 P2] Conservative monotonic GPS expiration: Codex scenarios, unreliable clock rejection, clock jumps, and suspension resume', async (t) => {
+test('[C4] Causal deadline covers asymmetric transit, drift, invalid timestamps and stale probes', () => {
   const types = loadTsModule(path.join(WEB_SRC, 'lib/barathon/types.ts'));
-  const T_SRV = 1_700_000_000_000;
-
-  // --- A. Unit proofs for Codex Scenario 1 & Scenario 2 (without fixed 2s heuristic!) ---
-  // Scenario 1: Snapshot 55s old + 6s transit (61s real age) with client clock 8s BEHIND server:
-  // Client wall clock reads T_SRV + 6s - 8s = T_SRV - 2s (so wallNow - updated_at = 53s < 55s).
-  // Calibrated monotonic bound MUST still measure >= 61s and REJECT immediately!
-  const calA = types.calibrateServerClockFromProbe(
-    1_000,
-    1_200,
-    new Date(T_SRV - 5_000 + 100).toISOString(),
-    'pong'
-  );
-  assert.ok(calA.calibration && calA.calibration.reliable);
-  const scenario1ReceiptMono = 1_000 + 11_000; // 6s after snapshot emitted at T_SRV (m=6000)
-  const scenario1Timing = types.computeConservativeFriendDeadline(
-    {
-      user_id: 1,
-      username: 'Codex55s6sTransit',
-      latitude: 43.6,
-      longitude: 1.44,
-      age_seconds: 55,
-      updated_at: new Date(T_SRV - 55_000).toISOString(),
-    },
-    scenario1ReceiptMono,
-    calA.calibration,
-    { messageServerTime: new Date(T_SRV).toISOString() }
-  );
-  assert.equal(
-    scenario1Timing,
-    null,
-    'Codex Scenario 1 (55s snapshot + 6s transit + 8s client clock lag) MUST expire and be rejected'
-  );
-
-  // Scenario 2: Live update delayed 10s in transit with client clock 20s BEHIND server:
-  // Client wall clock at receipt is 10s BEFORE updated_at!
-  // Conservative bound MUST measure >= 10s elapsed and bound remaining TTL <= 50_000ms (never 58_000ms)!
-  const calB = types.calibrateServerClockFromProbe(
-    1_000,
-    1_200,
-    new Date(T_SRV + 100).toISOString(),
-    'pong'
-  );
-  assert.ok(calB.calibration && calB.calibration.reliable);
-  const scenario2UpdateMono = 1_000 + 20_000; // true server time = T_SRV + 20s; update emitted at T_SRV + 10s
-  const scenario2Timing = types.computeConservativeFriendDeadline(
-    {
-      user_id: 2,
-      username: 'Codex10sDelay20sLag',
-      latitude: 43.6,
-      longitude: 1.44,
-      age_seconds: 0,
-      updated_at: new Date(T_SRV + 10_000).toISOString(),
-    },
-    scenario2UpdateMono,
-    calB.calibration,
-    { messageServerTime: new Date(T_SRV + 10_000).toISOString() }
-  );
-  assert.ok(scenario2Timing !== null);
-  assert.ok(
-    scenario2Timing.conservativeAgeMs >= 10_000 &&
-      scenario2Timing.remainingTtlMs <= 50_000,
-    `Codex Scenario 2 (10s transit + 20s client lag) MUST cap remaining TTL <= 50s (got age=${scenario2Timing.conservativeAgeMs}ms, remaining=${scenario2Timing.remainingTtlMs}ms)`
-  );
-
-  // --- B. Unreliable time reference & clock/suspend tests on MonotonicClockTracker ---
-  // 1) Missing or regressing performance.now -> fail-closed
-  const missingPerf = new types.MonotonicClockTracker({
-    monoNowFn: () => Number.NaN,
-    wallNowFn: () => T_SRV,
-  });
-  assert.equal(missingPerf.sample().reliable, false);
-
-  let monoVal = 500;
-  let wallVal = T_SRV;
-  const regressingPerf = new types.MonotonicClockTracker({
-    monoNowFn: () => monoVal,
-    wallNowFn: () => wallVal,
-  });
-  assert.equal(regressingPerf.sample().reliable, true);
-  monoVal = 400; // monotonic clock went backwards!
-  assert.equal(regressingPerf.sample().reliable, false);
-  assert.equal(regressingPerf.isReliable(), false);
-
-  // 2) Backward wall-clock jump (-120s) must NOT extend monotonic progress and MUST signal discontinuity
-  let jMono = 1_000;
-  let jWall = T_SRV;
-  const jumpTracker = new types.MonotonicClockTracker({
-    monoNowFn: () => jMono,
-    wallNowFn: () => jWall,
-  });
-  const s0 = jumpTracker.sample();
-  jMono += 5_000;
-  jWall -= 120_000; // user set clock 2 minutes backwards
-  const sBack = jumpTracker.sample();
-  assert.equal(sBack.reliable, true);
-  assert.equal(sBack.clockDiscontinuity, true);
-  assert.equal(sBack.monoMs - s0.monoMs, 5_000, 'Backward wall step must NEVER reduce monotonic elapsed time');
-
-  // 3) OS suspension where raw performance.now() froze (+100ms) while Date.now() jumped +70s
-  jMono += 100;
-  jWall += 70_000;
-  const sSuspend = jumpTracker.sample();
-  assert.equal(sSuspend.reliable, true);
-  assert.equal(sSuspend.clockDiscontinuity, true);
-  assert.ok(sSuspend.suspendedGapMs >= 69_000);
-  assert.equal(
-    sSuspend.monoMs - sBack.monoMs,
-    70_000,
-    'OS suspend with frozen performance.now() must advance effective monotonic clock by wall sleep duration'
-  );
-
-  // 4) Unbounded RTT (> 10s), stale calibration (> 45s), missing updated_at, and negative age rejected
-  assert.equal(
-    types.calibrateServerClockFromProbe(0, 12_000, new Date(T_SRV).toISOString(), 'pong').calibration,
-    null
-  );
-  assert.equal(
-    types.computeConservativeFriendDeadline(
-      {
-        user_id: 9,
-        username: 'StaleCal',
-        latitude: 43.6,
-        longitude: 1.44,
-        age_seconds: 0,
-        updated_at: new Date(T_SRV + 50_000).toISOString(),
-      },
-      1_200 + 46_000,
-      calB.calibration
-    ),
-    null
-  );
-  assert.equal(
-    types.computeConservativeFriendDeadline(
-      {
-        user_id: 10,
-        username: 'FutureCorrupt',
-        latitude: 43.6,
-        longitude: 1.44,
-        age_seconds: 0,
-        updated_at: new Date(T_SRV + 5_000).toISOString(),
-      },
-      1_200,
-      calB.calibration
-    ),
-    null
-  );
-
-  // --- C. Full JoinBarathonPage behavioral proofs (Codex 1 & 2, uncalibrated rejection, clock jump, OS suspend, exact prune) ---
-  const origDateNow = Date.now;
-  const origPerf = global.performance;
-  const origPerfNowDesc = Object.getOwnPropertyDescriptor(origPerf, 'now');
-  let simTrueTime = T_SRV;
-  let simClientWallLagMs = -8_000; // Start 8s behind server (Codex Scenario 1)
-  let simMonoMs = 10_000;
-  let simPerfReliable = true;
-
-  Date.now = () => simTrueTime + simClientWallLagMs;
-  Object.defineProperty(origPerf, 'now', {
-    configurable: true,
-    writable: true,
-    value: () => (simPerfReliable ? simMonoMs : Number.NaN),
-  });
-
-  t.after(() => {
-    Date.now = origDateNow;
-    if (origPerfNowDesc) {
-      Object.defineProperty(origPerf, 'now', origPerfNowDesc);
-    } else {
-      origPerf.now = origPerf.now;
+  const { calibrateServerClockFromProbe: probe, computeConservativeFriendDeadline: deadline } = types;
+  for (const [uplink, downlink] of [[0, 6_000], [6_000, 0], [1_000, 5_000]]) {
+    for (const clientRate of [0.999, 1.001]) {
+      for (const serverRate of [0.999, 1.001]) {
+        const client = (elapsed) => 10_000 + elapsed * clientRate;
+        const server = (elapsed) => 500_000 + elapsed * serverRate;
+        const calibration = probe(client(0), client(uplink + downlink), server(uplink));
+        const expired = { recorded_at_server_mono_ms: server(-55_000), age_seconds: 55 };
+        assert.equal(deadline(expired, client(6_000), calibration), null);
+        const live = { recorded_at_server_mono_ms: server(10_000) };
+        const timing = deadline(live, client(20_000), calibration);
+        assert.ok(timing, '10s transit must still leave usable lifetime');
+        assert.ok(timing.expiresAtMonoMs <= client(70_000), 'transit and worst clock rates must never extend TTL');
+        assert.equal(deadline(live, timing.expiresAtMonoMs, calibration), null);
+      }
     }
-  });
+  }
+  const valid = probe(1_000, 1_100, 100_000);
+  assert.equal(probe(0, 10_001, 1), null);
+  assert.equal(probe(0, 100, undefined), null);
+  assert.equal(probe(900, 899, 1), null);
+  assert.equal(deadline({ recorded_at_server_mono_ms: 120_000 }, 1_100, valid), null);
+  assert.equal(deadline({ recorded_at_server_mono_ms: 145_000 }, 46_101, valid), null);
+  assert.equal(deadline({ recorded_at_server_mono_ms: 100_000 }, 1_099, valid), null);
+  assert.equal(types.isSameLocationClockEpoch(valid, probe(2_000, 2_100, 101_000)), true);
+  assert.equal(types.isSameLocationClockEpoch(valid, probe(2_000, 2_100, 171_000)), false);
+  assert.equal(types.isSameLocationClockEpoch(valid, probe(2_000, 2_100, 99_999)), false);
 
-  const savedSession = JSON.stringify({
-    token: 'synthetic-jwt-c3-ttl',
-    user_id: 65,
-    username: 'TtlGuest',
-    barathon_id: 105,
-    barathon_name: 'Barathon TTL C3',
-  });
-
-  const makeFetchHandler = () => async (url) => {
-    if (url.endsWith('/by-code/TTL105')) {
-      return {
-        ok: true,
-        status: 200,
-        json: async () => ({
-          id: 105,
-          name: 'Barathon TTL C3',
-          join_code: 'TTL105',
-          creator_username: 'Orga',
-          status: 'started',
-          stops_count: 1,
-          participants_count: 2,
-        }),
-      };
-    }
-    if (url.endsWith('/barathons/105')) {
-      return {
-        ok: true,
-        status: 200,
-        json: async () => ({
-          id: 105,
-          name: 'Barathon TTL C3',
-          status: 'started',
-          stops: [
-            { id: 1, name: 'Bar 1', latitude: 43.601, longitude: 1.441, stop_order: 1, is_completed: false },
-          ],
-        }),
-      };
-    }
-    if (url.endsWith('/my-role')) {
-      return { ok: true, status: 200, json: async () => ({ role: null }) };
-    }
-    throw new Error(`Unexpected URL ${url}`);
-  };
-
-  // Subcase C1: Connect + snapshot delayed 6s with 55s age and -8s client clock -> rejected via causal connect bound!
-  const env1 = setupJoinPageEnv({
-    code: 'TTL105',
-    initialStorage: { pubrush_guest_TTL105: savedSession },
-    fetchHandler: makeFetchHandler(),
-  });
-  const container1 = document.createElement('div');
-  document.body.appendChild(container1);
-  const root1 = createRoot(container1);
-  t.after(async () => {
-    await flush(() => root1.unmount());
-    document.body.removeChild(container1);
-    env1.restoreConsole();
-  });
-
-  await flush(() => root1.render(React.createElement(env1.Page)));
-  // Simulate 6s transit on connect+snapshot while client wall clock lags server by 8s
-  const snapEmitServerTime = simTrueTime + 100;
-  simTrueTime += 6_100;
-  simMonoMs += 6_100;
-  await flush(() => env1.sockets[0].open());
-  await flush(() =>
-    env1.sockets[0].receive({
-      type: 'FRIENDS_LOCATIONS_SNAPSHOT',
-      server_time: new Date(snapEmitServerTime).toISOString(),
-      payload: {
-        locations: [
-          {
-            user_id: 901,
-            username: 'Delayed55Snapshot',
-            latitude: 43.601,
-            longitude: 1.441,
-            age_seconds: 55,
-            updated_at: new Date(snapEmitServerTime - 55_000).toISOString(),
-          },
-        ],
-      },
-    })
-  );
-  assert.doesNotMatch(
-    container1.textContent,
-    /Delayed55Snapshot/,
-    'JoinBarathonPage MUST reject Codex Scenario 1 (55s + 6s transit + 8s client lag)'
-  );
-
-  // Subcase C2: Uncalibrated PONG without server_time (no prior snapshot!) -> buffered update NEVER rendered & rejected!
-  const envNoSnap = setupJoinPageEnv({
-    code: 'TTL105',
-    initialStorage: { pubrush_guest_TTL105: savedSession },
-    fetchHandler: makeFetchHandler(),
-  });
-  const containerNoSnap = document.createElement('div');
-  document.body.appendChild(containerNoSnap);
-  const rootNoSnap = createRoot(containerNoSnap);
-  t.after(async () => {
-    await flush(() => rootNoSnap.unmount());
-    document.body.removeChild(containerNoSnap);
-    envNoSnap.restoreConsole();
-  });
-
-  await flush(() => rootNoSnap.render(React.createElement(envNoSnap.Page)));
-  await flush(() => envNoSnap.sockets[0].open());
-  const pingNoTime = envNoSnap.sockets[0].sent.find((m) => m.type === 'PING');
-  assert.ok(pingNoTime);
-  await flush(() =>
-    envNoSnap.sockets[0].receive({
-      type: 'FRIEND_LOCATION_UPDATE',
-      payload: {
-        user_id: 902,
-        username: 'BufferedWaiter',
-        latitude: 43.601,
-        longitude: 1.441,
-        age_seconds: 0,
-        updated_at: new Date(simTrueTime).toISOString(),
-      },
-    })
-  );
-  assert.doesNotMatch(
-    containerNoSnap.textContent,
-    /BufferedWaiter/,
-    'Must NOT show uncalibrated update before PONG confirms server_time'
-  );
-  await flush(() =>
-    envNoSnap.sockets[0].receive({
-      type: 'PONG',
-      ping_id: pingNoTime.ping_id,
-      // server_time intentionally omitted!
-    })
-  );
-  assert.doesNotMatch(
-    containerNoSnap.textContent,
-    /BufferedWaiter/,
-    'Must reject buffered update when PONG provides no reliable server_time'
-  );
-
-  // Subsequent update after server marked unsupported MUST also be rejected immediately
-  await flush(() =>
-    envNoSnap.sockets[0].receive({
-      type: 'FRIEND_LOCATION_UPDATE',
-      payload: {
-        user_id: 907,
-        username: 'AfterUnsupportedPong',
-        latitude: 43.601,
-        longitude: 1.441,
-        age_seconds: 0,
-        updated_at: new Date(simTrueTime).toISOString(),
-      },
-    })
-  );
-  assert.doesNotMatch(containerNoSnap.textContent, /AfterUnsupportedPong/);
-
-  // Subcase C3: Fresh session with real PONG calibration -> Codex Scenario 2 (10s delayed + 20s lag),
-  // backward wall-clock jump, OS suspend with frozen performance.now(), and exact deadline prune!
-  simTrueTime = T_SRV;
-  simClientWallLagMs = -20_000; // 20s BEHIND server!
-  simMonoMs = 20_000;
-
-  const env2 = setupJoinPageEnv({
-    code: 'TTL105',
-    initialStorage: { pubrush_guest_TTL105: savedSession },
-    fetchHandler: makeFetchHandler(),
-  });
-  const container2 = document.createElement('div');
-  document.body.appendChild(container2);
-  const root2 = createRoot(container2);
-  t.after(async () => {
-    await flush(() => root2.unmount());
-    document.body.removeChild(container2);
-    env2.restoreConsole();
-  });
-
-  await flush(() => root2.render(React.createElement(env2.Page)));
-  await flush(() => env2.sockets[0].open());
-  const ping1 = env2.sockets[0].sent.find((m) => m.type === 'PING');
-  assert.ok(ping1);
-  simTrueTime += 100;
-  simMonoMs += 100;
-  await flush(() =>
-    env2.sockets[0].receive({
-      type: 'PONG',
-      ping_id: ping1.ping_id,
-      server_time: new Date(simTrueTime - 50).toISOString(),
-    })
-  );
-
-  // Receive update recorded 59.8s ago + delayed slightly so only ~100ms remaining -> expires monotonically in < 350ms
-  // EVEN IF Date.now() jumps BACKWARDS by 120 seconds!
-  await flush(() =>
-    env2.sockets[0].receive({
-      type: 'FRIEND_LOCATION_UPDATE',
-      server_time: new Date(simTrueTime - 10_000).toISOString(),
-      payload: {
-        user_id: 903,
-        username: 'LiveDelayed10s',
-        latitude: 43.601,
-        longitude: 1.441,
-        age_seconds: 0,
-        updated_at: new Date(simTrueTime - 10_000).toISOString(),
-      },
-    })
-  );
-  assert.match(container2.textContent, /LiveDelayed10s/);
-  // Must show >= 10s elapsed (NOT "À l'instant" from naive 2s margin!)
-  assert.match(container2.textContent, /Il y a 10 s/);
-
-  // Verify backward wall-clock jump (-120s) NEVER extends local monotonic TTL:
-  // A marker with ~200ms remaining expires right at ~200ms even after Date.now() jumps -120s!
-  await flush(() =>
-    env2.sockets[0].receive({
-      type: 'FRIEND_LOCATION_UPDATE',
-      server_time: new Date(simTrueTime).toISOString(),
-      payload: {
-        user_id: 905,
-        username: 'BackStepGuard',
-        latitude: 43.601,
-        longitude: 1.441,
-        age_seconds: 59.8,
-        updated_at: new Date(simTrueTime - 59_800).toISOString(),
-      },
-    })
-  );
-  assert.match(container2.textContent, /BackStepGuard/);
-
-  // Jump client Date.now() 120 seconds BACKWARDS while monotonic clock advances +300ms
-  simClientWallLagMs -= 120_000;
-  simTrueTime += 300;
-  simMonoMs += 300;
-  await new Promise((r) => setTimeout(r, 300));
-  await flush();
-  assert.doesNotMatch(
-    container2.textContent,
-    /BackStepGuard/,
-    'Backward wall-clock jump (-120s) MUST NOT extend local GPS expiration deadline'
-  );
-
-  // Recalibrate after clock discontinuity before testing OS suspend
-  const pingsAfterJump = env2.sockets[0].sent.filter((m) => m.type === 'PING');
-  assert.ok(pingsAfterJump.length >= 2, 'Wall-clock jump must trigger recalibration PING');
-  const pingAfterJump = pingsAfterJump[pingsAfterJump.length - 1];
-  simTrueTime += 80;
-  simMonoMs += 80;
-  await flush(() =>
-    env2.sockets[0].receive({
-      type: 'PONG',
-      ping_id: pingAfterJump.ping_id,
-      server_time: new Date(simTrueTime - 40).toISOString(),
-    })
-  );
-
-  // Re-add a fresh point and wake up from OS sleep (70s wall advance while performance.now() FROZE at +50ms!):
-  await flush(() =>
-    env2.sockets[0].receive({
-      type: 'FRIEND_LOCATION_UPDATE',
-      server_time: new Date(simTrueTime).toISOString(),
-      payload: {
-        user_id: 906,
-        username: 'PreSleepMarker',
-        latitude: 43.601,
-        longitude: 1.441,
-        age_seconds: 0,
-        updated_at: new Date(simTrueTime).toISOString(),
-      },
-    })
-  );
-  assert.match(container2.textContent, /PreSleepMarker/);
-
-  simTrueTime += 70_000;
-  simMonoMs += 50; // frozen performance.now during OS suspend!
-  await flush(() => {
-    global.document.visibilityState = 'visible';
-    global.document.dispatchEvent({ type: 'visibilitychange' });
-  });
-  assert.doesNotMatch(
-    container2.textContent,
-    /LiveDelayed10s/,
-    'Pre-sleep friend location MUST be pruned immediately upon resume even when performance.now() froze during OS sleep'
-  );
-  assert.doesNotMatch(
-    container2.textContent,
-    /PreSleepMarker/,
-    'Pre-sleep marker MUST be pruned immediately upon resume after 70s OS sleep'
-  );
-
-  // Also verify forward wall-clock step (+70s while performance.now() barely moves) expires markers conservatively via pageshow!
-  const pingsBeforeFwd = env2.sockets[0].sent.filter((m) => m.type === 'PING');
-  const latestPingBeforeFwd = pingsBeforeFwd[pingsBeforeFwd.length - 1];
-  simTrueTime += 80;
-  simMonoMs += 80;
-  await flush(() =>
-    env2.sockets[0].receive({
-      type: 'PONG',
-      ping_id: latestPingBeforeFwd.ping_id,
-      server_time: new Date(simTrueTime - 40).toISOString(),
-    })
-  );
-  await flush(() =>
-    env2.sockets[0].receive({
-      type: 'FRIEND_LOCATION_UPDATE',
-      server_time: new Date(simTrueTime).toISOString(),
-      payload: {
-        user_id: 908,
-        username: 'BeforeForwardClockStep',
-        latitude: 43.601,
-        longitude: 1.441,
-        age_seconds: 0,
-        updated_at: new Date(simTrueTime).toISOString(),
-      },
-    })
-  );
-  assert.match(container2.textContent, /BeforeForwardClockStep/);
-
-  simClientWallLagMs += 70_000; // Forward wall-clock jump (+70s)
-  simMonoMs += 100;
-  await flush(() => {
-    global.window.dispatchEvent({ type: 'pageshow', persisted: true });
-  });
-  assert.doesNotMatch(
-    container2.textContent,
-    /BeforeForwardClockStep/,
-    'Forward wall-clock jump (+70s) on pageshow resume must conservatively prune & recalibrate'
-  );
-
-  // Verify post-resume recalibration PING was issued and stale pre-sleep frame is REJECTED
-  const pingsAfterResume = env2.sockets[0].sent.filter((m) => m.type === 'PING');
-  assert.ok(pingsAfterResume.length >= 2, 'Resume after suspend MUST trigger fresh calibration PING');
-  const latestPing = pingsAfterResume[pingsAfterResume.length - 1];
-  simTrueTime += 80;
-  simMonoMs += 80;
-  await flush(() =>
-    env2.sockets[0].receive({
-      type: 'PONG',
-      ping_id: latestPing.ping_id,
-      server_time: new Date(simTrueTime - 40).toISOString(),
-    })
-  );
-  await flush(() =>
-    env2.sockets[0].receive({
-      type: 'FRIEND_LOCATION_UPDATE',
-      server_time: new Date(simTrueTime - 65_000).toISOString(),
-      payload: {
-        user_id: 904,
-        username: 'StalePreSleepFrame',
-        latitude: 43.601,
-        longitude: 1.441,
-        age_seconds: 0,
-        updated_at: new Date(simTrueTime - 65_000).toISOString(),
-      },
-    })
-  );
-  assert.doesNotMatch(
-    container2.textContent,
-    /StalePreSleepFrame/,
-    'Stale pre-sleep frame arriving after resume MUST be rejected after recalibration'
-  );
-
-  // Exact monotonic deadline prune (< 350ms without waiting 10s ticker)
-  await flush(() =>
-    env2.sockets[0].receive({
-      type: 'FRIEND_LOCATION_UPDATE',
-      server_time: new Date(simTrueTime).toISOString(),
-      payload: {
-        user_id: 999,
-        username: 'ExpiringSoon',
-        latitude: 43.601,
-        longitude: 1.441,
-        age_seconds: 59.75,
-        updated_at: new Date(simTrueTime - 59_750).toISOString(),
-      },
-    })
-  );
-  assert.match(container2.textContent, /ExpiringSoon/);
-
-  // Advance simulated clock alongside real timeout so exact deadline timer fires within 350ms
-  simTrueTime += 350;
-  simMonoMs += 350;
-  await new Promise((r) => setTimeout(r, 350));
-  await flush();
-  assert.doesNotMatch(
-    container2.textContent,
-    /ExpiringSoon/,
-    'Expiring friend marker must be pruned at its exact monotonic deadline, not delayed up to 10s'
-  );
-
-  // Finally: if performance.now becomes unreliable mid-session -> fail-closed clears markers & rejects new ones
-  await flush(() =>
-    env2.sockets[0].receive({
-      type: 'FRIEND_LOCATION_UPDATE',
-      server_time: new Date(simTrueTime).toISOString(),
-      payload: {
-        user_id: 998,
-        username: 'BeforeClockFault',
-        latitude: 43.601,
-        longitude: 1.441,
-        age_seconds: 0,
-        updated_at: new Date(simTrueTime).toISOString(),
-      },
-    })
-  );
-  assert.match(container2.textContent, /BeforeClockFault/);
-  simPerfReliable = false;
-  await flush(() =>
-    env2.sockets[0].receive({
-      type: 'FRIEND_LOCATION_UPDATE',
-      server_time: new Date(simTrueTime).toISOString(),
-      payload: {
-        user_id: 997,
-        username: 'DuringClockFault',
-        latitude: 43.601,
-        longitude: 1.441,
-        age_seconds: 0,
-        updated_at: new Date(simTrueTime).toISOString(),
-      },
-    })
-  );
-  assert.doesNotMatch(container2.textContent, /BeforeClockFault/);
-  assert.doesNotMatch(container2.textContent, /DuringClockFault/);
+  const noClock = new types.MonotonicClockTracker({ monoNowFn: () => NaN });
+  assert.equal(noClock.sample().reliable, false);
+  let mono = 10;
+  const regressing = new types.MonotonicClockTracker({ monoNowFn: () => mono });
+  assert.equal(regressing.sample().reliable, true);
+  mono = 9;
+  assert.equal(regressing.sample().reliable, false);
 });
 
+test('[C4] Rollback, masked sleep and positions received 100ms before PONG', async (t) => {
+  const wallStart = 1_700_000_000_000;
+  let elapsed = 54_900;
+  let clientMono = 60_000;
+  let clientWallOffset = -8_000;
+  let serverWallOffset = 0;
+  const serverMono = (at = elapsed) => 500_000 + at;
+  const serverWall = (at = elapsed) => new Date(wallStart + at + serverWallOffset).toISOString();
+  const advance = (ms, monoMs = ms) => { elapsed += ms; clientMono += monoMs; };
+  const originalNow = Date.now;
+  const performanceNow = Object.getOwnPropertyDescriptor(performance, 'now');
+  Date.now = () => wallStart + elapsed + clientWallOffset;
+  Object.defineProperty(performance, 'now', { configurable: true, value: () => clientMono });
+  t.after(() => {
+    Date.now = originalNow;
+    if (performanceNow) Object.defineProperty(performance, 'now', performanceNow);
+    else delete performance.now;
+  });
 
+  const env = setupJoinPageEnv({
+    code: 'TTL105',
+    initialStorage: { pubrush_guest_TTL105: JSON.stringify({
+      token: 'synthetic-ttl-test', user_id: 65, username: 'Invité', barathon_id: 105, barathon_name: 'TTL',
+    }) },
+    fetchHandler: async (url) => ({
+      ok: true,
+      status: 200,
+      json: async () => url.endsWith('/my-role') ? { role: null } : ({
+        id: 105, name: 'TTL', join_code: 'TTL105', creator_username: 'Orga',
+        status: 'started', stops_count: 1, participants_count: 2,
+        stops: [{ id: 1, name: 'Bar 1', latitude: 43.601, longitude: 1.441, stop_order: 1, is_completed: false }],
+      }),
+    }),
+  });
+  const container = document.createElement('div');
+  document.body.appendChild(container);
+  const root = createRoot(container);
+  t.after(async () => {
+    await flush(() => root.unmount());
+    document.body.removeChild(container);
+    env.restoreConsole();
+  });
+  await flush(() => root.render(React.createElement(env.Page)));
+  const socket = env.sockets[0];
+  const ping = (ws = socket) => ws.sent.filter((m) => m.type === 'PING').at(-1).ping_id;
+  const pong = (id, ws = socket) => ws.receive({
+    type: 'PONG', ping_id: id, server_time: serverWall(), server_mono_ms: serverMono(),
+  });
+  const point = (userId, username, recordedAt = elapsed, extra = {}) => ({
+    user_id: userId, username, latitude: 43.601, longitude: 1.441,
+    recorded_at_server_mono_ms: serverMono(recordedAt), updated_at: serverWall(recordedAt), ...extra,
+  });
+  const live = (payload, ws = socket) => ws.receive({ type: 'FRIEND_LOCATION_UPDATE', payload });
+  const snapshot = (...locations) => socket.receive({
+    type: 'FRIENDS_LOCATIONS_SNAPSHOT', server_time: serverWall(), payload: { locations },
+  });
+  const shown = (name) => assert.match(container.textContent, new RegExp(name));
+  const absent = (name) => assert.doesNotMatch(container.textContent, new RegExp(name));
+
+  // On C3 the rollback made this connection snapshot look fresh. At delivery its real age is 61s.
+  const expiredAtDelivery = point(901, 'ExpiredAtDelivery', 0, { age_seconds: 55 });
+  serverWallOffset -= 20_000;
+  advance(6_100);
+  await flush(() => socket.open());
+  const firstPing = ping();
+  await flush(() => {
+    live(point(902, 'ReplacedInQueue'));
+    snapshot(expiredAtDelivery, point(903, 'ExpiredInQueue'), point(906, 'FreshSnapshot', 55_000));
+    socket.receive({ type: 'FRIEND_LOCATION_EXPIRED', payload: { user_id: 903 } });
+    live(point(904, 'LegacyOnly', elapsed, { recorded_at_server_mono_ms: undefined, age_seconds: 0 }));
+    // Already 59.95s old. The subsequent wait expires the position.
+    live(point(905, 'ExpiresWhileQueued', elapsed - 59_950));
+    live(point(900, 'FreshBeforePong'));
+  });
+  absent('ExpiredAtDelivery|FreshBeforePong|FreshSnapshot');
+  advance(100);
+  await flush(() => {
+    pong(firstPing + 10_000);
+    socket.receive({ type: 'PONG', server_mono_ms: serverMono() });
+  });
+  absent('FreshBeforePong');
+  await flush(() => pong(firstPing));
+  shown('FreshBeforePong');
+  shown('FreshSnapshot');
+  absent('ExpiredAtDelivery|ReplacedInQueue|ExpiredInQueue|LegacyOnly|ExpiresWhileQueued');
+
+  const setVisibility = (state) => {
+    Object.defineProperty(document, 'visibilityState', { configurable: true, value: state });
+    document.dispatchEvent(new Event('visibilitychange'));
+  };
+  await flush(() => setVisibility('hidden'));
+  absent('FreshBeforePong|FreshSnapshot');
+  advance(70_000, 100);
+  clientWallOffset -= 69_900; // Neither clock shows the 70s sleep.
+  await flush(() => {
+    live(point(906, 'HiddenArrival'));
+    setVisibility('visible');
+  });
+  absent('FreshBeforePong|FreshSnapshot|HiddenArrival');
+  const resumePing = ping();
+  await flush(() => {
+    pong(firstPing); // A late PONG from the pre-sleep epoch cannot authorize the buffer.
+    live(point(907, 'PreSleepDelayed', elapsed - 70_000));
+    live(point(908, 'CurrentAfterSleep'));
+  });
+  absent('PreSleepDelayed|CurrentAfterSleep');
+  advance(100);
+  await flush(() => pong(resumePing));
+  shown('CurrentAfterSleep');
+  absent('PreSleepDelayed|HiddenArrival');
+
+  // BFCache events also clear a visible marker and a buffer even without visibilitychange.
+  await flush(() => window.dispatchEvent(new Event('pageshow')));
+  absent('CurrentAfterSleep');
+  const cachedPing = ping();
+  await flush(() => live(point(909, 'BeforePageHide')));
+  await flush(() => window.dispatchEvent(new Event('pagehide')));
+  await flush(() => window.dispatchEvent(new Event('pageshow')));
+  await flush(() => { pong(cachedPing); pong(ping()); });
+  absent('BeforePageHide');
+
+  // A detectable foreground clock step invalidates even a marker with plenty of TTL left.
+  await flush(() => live(point(910, 'BeforeClockStep')));
+  shown('BeforeClockStep');
+  clientWallOffset += 70_000;
+  await flush(() => live(point(911, 'AfterClockStep')));
+  absent('BeforeClockStep|AfterClockStep');
+  await flush(() => pong(ping()));
+  shown('AfterClockStep');
+
+  // ~100ms conservative lifetime. Exercise the actual deadline timer without an expiry event.
+  await flush(() => live(point(912, 'NearDeadline', elapsed - 59_500)));
+  shown('NearDeadline');
+  advance(500);
+  await new Promise((resolve) => setTimeout(resolve, 270));
+  await flush();
+  absent('NearDeadline');
+  shown('AfterClockStep');
+
+  // Missing server reference is fail-closed, and a generation change discards pending coordinates.
+  await flush(() => window.dispatchEvent(new Event('pageshow')));
+  await flush(() => {
+    live(point(913, 'MissingReference'));
+    socket.receive({ type: 'PONG', ping_id: ping(), server_time: serverWall() });
+  });
+  absent('MissingReference');
+  await flush(() => window.dispatchEvent(new Event('pageshow')));
+  await flush(() => live(point(914, 'BeforeDisconnect')));
+  await flush(() => socket.simulateServerClose(1006));
+  await flush(() => window.dispatchEvent(new Event('online')));
+  const replacement = env.sockets.at(-1);
+  assert.notEqual(replacement, socket);
+  await flush(() => replacement.open());
+  await flush(() => {
+    pong(ping(replacement), replacement);
+    live(point(915, 'AfterReconnect'), replacement);
+  });
+  shown('AfterReconnect');
+  absent('BeforeDisconnect|MissingReference|AfterClockStep');
+});

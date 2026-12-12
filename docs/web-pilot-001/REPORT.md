@@ -1,9 +1,9 @@
-# PubRush — WEB-PILOT-001 (Rapport d'implémentation & correctifs C1 / C2 / C3 — Lot 1)
+# PubRush — WEB-PILOT-001 (Rapport d'implémentation & correctifs C1 à C4 — Lot 1)
 
-**Date :** 12 décembre 2026 *(implémentation initiale le 4 décembre 2026, C1/C2 le 11 décembre 2026, correctifs C3 PR #6 le 12 décembre 2026)*  
+**Date :** 12 décembre 2026 *(implémentation initiale le 4 décembre 2026, C1/C2 le 11 décembre 2026, correctifs C3 et C4 PR #6 le 12 décembre 2026)*
 **Branche :** `feature/web-pilot-001` (créée depuis `origin/main` = `4d2c62cf995d1f8a01951b15782c442cb9cc7484`)  
 **PR :** https://github.com/Briziou-Baptiste/pubrush/pull/6  
-**Verdict :** `READY_FOR_REVIEW` *(les 2 anomalies résiduelles C3 identifiées sur `88c6c1c` — routage recette mobile `/api-proxy` + ACL Tailscale/Funnel et expiration GPS monotone avec calibration RTT/horloge — sont corrigées et démontrées par tests unitaires, comportementaux et recette locale HTTPS/WSS sur stack réelle ; les 4 corrections validées C1/C2 restent intactes ; la recette physique sur iPhone + Android + Tailscale actif reste à exécuter — ne pas fusionner ni déployer avant nouvelle revue et recette physique)*
+**C4 —** Les trois anomalies GPS relevées lors de la contre-revue du HEAD C3 sont reproduites sur `ca7b459` et corrigées dans cette révision. Les vérifications C4 et leurs hypothèses figurent à la section 1quater.
 
 ---
 
@@ -47,6 +47,30 @@ Les 4 corrections validées C1/C2 (`C2-1` révocation/époque de session, `C2-2`
 
 ---
 
+## 1quater. Contre-revue C3 et correctif GPS C4
+
+**Base** `ca7b4590316bace5f1ad6869cce0e883d738c658`, PR #6. Le routage de recette C3 reste la référence. Le correctif remplace uniquement le calcul de fraîcheur GPS et traite le cycle de vie des marqueurs.
+
+| Anomalie reproduite sur C3 | Comportement vérifié sur C4 |
+| --- | --- |
+| Recul de 20 s côté serveur, snapshot de 55 s et 6 s de transit | Le marqueur de 61 s est écarté à la réception puis au rejeu. Un autre point du même snapshot, encore frais, apparaît après le PONG. |
+| Veille de 70 s masquée par un recul de 69,9 s côté client et un compteur monotone qui n’avance que de 100 ms | Les marqueurs disparaissent au passage en arrière-plan. À la reprise, une réponse de l’ancienne sonde et des positions accumulées pendant la veille ne réaffichent aucun marqueur périmé. Une position fraîche est acceptée avec la nouvelle sonde. |
+| Position fraîche arrivée 100 ms avant le premier PONG valide | Le point reste en mémoire tant que la sonde est en cours. Le client l’évalue à la réception du PONG associé et l’affiche immédiatement si sa durée de vie restante est prouvée. |
+
+### Hypothèses et calcul de l’échéance
+
+- L’âge contractuel commence à la réception de la position par le backend. Le protocole mobile fournit les coordonnées sans horodatage de capture du capteur. Le backend échantillonne la même horloge pour l’ingestion du point et le PONG de salon. Les snapshots conservent cet échantillon. La socket et les positions en mémoire résident dans le même processus serveur. `CLOCK_BOOTTIME` inclut la veille de l’hôte sous Linux. Sur les autres hôtes, le repli `time.monotonic()` suppose que l’hôte de recette reste éveillé. [Horloges Linux](https://www.man7.org/linux/man-pages/man2/clock_gettime.2.html)
+- Le navigateur prend l’envoi du PING comme instant le plus précoce possible du PONG serveur. Avec `P` pour cet envoi, `S` pour le PONG serveur, `R` pour l’ingestion serveur et une dérive maximale `d = 0,001` par horloge, l’échéance cliente est `P + (R + 60 000 × (1 − d) − S) × (1 − d)/(1 + d) − 250 ms`. Un terme restant nul ou négatif rejette le point. Une asymétrie quelconque du trajet ou de l’attente côté serveur peut raccourcir la visibilité. Le client exige un identifiant PONG concordant sur la même socket, un RTT de 10 s au plus et une référence âgée de 45 s au plus pour évaluer un nouveau point. Il vérifie la cohérence temporelle entre deux sondes.
+- `visibilitychange`, `pagehide/pageshow` et `freeze/resume` invalident la sonde, les positions en attente et les marqueurs. Lors d’une reprise ou d’une reconnexion, une sonde part sans attendre une réconciliation REST. La file garde la dernière position reçue par participant, dans la limite de 100, et respecte les snapshots de remplacement et les notifications d’expiration. Le marqueur personnel, lorsqu’il est activé, attend aussi la confirmation du serveur et suit la même échéance.
+- En premier plan continu, la preuve repose sur la cadence des horloges, la visibilité des discontinuités et la marge de 250 ms pour la précision et l’exécution du retrait. Le navigateur doit pouvoir exécuter le retrait. Une veille qui masque les deux horloges et n’émet aucun événement reste indétectable jusqu’au prochain indice, par exemple un PONG incohérent. Une page gelée ne peut pas modifier l’affichage pendant son gel. [Horloge navigateur](https://developer.mozilla.org/en-US/docs/Web/API/Performance/now) · [Cycle de vie de la page](https://developer.chrome.com/docs/web-platform/page-lifecycle-api)
+
+### Preuves de validation
+
+- Les trois tests indépendants C3 reproduisent les trois anomalies sur le HEAD de départ. Le test comportemental C4 les combine avec remplacement du snapshot, expiration en file, rejet d’un PONG non apparié, changement de génération, cycle BFCache, saut d’horloge et expiration par minuteur. Le test de calcul couvre également l’asymétrie du transit, les extrêmes de dérive, les horodatages incohérents et les sondes trop anciennes.
+- **23 tests web** et **2 tests ACL/proxy et préservation EAS** passent sous Node 24. Le test proxy réseau complet échoue localement à l’ouverture du port de boucle locale (`EPERM`). La preuve d’HTTPS/WSS réelle de C3 reste documentée ci-dessous. Le proxy et les paramètres mobiles sont identiques au HEAD C3.
+- **16 tests backend ciblés** passent sur SQLite. Ils vérifient notamment le snapshot âgé de 55 s après recul d’horloge, l’écart monotone de 61 s au PONG et la conservation des champs mobiles `server_time`, `updated_at` et `age_seconds`. Le PING sans identifiant répond toujours exactement `{"type":"PONG"}`. `tsc --noEmit` passe pour le web et le mobile. Le build Next.js 16.4.2 standalone passe.
+- La CI de ce commit est suivie dans les contrôles de la [PR #6](https://github.com/Briziou-Baptiste/pubrush/pull/6/checks). La validation sur téléphones via Tailscale relève de la recette physique.
+
 ## 2. Liste des fichiers créés et modifiés sur `feature/web-pilot-001`
 
 ### Commit CI dédié
@@ -78,7 +102,7 @@ Les 4 corrections validées C1/C2 (`C2-1` révocation/époque de session, `C2-2`
 
 ---
 
-## 3. Résultats des validations locales et recette isolée HTTPS/WSS
+## 3. Résultats historiques jusqu’à C3 et recette isolée HTTPS/WSS
 
 | Contrôle | Commande | Résultat |
 |---|---|---|
@@ -205,3 +229,5 @@ Les 4 corrections validées C1/C2 (`C2-1` révocation/époque de session, `C2-2`
 - **Passe de correction `WEB-PILOT-001-C3` (12 déc. 2026) :** `~18 min` (`10:03:46Z -> ~10:22Z`).
 - **Cumul total agent :** `~65 min (~1,09 h)`.
 - **Estimation temps humain restant :** `3 à 5 h` (relecture PR #6, activation `tailscale serve` + staging, recette physique G0 + P1–P7 sur iPhone et Android).
+
+- **Correctif C4 (12 décembre 2026)** `~13 min` jusqu’à validation locale, hors attente de la CI distante.

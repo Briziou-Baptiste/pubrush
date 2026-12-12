@@ -4,6 +4,7 @@ import time
 from fastapi import APIRouter, WebSocket
 from fastapi.websockets import WebSocketDisconnect
 from app.websocket.auth import authenticate_websocket
+from app.websocket.manager import location_clock_ms
 from app.websocket.registry import ws_manager
 from app.services.barathon_service import get_barathon_participant_info
 
@@ -86,6 +87,7 @@ async def ws_barathon(websocket: WebSocket, barathon_id: int):
                         "type": "PONG",
                         "ping_id": ping_id,
                         "server_time": datetime.now(timezone.utc).isoformat(),
+                        "server_mono_ms": location_clock_ms(),
                     })
                 else:
                     await websocket.send_json({"type": "PONG"})
@@ -119,7 +121,7 @@ async def ws_barathon(websocket: WebSocket, barathon_id: int):
                         "age_seconds": 0.0,
                         "updated_at": updated_at_iso,
                     }
-                    ws_manager.set_user_location(
+                    loc_payload = ws_manager.set_user_location(
                         barathon_id, user.id, loc_payload, recorded_at=recorded_at
                     )
                     event = {

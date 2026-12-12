@@ -334,10 +334,18 @@ def test_uvicorn_access_and_error_logs_redact_synthetic_jwt():
     assert "Bearer [REDACTED]" in formatted_bearer
 
 
-def test_ping_with_ping_id_returns_server_time_and_locations_include_server_time(
-    client, db_session, test_user
+def test_ws_gps_and_pong_share_a_monotonic_clock_across_wall_rollback(
+    client, db_session, test_user, monkeypatch
 ):
     from datetime import datetime
+    from app.api.routes import ws as ws_route
+    from app.websocket import manager as manager_mod
+
+    mono_ms = 1_000_000.0
+    wall_time = 1_700_000_000.0
+    monkeypatch.setattr(manager_mod, "location_clock_ms", lambda: mono_ms)
+    monkeypatch.setattr(ws_route, "location_clock_ms", lambda: mono_ms)
+    monkeypatch.setattr(manager_mod.time, "time", lambda: wall_time)
 
     barathon = _create_barathon(db_session, test_user, "PILOT-TIME", status="started")
     orga_token = create_access_token({"sub": str(test_user.id)})
@@ -349,7 +357,7 @@ def test_ping_with_ping_id_returns_server_time_and_locations_include_server_time
     assert join_res.status_code == 201
     guest_token = join_res.json()["access_token"]
 
-    ws_manager.set_user_location(
+    original = ws_manager.set_user_location(
         barathon.id,
         test_user.id,
         {
@@ -361,6 +369,9 @@ def test_ping_with_ping_id_returns_server_time_and_locations_include_server_time
         },
     )
 
+    mono_ms += 55_000
+    wall_time += 35
+
     with client.websocket_connect(
         f"/ws/barathons/{barathon.id}?token={guest_token}"
     ) as ws_guest:
@@ -368,18 +379,26 @@ def test_ping_with_ping_id_returns_server_time_and_locations_include_server_time
         assert snap["type"] == "FRIENDS_LOCATIONS_SNAPSHOT"
         assert isinstance(snap.get("server_time"), str)
         datetime.fromisoformat(snap["server_time"])
+        captured = snap["payload"]["locations"][0]
+        assert captured["age_seconds"] == 55
+        assert captured["recorded_at_server_mono_ms"] == original["recorded_at_server_mono_ms"]
+        assert datetime.fromisoformat(captured["updated_at"]).timestamp() == wall_time - 35
+
 
         # Legacy PING without ping_id preserves exact {"type": "PONG"} mobile contract
         ws_guest.send_json({"type": "PING"})
         assert ws_guest.receive_json() == {"type": "PONG"}
 
-        # Calibrated PING with ping_id returns ping_id + server_time ISO-8601 UTC
+        # Web PONG retains ISO time and uses the same clock as the GPS stamp.
+        mono_ms += 6_000
+        wall_time += 6
         ws_guest.send_json({"type": "PING", "ping_id": 42})
         pong = ws_guest.receive_json()
         assert pong["type"] == "PONG"
         assert pong["ping_id"] == 42
         assert isinstance(pong.get("server_time"), str)
         datetime.fromisoformat(pong["server_time"])
+        assert pong["server_mono_ms"] - captured["recorded_at_server_mono_ms"] == 61_000
 
         # Live UPDATE_LOCATION broadcasts server_time on envelope
         ws_guest.send_json(
@@ -389,6 +408,9 @@ def test_ping_with_ping_id_returns_server_time_and_locations_include_server_time
         assert upd["type"] == "FRIEND_LOCATION_UPDATE"
         assert isinstance(upd.get("server_time"), str)
         datetime.fromisoformat(upd["server_time"])
+        assert upd["payload"]["recorded_at_server_mono_ms"] == pong["server_mono_ms"]
+        assert upd["payload"]["age_seconds"] == 0
+        assert upd["payload"]["updated_at"] == upd["server_time"]
 
     with client.websocket_connect(f"/ws/me?token={orga_token}") as ws_me:
         ws_me.send_json({"type": "PING", "ping_id": "me-1"})
@@ -407,7 +429,7 @@ def test_ws_manager_monotonic_ttl_ignores_backward_wall_clock_step(monkeypatch):
     mono_clock = 1_000.0
 
     monkeypatch.setattr(manager_mod.time, "time", lambda: wall_clock)
-    monkeypatch.setattr(manager_mod.time, "monotonic", lambda: mono_clock)
+    monkeypatch.setattr(manager_mod, "location_clock_ms", lambda: mono_clock * 1000)
 
     mgr = manager_mod.WSManager()
     mgr.set_user_location(
