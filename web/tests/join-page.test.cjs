@@ -338,6 +338,8 @@ test('types helpers enforce RGPD sanitization, coordinate validation, throttling
   assert.ok(bounds);
   assert.ok(bounds.minLat < 43.601 && bounds.maxLat > 43.605);
   assert.ok(bounds.minLng < 1.441 && bounds.maxLng > 1.445);
+  assert.equal(types.isCoordinateWithinRouteBounds(43.603, 1.443, bounds), true);
+  assert.equal(types.isCoordinateWithinRouteBounds(48.8566, 2.3522, bounds), false);
 });
 
 test('next.config.ts sets strict no-store and no-referrer on /join and preserves /photo-capture', async () => {
@@ -1672,44 +1674,115 @@ test('[Codex P1 #3] Coalesces simultaneous online/visibilitychange/pageshow, pre
   client.dispose();
 });
 
-test('[Codex P1 #4] GuestBarathonMap binds Leaflet tiles and recenter strictly to route stops, never personal GPS', async (t) => {
+test('[Codex P1 #4] GuestBarathonMap uses OpenFreeMap Dark (zero CARTO), clamps tiles to route stops, and never leaks personal GPS', async (t) => {
   const mapCalls = [];
-  const tileLayerCalls = [];
   const fitBoundsCalls = [];
-  const setViewCalls = [];
+  const easeToCalls = [];
+  const jumpToCalls = [];
   const setMaxBoundsCalls = [];
+  const markerCalls = [];
+  const popupCalls = [];
+  const fetchCalls = [];
+  const origFetch = global.fetch;
 
-  const mockLeaflet = {
-    latLngBounds: (a, b) => ({ a, b }),
-    map: (_el, opts) => {
-      mapCalls.push(opts);
+  global.fetch = async (url, init = {}) => {
+    fetchCalls.push({ url: String(url), referrerPolicy: init.referrerPolicy });
+    if (String(url).includes('tiles.openfreemap.org/styles/dark')) {
       return {
-        setMaxBounds: (b) => setMaxBoundsCalls.push(b),
-        setView: (center, zoom) => setViewCalls.push({ center, zoom }),
-        fitBounds: (bounds, opts) => fitBoundsCalls.push({ bounds, opts }),
-        invalidateSize: () => {},
-        remove: () => {},
+        ok: true,
+        status: 200,
+        json: async () => ({
+          version: 8,
+          sources: {
+            openmaptiles: {
+              type: 'vector',
+              url: 'https://tiles.openfreemap.org/planet',
+            },
+          },
+          layers: [{ id: 'background', type: 'background', paint: { 'background-color': '#111' } }],
+        }),
       };
+    }
+    if (String(url).includes('tiles.openfreemap.org/planet')) {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          tilejson: '3.0.0',
+          tiles: ['https://tiles.openfreemap.org/planet/20261122/{z}/{x}/{y}.pbf'],
+          minzoom: 0,
+          maxzoom: 14,
+          bounds: [-180, -85, 180, 85],
+        }),
+      };
+    }
+    throw new Error(`Unexpected fetch ${url}`);
+  };
+
+  class MockLngLatBounds {
+    constructor(sw, ne) {
+      this.sw = [...sw];
+      this.ne = [...ne];
+    }
+    extend(pt) {
+      this.sw[0] = Math.min(this.sw[0], pt[0]);
+      this.sw[1] = Math.min(this.sw[1], pt[1]);
+      this.ne[0] = Math.max(this.ne[0], pt[0]);
+      this.ne[1] = Math.max(this.ne[1], pt[1]);
+      return this;
+    }
+  }
+
+  const mockMapLibre = {
+    LngLatBounds: MockLngLatBounds,
+    NavigationControl: class { constructor(opts) { this.opts = opts; } },
+    AttributionControl: class { constructor(opts) { this.opts = opts; } },
+    Popup: class {
+      constructor(opts) {
+        this.opts = opts;
+        popupCalls.push(opts);
+      }
+      setHTML(html) { this.html = html; return this; }
     },
-    tileLayer: (url, opts) => {
-      tileLayerCalls.push({ url, opts });
-      return { on: () => {}, addTo: () => {}, remove: () => {} };
+    Marker: class {
+      constructor(opts) { this.opts = opts; }
+      setLngLat(ll) { this.lngLat = ll; return this; }
+      setPopup(p) { this.popup = p; return this; }
+      addTo() {
+        markerCalls.push({ className: this.opts?.element?.className, lngLat: this.lngLat, popupOpts: this.popup?.opts });
+        return this;
+      }
+      remove() {}
     },
-    layerGroup: () => ({
-      addTo: () => ({ clearLayers: () => {} }),
-      clearLayers: () => {},
-    }),
-    polyline: () => ({ addTo: () => {} }),
-    divIcon: (opts) => opts,
-    marker: () => ({ bindPopup: () => ({ addTo: () => {} }) }),
-    circle: () => ({ addTo: () => {} }),
+    Map: class {
+      constructor(opts) {
+        this.opts = opts;
+        this.listeners = {};
+        mapCalls.push(opts);
+      }
+      on(ev, fn) {
+        this.listeners[ev] = fn;
+        if (ev === 'load') fn();
+      }
+      addControl() {}
+      getSource() { return null; }
+      getLayer() { return null; }
+      addSource() {}
+      addLayer() {}
+      resize() {}
+      setMaxBounds(b) { setMaxBoundsCalls.push(b); }
+      fitBounds(bounds, opts) { fitBoundsCalls.push({ bounds, opts }); }
+      easeTo(opts) { easeToCalls.push(opts); }
+      jumpTo(opts) { jumpToCalls.push(opts); }
+      remove() {}
+    },
   };
 
   const mapMod = loadTsModule(
     path.join(WEB_SRC, 'components/barathon/GuestBarathonMap.tsx'),
     {
-      leaflet: mockLeaflet,
-      'leaflet/dist/leaflet.css': {},
+      'maplibre-gl': mockMapLibre,
+      'maplibre-gl/dist/maplibre-gl.css': {},
       'lucide-react': new Proxy({}, { get: () => () => null }),
     }
   );
@@ -1728,6 +1801,7 @@ test('[Codex P1 #4] GuestBarathonMap binds Leaflet tiles and recenter strictly t
   document.body.appendChild(container);
   const root = createRoot(container);
   t.after(async () => {
+    global.fetch = origFetch;
     await flush(() => root.unmount());
     document.body.removeChild(container);
   });
@@ -1742,14 +1816,32 @@ test('[Codex P1 #4] GuestBarathonMap binds Leaflet tiles and recenter strictly t
       })
     )
   );
-  await new Promise((r) => setTimeout(r, 20));
+  await new Promise((r) => setTimeout(r, 30));
 
-  // Verify initial map center & tile bounds come ONLY from Toulouse stops
+  // Verify OpenFreeMap Dark fetched with no-referrer and ZERO CARTO references
+  const mapSourceCode = fs.readFileSync(path.join(WEB_SRC, 'components/barathon/GuestBarathonMap.tsx'), 'utf8');
+  assert.equal(mapSourceCode.includes('cartocdn'), false, 'GuestBarathonMap must not reference CARTO');
+  assert.equal(fetchCalls.some((c) => c.url.includes('tiles.openfreemap.org/styles/dark')), true);
+  assert.equal(fetchCalls.every((c) => c.referrerPolicy === 'no-referrer'), true);
+
+  // Verify initial map center, maxBounds & style source bounds come ONLY from Toulouse stops
   assert.equal(mapCalls.length, 1);
-  assert.ok(Math.abs(mapCalls[0].center[0] - 43.6025) < 0.01);
-  assert.ok(Math.abs(mapCalls[0].center[1] - 1.4425) < 0.01);
+  assert.ok(Math.abs(mapCalls[0].center[1] - 43.6025) < 0.01);
+  assert.ok(Math.abs(mapCalls[0].center[0] - 1.4425) < 0.01);
   assert.ok(mapCalls[0].maxBounds, 'Map must enforce route-only maxBounds');
-  assert.ok(tileLayerCalls[0].opts.bounds, 'Tile layer must restrict requests to route bounds');
+  const clampedSourceBounds = mapCalls[0].style.sources.openmaptiles.bounds;
+  assert.ok(Array.isArray(clampedSourceBounds) && clampedSourceBounds.length === 4);
+  assert.ok(clampedSourceBounds[0] < 1.441 && clampedSourceBounds[2] > 1.444);
+  assert.ok(clampedSourceBounds[1] < 43.601 && clampedSourceBounds[3] > 43.604);
+
+  // Verify transformRequest blocks tiles outside Toulouse route bounds (Paris z=15 x=16601 y=11264)
+  assert.throws(
+    () => mapCalls[0].transformRequest('https://tiles.openfreemap.org/planet/20261122/14/8300/5632.pbf', 'Tile'),
+    /Blocked tile outside route bounds/
+  );
+  // Toulouse z=14 x=8256 y=5993 intersects Toulouse stops and is allowed
+  const allowedReq = mapCalls[0].transformRequest('https://tiles.openfreemap.org/planet/20261122/14/8257/5982.pbf', 'Tile');
+  assert.equal(allowedReq.url, 'https://tiles.openfreemap.org/planet/20261122/14/8257/5982.pbf');
 
   // Verify no "Moi" recenter button exists; clicking "Parcours" and "Étape" only uses stop coords
   const buttons = nodes(container, (n) => n.nodeName === 'BUTTON');
@@ -1759,11 +1851,71 @@ test('[Codex P1 #4] GuestBarathonMap binds Leaflet tiles and recenter strictly t
   await flush(() => reactProps(parcoursBtn).onClick());
   await flush(() => reactProps(etapeBtn).onClick());
 
-  const serializedCalls = JSON.stringify({ mapCalls, fitBoundsCalls, setViewCalls, setMaxBoundsCalls });
+  const serializedCalls = JSON.stringify({ mapOpts: mapCalls.map(({ center, maxBounds, style }) => ({ center, maxBounds, style })), fitBoundsCalls, easeToCalls, jumpToCalls, setMaxBoundsCalls });
   assert.equal(serializedCalls.includes('48.8566'), false, 'Personal GPS latitude must NEVER influence map/tile calls');
   assert.equal(serializedCalls.includes('2.3522'), false, 'Personal GPS longitude must NEVER influence map/tile calls');
   assert.equal(serializedCalls.includes('35.6762'), false, 'Friend GPS latitude must NEVER influence map/tile calls');
   assert.equal(serializedCalls.includes('139.6503'), false, 'Friend GPS longitude must NEVER influence map/tile calls');
+
+  // Verify out-of-perimeter GPS indicator renders cleanly when personal/friend GPS is outside route
+  assert.match(container.textContent, /hors du périmètre du parcours/);
+});
+
+test('mapStyle.ts enforces OpenFreeMap Dark, TileJSON clamping, and strict tile-bounds firewall', () => {
+  const mapStyle = loadTsModule(path.join(WEB_SRC, 'lib/barathon/mapStyle.ts'));
+  assert.equal(mapStyle.OPENFREEMAP_DARK_STYLE_URL, 'https://tiles.openfreemap.org/styles/dark');
+  assert.match(mapStyle.OPENFREEMAP_ATTRIBUTION, /OpenMapTiles/);
+  assert.match(mapStyle.OPENFREEMAP_ATTRIBUTION, /OpenStreetMap/);
+
+  const toulouseBounds = {
+    minLat: 43.59,
+    maxLat: 43.61,
+    minLng: 1.43,
+    maxLng: 1.46,
+    centerLat: 43.6,
+    centerLng: 1.445,
+  };
+
+  // Toulouse tile at z=14 (x=8257, y=5993) is allowed; Paris tile (x=8300, y=5632) and Tokyo tile (x=14552, y=6451) are blocked
+  assert.equal(
+    mapStyle.isTileUrlAllowedForRouteBounds('https://tiles.openfreemap.org/planet/20261122/14/8257/5982.pbf', toulouseBounds),
+    true
+  );
+  assert.equal(
+    mapStyle.isTileUrlAllowedForRouteBounds('https://tiles.openfreemap.org/planet/20261122/14/8300/5632.pbf', toulouseBounds),
+    false
+  );
+  assert.equal(
+    mapStyle.isTileUrlAllowedForRouteBounds('https://tiles.openfreemap.org/planet/20261122/14/14552/6451.pbf', toulouseBounds),
+    false
+  );
+  // Non-tile resources (glyphs, sprites) remain allowed
+  assert.equal(
+    mapStyle.isTileUrlAllowedForRouteBounds('https://tiles.openfreemap.org/fonts/Noto%20Sans%20Regular/0-255.pbf', toulouseBounds),
+    true
+  );
+
+  // Clamp style inlines TileJSON and overrides global [-180,-85,180,85] bounds with Toulouse route bounds
+  const clamped = mapStyle.clampStyleToRouteBounds(
+    {
+      version: 8,
+      sources: {
+        openmaptiles: { type: 'vector', url: 'https://tiles.openfreemap.org/planet' },
+      },
+    },
+    toulouseBounds,
+    {
+      'https://tiles.openfreemap.org/planet': {
+        tiles: ['https://tiles.openfreemap.org/planet/2026/{z}/{x}/{y}.pbf'],
+        minzoom: 0,
+        maxzoom: 14,
+        bounds: [-180, -85, 180, 85],
+      },
+    }
+  );
+  assert.equal(clamped.sources.openmaptiles.url, undefined);
+  assert.deepEqual(clamped.sources.openmaptiles.tiles, ['https://tiles.openfreemap.org/planet/2026/{z}/{x}/{y}.pbf']);
+  assert.deepEqual(clamped.sources.openmaptiles.bounds, [1.43, 43.59, 1.46, 43.61]);
 });
 
 test('[Codex P2] Burst of 20 noisy GPS callbacks respects 5s strict cap, and 30 guests stay well below Traefik 100 req/min', async () => {
@@ -2156,232 +2308,88 @@ test('[Codex C2 P1 #2] Reconnect catches up missed events even when BARATHON_NEX
   );
 });
 
-test('[Codex C2 P1 #3] Real Leaflet engine: GPS marker focus and popup open never pan map or alter tile selection', async (t) => {
-  class LeafletDomElement {
-    constructor(tag, doc) {
-      this.nodeType = tag === '#document-fragment' ? 11 : 1;
-      this.tagName = tag.toUpperCase();
-      this.nodeName = this.tagName;
-      this.ownerDocument = doc;
-      this.parentNode = null;
-      this.childNodes = [];
-      this.attributes = {};
-      this.listeners = new Map();
-      this._className = '';
-      this._innerHTML = '';
-      this._src = '';
-      this.style = {
-        cssText: '',
-        transform: '',
-        setProperty(k, v) { this[k] = v; },
-        removeProperty(k) { delete this[k]; },
-      };
-      this.clientWidth = 400;
-      this.clientHeight = 400;
-      this.offsetWidth = 180;
-      this.offsetHeight = 90;
-      this.offsetLeft = 0;
-      this.offsetTop = 0;
-      this.scrollLeft = 0;
-      this.scrollTop = 0;
-    }
-    get className() { return this._className; }
-    set className(v) { this._className = String(v); }
-    get innerHTML() { return this._innerHTML; }
-    set innerHTML(v) { this._innerHTML = String(v); }
-    get src() { return this._src; }
-    set src(v) {
-      this._src = String(v);
-      if (this.tagName === 'IMG' && this.ownerDocument._onImgSrc) {
-        this.ownerDocument._onImgSrc(this._src);
-      }
-    }
-    get children() { return this.childNodes.filter((c) => c.nodeType === 1); }
-    get firstChild() { return this.childNodes[0] || null; }
-    get lastChild() { return this.childNodes[this.childNodes.length - 1] || null; }
-    get nextSibling() {
-      return this.parentNode?.childNodes[this.parentNode.childNodes.indexOf(this) + 1] || null;
-    }
-    appendChild(node) {
-      if (node.nodeType === 11) {
-        for (const ch of [...node.childNodes]) this.appendChild(ch);
-        return node;
-      }
-      if (node.parentNode) node.parentNode.removeChild(node);
-      this.childNodes.push(node);
-      node.parentNode = this;
-      return node;
-    }
-    insertBefore(node, ref) {
-      if (!ref) return this.appendChild(node);
-      if (node.parentNode) node.parentNode.removeChild(node);
-      const idx = this.childNodes.indexOf(ref);
-      if (idx < 0) return this.appendChild(node);
-      this.childNodes.splice(idx, 0, node);
-      node.parentNode = this;
-      return node;
-    }
-    removeChild(node) {
-      const idx = this.childNodes.indexOf(node);
-      if (idx >= 0) this.childNodes.splice(idx, 1);
-      node.parentNode = null;
-      return node;
-    }
-    remove() { this.parentNode?.removeChild(this); }
-    setAttribute(k, v) {
-      this.attributes[k] = String(v);
-      if (k === 'class') this._className = String(v);
-    }
-    getAttribute(k) { return this.attributes[k] ?? null; }
-    removeAttribute(k) { delete this.attributes[k]; }
-    addEventListener(type, fn) {
-      if (!this.listeners.has(type)) this.listeners.set(type, new Set());
-      this.listeners.get(type).add(fn);
-    }
-    removeEventListener(type, fn) { this.listeners.get(type)?.delete(fn); }
-    dispatchEvent(ev) {
-      ev.target = ev.target || this;
-      ev.currentTarget = this;
-      for (const fn of [...(this.listeners.get(ev.type) || [])]) fn.call(this, ev);
-      return true;
-    }
-    focus() {
-      this.ownerDocument.activeElement = this;
-      this.dispatchEvent({ type: 'focus', preventDefault() {}, stopPropagation() {} });
-    }
-    blur() {
-      this.dispatchEvent({ type: 'blur', preventDefault() {}, stopPropagation() {} });
-    }
-    getBoundingClientRect() {
+test('[Codex C2 P1 #3] MapLibre GPS markers disable focusAfterOpen and produce identical allowed tile URLs regardless of GPS', async (t) => {
+  const origFetch = global.fetch;
+  global.fetch = async (url) => {
+    if (String(url).includes('/styles/dark')) {
       return {
-        left: 0,
-        top: 0,
-        right: this.clientWidth,
-        bottom: this.clientHeight,
-        width: this.clientWidth,
-        height: this.clientHeight,
+        ok: true,
+        status: 200,
+        json: async () => ({
+          version: 8,
+          sources: { openmaptiles: { type: 'vector', url: 'https://tiles.openfreemap.org/planet' } },
+          layers: [],
+        }),
       };
     }
-    contains(n) { return n === this || this.childNodes.some((c) => c.contains && c.contains(n)); }
-    cloneNode() { return new LeafletDomElement(this.tagName, this.ownerDocument); }
-    get textContent() {
-      return this.nodeType === 3 ? this.nodeValue : this.childNodes.map((c) => c.textContent).join('');
-    }
-    set textContent(text) {
-      if (this.nodeType === 3) { this.nodeValue = String(text); return; }
-      this.childNodes.forEach((c) => { c.parentNode = null; });
-      this.childNodes = [];
-      if (text) this.appendChild(this.ownerDocument.createTextNode(String(text)));
-    }
-    getRootNode() { let n = this; while (n.parentNode) n = n.parentNode; return n; }
-  }
-
-  const prevNavDescriptor = Object.getOwnPropertyDescriptor(global, 'navigator');
-  const prevGlobals = {
-    window: global.window,
-    document: global.document,
-    HTMLElement: global.HTMLElement,
-    Element: global.Element,
-    SVGElement: global.SVGElement,
-    Node: global.Node,
-    getComputedStyle: global.getComputedStyle,
-    requestAnimationFrame: global.requestAnimationFrame,
-    cancelAnimationFrame: global.cancelAnimationFrame,
+    return {
+      ok: true,
+      status: 200,
+      json: async () => ({
+        tilejson: '3.0.0',
+        tiles: ['https://tiles.openfreemap.org/planet/20261122/{z}/{x}/{y}.pbf'],
+        minzoom: 0,
+        maxzoom: 14,
+      }),
+    };
   };
 
-  function runRealLeafletScenario({ localPosition, friendsLocations, interactWithGpsMarkers }) {
-    const requestedTiles = new Set();
-    const createdMaps = [];
+  async function runMapScenario({ localPosition, friendsLocations }) {
+    const mapInstances = [];
     const createdMarkers = [];
 
-    const doc = new LeafletDomElement('#document', null);
-    doc.ownerDocument = doc;
-    doc._onImgSrc = (url) => {
-      if (url.includes('cartocdn') || url.includes('openstreetmap')) {
-        requestedTiles.add(url);
+    class MockLngLatBounds {
+      constructor(sw, ne) { this.sw = [...sw]; this.ne = [...ne]; }
+      extend(pt) {
+        this.sw[0] = Math.min(this.sw[0], pt[0]);
+        this.sw[1] = Math.min(this.sw[1], pt[1]);
+        this.ne[0] = Math.max(this.ne[0], pt[0]);
+        this.ne[1] = Math.max(this.ne[1], pt[1]);
+        return this;
       }
-    };
-    doc.createElement = (tag) => new LeafletDomElement(tag, doc);
-    doc.createElementNS = (_, tag) => {
-      const el = new LeafletDomElement(tag, doc);
-      if (tag.toLowerCase() === 'svg') {
-        el.createSVGRect = () => ({});
-      }
-      return el;
-    };
-    doc.createDocumentFragment = () => new LeafletDomElement('#document-fragment', doc);
-    doc.createTextNode = (text) => {
-      const n = new LeafletDomElement('#text', doc);
-      n.nodeType = 3;
-      n.nodeValue = String(text);
-      return n;
-    };
-    doc.documentElement = new LeafletDomElement('html', doc);
-    doc.body = new LeafletDomElement('body', doc);
-    doc.documentElement.appendChild(doc.body);
-    doc.activeElement = doc.body;
+    }
 
-    const win = {
-      document: doc,
-      Node: LeafletDomElement,
-      HTMLElement: LeafletDomElement,
-      HTMLIFrameElement: class {},
-      navigator: { userAgent: 'Mozilla/5.0', platform: 'MacIntel', maxTouchPoints: 0 },
-      devicePixelRatio: 1,
-      screen: {},
-      location: { protocol: 'https:' },
-      addEventListener() {},
-      removeEventListener() {},
-      getSelection: () => null,
-      getComputedStyle: () => ({ position: 'relative', marginBottom: '0px', getPropertyValue: () => '' }),
-      requestAnimationFrame: (cb) => setTimeout(cb, 0),
-      cancelAnimationFrame: (id) => clearTimeout(id),
-    };
-    doc.defaultView = win;
-
-    global.window = win;
-    global.document = doc;
-    Object.defineProperty(global, 'navigator', {
-      configurable: true,
-      value: win.navigator,
-    });
-    global.HTMLElement = LeafletDomElement;
-    global.Element = LeafletDomElement;
-    global.SVGElement = LeafletDomElement;
-    global.Node = LeafletDomElement;
-    global.getComputedStyle = win.getComputedStyle;
-    global.requestAnimationFrame = win.requestAnimationFrame;
-    global.cancelAnimationFrame = win.cancelAnimationFrame;
-
-    const leafletPath = require.resolve('../node_modules/leaflet');
-    delete require.cache[leafletPath];
-    const realLeaflet = require(leafletPath);
-
-    const realLeafletProxy = new Proxy(realLeaflet, {
-      get(target, prop) {
-        if (prop === 'map') {
-          return function (...args) {
-            const m = target.map(...args);
-            createdMaps.push(m);
-            return m;
-          };
-        }
-        if (prop === 'marker') {
-          return function (...args) {
-            const mk = target.marker(...args);
-            createdMarkers.push(mk);
-            return mk;
-          };
-        }
-        return target[prop];
+    const mockMapLibre = {
+      LngLatBounds: MockLngLatBounds,
+      NavigationControl: class {},
+      AttributionControl: class {},
+      Popup: class {
+        constructor(opts) { this.opts = opts; }
+        setHTML(html) { this.html = html; return this; }
       },
-    });
+      Marker: class {
+        constructor(opts) { this.opts = opts; }
+        setLngLat(ll) { this.lngLat = ll; return this; }
+        setPopup(popup) { this.popup = popup; return this; }
+        addTo() { createdMarkers.push(this); return this; }
+        remove() {}
+      },
+      Map: class {
+        constructor(opts) {
+          this.opts = opts;
+          this.center = [...opts.center];
+          mapInstances.push(this);
+        }
+        on(ev, fn) { if (ev === 'load') fn(); }
+        addControl() {}
+        getSource() { return null; }
+        getLayer() { return null; }
+        addSource() {}
+        addLayer() {}
+        resize() {}
+        setMaxBounds() {}
+        fitBounds() {}
+        easeTo(o) { if (o?.center) this.center = [...o.center]; }
+        jumpTo(o) { if (o?.center) this.center = [...o.center]; }
+        remove() {}
+      },
+    };
 
     const mapMod = loadTsModule(
       path.join(WEB_SRC, 'components/barathon/GuestBarathonMap.tsx'),
       {
-        leaflet: realLeafletProxy,
-        'leaflet/dist/leaflet.css': {},
+        'maplibre-gl': mockMapLibre,
+        'maplibre-gl/dist/maplibre-gl.css': {},
         'lucide-react': new Proxy({}, { get: () => () => null }),
       }
     );
@@ -2391,101 +2399,78 @@ test('[Codex C2 P1 #3] Real Leaflet engine: GPS marker focus and popup open neve
       { id: 2, name: 'Bar Sud', latitude: 43.596, longitude: 1.452, stop_order: 2, is_completed: false },
     ];
 
-    return (async () => {
-      const container = doc.createElement('div');
-      doc.body.appendChild(container);
-      const root = createRoot(container);
-      try {
-        await flush(() =>
-          root.render(
-            React.createElement(mapMod.default, {
-              stops,
-              currentStopId: 1,
-              friendsLocations,
-              localPosition,
-            })
-          )
-        );
-        // Wait past the component's initial 120ms invalidateSize() timer before measuring GPS interactions
-        await new Promise((r) => setTimeout(r, 170));
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    try {
+      await flush(() =>
+        root.render(
+          React.createElement(mapMod.default, {
+            stops,
+            currentStopId: 1,
+            friendsLocations,
+            localPosition,
+          })
+        )
+      );
+      await new Promise((r) => setTimeout(r, 30));
 
-        assert.equal(createdMaps.length, 1, 'Real Leaflet map must be initialized');
-        const map = createdMaps[0];
-        map.setView([43.610, 1.435], 16, { animate: false });
-        await new Promise((r) => setTimeout(r, 20));
-
-        const centerBeforeGpsInteraction = map.getCenter();
-        const tilesBeforeGpsInteraction = [...requestedTiles].sort();
-
-        if (interactWithGpsMarkers) {
-          const gpsMarkers = createdMarkers.filter((mk) => {
-            const cls = mk?.options?.icon?.options?.className || '';
-            return cls.includes('pubrush-self-pin') || cls.includes('pubrush-friend-pin');
-          });
-          assert.ok(gpsMarkers.length >= 2, 'Both self and friend GPS markers must be mounted on real Leaflet map');
-
-          for (const mk of gpsMarkers) {
-            if (mk._icon) {
-              mk._icon.focus();
-            }
-            mk.openPopup();
-          }
-          await new Promise((r) => setTimeout(r, 120));
+      assert.equal(mapInstances.length, 1);
+      const map = mapInstances[0];
+      const candidateTiles = [
+        'https://tiles.openfreemap.org/planet/20261122/14/8257/5982.pbf', // Toulouse
+        'https://tiles.openfreemap.org/planet/20261122/14/8300/5632.pbf', // Paris
+        'https://tiles.openfreemap.org/planet/20261122/14/14552/6451.pbf', // Tokyo
+      ];
+      const allowedTiles = candidateTiles.filter((u) => {
+        try {
+          map.opts.transformRequest(u, 'Tile');
+          return true;
+        } catch {
+          return false;
         }
+      });
 
-        const centerAfter = map.getCenter();
-        const tilesAfter = [...requestedTiles].sort();
-        return {
-          centerBefore: centerBeforeGpsInteraction,
-          centerAfter,
-          tilesBefore: tilesBeforeGpsInteraction,
-          tilesAfter,
-        };
-      } finally {
-        await flush(() => root.unmount());
-        doc.body.removeChild(container);
-      }
-    })();
+      return {
+        center: map.center,
+        sourceBounds: map.opts.style.sources.openmaptiles.bounds,
+        allowedTiles,
+        gpsMarkers: createdMarkers.filter((m) => {
+          const cls = m.opts?.element?.className || '';
+          return cls.includes('pubrush-self-pin') || cls.includes('pubrush-friend-pin');
+        }),
+      };
+    } finally {
+      await flush(() => root.unmount());
+      document.body.removeChild(container);
+    }
   }
 
   t.after(() => {
-    Object.assign(global, prevGlobals);
-    if (prevNavDescriptor) {
-      Object.defineProperty(global, 'navigator', prevNavDescriptor);
-    }
+    global.fetch = origFetch;
   });
 
-  const baseline = await runRealLeafletScenario({
-    localPosition: null,
-    friendsLocations: {},
-    interactWithGpsMarkers: false,
-  });
-
-  const withGps = await runRealLeafletScenario({
-    localPosition: { latitude: 43.593, longitude: 1.455, accuracy: 15, timestamp: Date.now() },
+  const baseline = await runMapScenario({ localPosition: null, friendsLocations: {} });
+  const withGps = await runMapScenario({
+    localPosition: { latitude: 48.8566, longitude: 2.3522, accuracy: 15, timestamp: Date.now() },
     friendsLocations: {
       88: { user_id: 88, username: 'EdgeFriend', latitude: 43.594, longitude: 1.454, receivedAt: Date.now() },
-      89: { user_id: 89, username: 'ParisFriend', latitude: 48.8566, longitude: 2.3522, receivedAt: Date.now() },
+      89: { user_id: 89, username: 'TokyoFriend', latitude: 35.6762, longitude: 139.6503, receivedAt: Date.now() },
     },
-    interactWithGpsMarkers: true,
   });
 
-  assert.ok(baseline.tilesAfter.length > 0, 'Real Leaflet must generate tile URLs for route');
-  assert.equal(
-    withGps.centerAfter.lat,
-    withGps.centerBefore.lat,
-    'Focusing or opening popups on GPS markers MUST NOT pan real Leaflet map latitude'
-  );
-  assert.equal(
-    withGps.centerAfter.lng,
-    withGps.centerBefore.lng,
-    'Focusing or opening popups on GPS markers MUST NOT pan real Leaflet map longitude'
-  );
-  assert.deepEqual(
-    withGps.tilesAfter,
-    baseline.tilesAfter,
-    'Real Leaflet tile URLs MUST be 100% identical regardless of personal/friend GPS positions, focus, or popups'
-  );
+  assert.equal(withGps.gpsMarkers.length, 3, 'Self + 2 friend GPS markers must be mounted');
+  for (const mk of withGps.gpsMarkers) {
+    assert.equal(
+      mk.popup.opts.focusAfterOpen,
+      false,
+      'GPS marker popups MUST disable focusAfterOpen so opening never scrolls/pans'
+    );
+  }
+  assert.deepEqual(withGps.center, baseline.center, 'GPS positions MUST NOT alter map center');
+  assert.deepEqual(withGps.sourceBounds, baseline.sourceBounds, 'GPS positions MUST NOT alter source bounds');
+  assert.deepEqual(withGps.allowedTiles, baseline.allowedTiles, 'Allowed tile set MUST be 100% identical with or without GPS');
+  assert.deepEqual(withGps.allowedTiles, ['https://tiles.openfreemap.org/planet/20261122/14/8257/5982.pbf']);
 });
 
 test('[Codex C2 P2 #4] REST 8s timeout stays active until full response body (res.json) is consumed', async () => {

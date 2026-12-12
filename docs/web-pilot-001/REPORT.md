@@ -71,6 +71,21 @@ Les 4 corrections validées C1/C2 (`C2-1` révocation/époque de session, `C2-2`
 - **16 tests backend ciblés** passent sur SQLite. Ils vérifient notamment le snapshot âgé de 55 s après recul d’horloge, l’écart monotone de 61 s au PONG et la conservation des champs mobiles `server_time`, `updated_at` et `age_seconds`. Le PING sans identifiant répond toujours exactement `{"type":"PONG"}`. `tsc --noEmit` passe pour le web et le mobile. Le build Next.js 16.4.2 standalone passe.
 - La CI de ce commit est suivie dans les contrôles de la [PR #6](https://github.com/Briziou-Baptiste/pubrush/pull/6/checks). La validation sur téléphones via Tailscale relève de la recette physique.
 
+## 1quinquies. Diagnostic et correctifs recette physique (`WEB-DEVICE-TEST-001-FIX`)
+
+### Axe A — Cartographie (CARTO `API KEY REQUIRED` -> OpenFreeMap Dark + MapLibre GL)
+- **Cause racine :** Les requêtes anonymes vers `basemaps.cartocdn.com` renvoient un PNG filigrané « API KEY REQUIRED » (`etag: "wm-da89c20e77c1-dark"`, `2513` octets) en **HTTP 200**. Comme le statut HTTP est `200`, Leaflet ne déclenchait jamais l'événement `tileerror` vers la bascule OSM de secours. Par ailleurs, la politique `tile.openstreetmap.org` interdit `Referrer-Policy: no-referrer` et déconseille l'usage applicatif commercial sans serveur dédié, alors que la page `/join/[code]` impose strictement `Referrer-Policy: no-referrer`.
+- **Comparaison mobile :** L'application mobile utilise `react-native-maps` (Apple Maps sur iOS / Google Maps SDK sur Android) sans URL de tuiles CARTO ni clé web CARTO.
+- **Solution retenue :** Migration de `GuestBarathonMap.tsx` vers **`maplibre-gl`** avec le style vectoriel sombre gratuit **OpenFreeMap Dark** (`https://tiles.openfreemap.org/styles/dark`) : licence open-source/ODbL autorisant l'usage commercial, zéro clé API, zéro compte/cookie, compatible `Referrer-Policy: no-referrer`, attribution `OpenFreeMap © OpenMapTiles Data from OpenStreetMap`.
+- **Confidentialité & périmètre :** `mapStyle.ts` résout la TileJSON avec `referrerPolicy: "no-referrer"` et borne chaque source vectorielle/raster (`bounds`) + `transformRequest` exclusivement aux étapes publiques (`computeRouteTileBounds`). Les popups utilisent `focusAfterOpen: false` pour ne jamais déplacer la caméra vers un marqueur GPS. Un indicateur non bloquant informe si la position GPS ou celle d'un participant se situe hors du périmètre du parcours.
+
+### Axe B — GPS et synchronisation temps réel (P2 / P3)
+- **Cause commune P2 + P3 en staging :** Deux barathons actifs (`status = 'started'`) existaient simultanément pour `tester_creator` (`id=1 STAG01` et `id=2 STAG02` créé en backup). Le mobile interrogeait `GET /barathons/my/active` (`ORDER BY started_at DESC NULLS LAST, id DESC`) et ouvrait le barathon **`2` (`STAG02`)**, tandis que l'invité web rejoignait `/join/STAG01` (barathon **`1`**). Le `POST /barathons/2/next-step` et la salle WSS `/ws/barathons/2` ne pouvaient donc pas atteindre `/ws/barathons/1`. Aucun blocage proxy, aucune erreur RBAC et aucune anomalie de calibration C4 n'ont été observés sur le salon `1` (qui recevait bien les positions GPS et les `PONG` avec `server_mono_ms`).
+- **Bug applicatif mobile corrigé (GPS avant ouverture WSS) :** Dans `ActiveBarathonScreen.tsx`, l'effet d'envoi GPS s'exécutait dès le premier fix GPS alors que la socket `/ws/barathons/{id}` était encore en `CONNECTING` (`isSousSolMode` initialisé à `false`). `sendBarathonLocation()` ignorait l'envoi sans retourner d'état, mais `lastLocationSentRef` était tout de même mis à jour, perdant la position initiale jusqu'au prochain seuil de déplacement/8 s. Désormais `sendBarathonLocation()` renvoie un booléen et `ActiveBarathonScreen.tsx` attend `barathonWsConnected === true` avant d'émettre et de mémoriser `lastLocationSentRef`.
+- **Invariant de recette staging :** Maintenir un **unique** barathon `status = 'started'` (`STAG01`, `id=1`) et laisser `STAG02` (`id=2`) en `status = 'planned'` ; nettoyer les invités factices avant retest.
+
+---
+
 ## 2. Liste des fichiers créés et modifiés sur `feature/web-pilot-001`
 
 ### Commit CI dédié
@@ -81,7 +96,8 @@ Les 4 corrections validées C1/C2 (`C2-1` révocation/époque de session, `C2-2`
 - `web/src/lib/barathon/types.ts` — Contrat API/WSS (`server_time`, `ping_id`), `MonotonicClockTracker`, `calibrateServerClockFromProbe`, `computeConservativeFriendDeadline` (borne causale RTT + dérive + rejet fail-closed sans référence fiable, TTL monotone 60 s), `getNextFriendExpiryDelayMs`, `pruneStaleFriendLocations`, `computeRouteTileBounds`, `isStepEventConsistentLocally`, plafond GPS strict `5 s` / `15 s` / `10 m`, assainissement session RGPD.
 - `web/src/lib/barathon/wsClient.ts` — Client WebSocket résilient (singleton, arrêt immédiat avant REST sur `1000`/`1008`/`1006`, single-flight recovery, préservation `CONNECTING`, `handshakeTimeoutMs`, `reconcileTimeoutMs`, heartbeat `15 s / 10 s`, sonde `PING`/`ping_id` dès `onopen` et sur reprise/discontinuité d'horloge, backoff+jitter `1 s -> 15 s`).
 - `web/src/lib/barathon/useGuestGeolocation.ts` — Hook GPS opt-in conditionné à `wsConnected`, garde générationnelle anti-callbacks tardifs, zéro persistance.
-- `web/src/components/barathon/GuestBarathonMap.tsx` — Carte Leaflet client-only strictement bornée au périmètre des étapes (`autoPanOnFocus: false`, `Popup { autoPan: false, keepInView: false }`, cercle de précision non interactif, zéro requête de tuiles guidée par le GPS personnel/amis) + support fraîcheur monotone (`monoNowMs`).
+- `web/src/lib/barathon/mapStyle.ts` — Résolution `no-referrer` du style OpenFreeMap Dark et pare-feu de tuiles (`clampStyleToRouteBounds`, `isTileUrlAllowedForRouteBounds`) bornant toutes les requêtes au périmètre public des étapes.
+- `web/src/components/barathon/GuestBarathonMap.tsx` — Carte MapLibre GL client-only (OpenFreeMap Dark, zéro clé API) strictement bornée au périmètre des étapes (`maxBounds`, `source.bounds`, `transformRequest`, `Popup { focusAfterOpen: false }`, zéro requête guidée par le GPS personnel/amis) + indicateur hors-périmètre et support fraîcheur monotone (`monoNowMs`).
 - `web/src/app/join/page.tsx` — Saisie de code d'invitation.
 - `web/src/app/join/[code]/page.tsx` — Compagnon invité live avec époque de session synchrone (`sessionEpochRef`, `revokedRef`, `roleAbortRef`), rattrapage garanti post-reconnexion (`needsCatchupReconcileRef`, `hasOpenedWsOnceRef`), timeout REST 8 s corps inclus, file d'attente pré-calibration bornée, rejet fail-closed sans référence temporelle fiable, purge immédiate à la reprise de veille et purge monotone à échéance exacte.
 - `web/next.config.ts` — `Referrer-Policy: no-referrer` et `Cache-Control: no-store` sur `/join`, `/join/:path*` et `/photo-capture`.
@@ -94,8 +110,12 @@ Les 4 corrections validées C1/C2 (`C2-1` révocation/époque de session, `C2-2`
 - `docs/web-pilot-001/private-recette-proxy.mjs` — Reverse-proxy HTTPS/WSS privé de recette (routage `/api-proxy` pour mobile REST/WSS vs `/login` web, `authorizeRecetteRequest` refusant `403` sur IP publiques, `Tailscale-Funnel-Request` et `X-Forwarded-For` non privés, masquage JWT `token=[REDACTED]` / `Bearer [REDACTED]`).
 - `docs/web-pilot-001/REPORT.md` — Présent rapport.
 
+### Correctif mobile ciblé (`WEB-DEVICE-TEST-001-FIX`)
+- `mobile/src/features/active_barathon/services/webSocket.service.ts` & `ActiveBarathonScreen.tsx` — Retour booléen de `sendBarathonLocation` et attente de `barathonWsConnected` avant mémorisation de `lastLocationSentRef` (corrige la perte du premier fix GPS pendant le handshake WSS).
+- `mobile/tests/gps-ws-handshake.test.cjs` — Tests unitaires de non-régression pour le handshake GPS/WSS.
+
 ### Périmètres explicitement préservés (0 modification)
-- `mobile/` (code, configuration `@pubrush-tester/mobile`, tests locaux dont `mobile/tests/timer-reconnect.test.cjs` intact dans le workspace principal : SHA-256 `1b72899d...c5284d3`).
+- Configuration `@pubrush-tester/mobile`, distribution EAS Preview et tests existants dont `mobile/tests/timer-reconnect.test.cjs`.
 - `pubrush-k8s/` (aucune mutation K8s ni manifeste multipod appliqué).
 - `web/Dockerfile` (`USER nextjs` UID 1001 et `standalone` intacts).
 - `/delete-account`, `/photo-capture`, `/admin`, `/login`, `/profile`, `/`.

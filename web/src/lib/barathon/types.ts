@@ -404,6 +404,20 @@ export function computeRouteTileBounds(
   };
 }
 
+export function isCoordinateWithinRouteBounds(
+  lat: number,
+  lng: number,
+  bounds: RouteBounds
+): boolean {
+  return (
+    isValidCoordinate(lat, lng) &&
+    lat >= bounds.minLat &&
+    lat <= bounds.maxLat &&
+    lng >= bounds.minLng &&
+    lng <= bounds.maxLng
+  );
+}
+
 /**
  * Haversine distance in meters between two WGS84 coordinates.
  */

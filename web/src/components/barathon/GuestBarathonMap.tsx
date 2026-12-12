@@ -1,7 +1,13 @@
 "use client";
 
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { AlertTriangle, Crosshair, List, MapPin, Navigation } from "lucide-react";
+import { AlertTriangle, Crosshair, Info, List, MapPin, Navigation } from "lucide-react";
+import type {
+  GeoJSONSource,
+  Map as MapLibreMap,
+  Marker as MapLibreMarker,
+  StyleSpecification,
+} from "maplibre-gl";
 import {
   BarathonStop,
   FriendLocation,
@@ -9,9 +15,16 @@ import {
   computeRouteTileBounds,
   formatRelativeFreshness,
   getExternalDirectionsUrl,
+  isCoordinateWithinRouteBounds,
   isValidCoordinate,
   sortStops,
 } from "@/lib/barathon/types";
+import {
+  OPENFREEMAP_ATTRIBUTION,
+  getConfiguredMapStyleUrl,
+  isTileUrlAllowedForRouteBounds,
+  loadPrivacyClampedMapStyle,
+} from "@/lib/barathon/mapStyle";
 
 export interface GuestBarathonMapProps {
   stops: BarathonStop[];
@@ -38,24 +51,45 @@ function initialsOf(username: string): string {
   return clean.slice(0, 2).toUpperCase();
 }
 
-const DARK_TILES_URL =
-  "https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png";
-const DARK_TILES_ATTR =
-  '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> &copy; <a href="https://carto.com/attributions">CARTO</a>';
+const ROUTE_SOURCE_ID = "pubrush-route-source";
+const ROUTE_LAYER_ID = "pubrush-route-line";
 
-const OSM_FALLBACK_URL = "https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png";
-const OSM_FALLBACK_ATTR =
-  '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors';
+function buildRouteGeoJson(stops: BarathonStop[]): GeoJSON.FeatureCollection {
+  if (stops.length < 2) {
+    return { type: "FeatureCollection", features: [] };
+  }
+  return {
+    type: "FeatureCollection",
+    features: [
+      {
+        type: "Feature",
+        properties: {},
+        geometry: {
+          type: "LineString",
+          coordinates: stops.map((s) => [s.longitude, s.latitude]),
+        },
+      },
+    ],
+  };
+}
+
+function clearMarkers(markers: MapLibreMarker[]): void {
+  for (const marker of markers) {
+    marker.remove();
+  }
+  markers.length = 0;
+}
 
 /**
- * Privacy-hardened Leaflet map for web barathon participants.
+ * Privacy-hardened MapLibre GL map (OpenFreeMap Dark) for web barathon participants.
  *
  * Strict GPS privacy guarantee:
- * - Map initial center, fitBounds, recenter actions, and maxBounds are computed
- *   EXCLUSIVELY from the barathon's public route stops (`computeRouteTileBounds`).
+ * - Map initial center, fitBounds, recenter actions, maxBounds, style source `bounds`,
+ *   and `transformRequest` tile firewall are computed EXCLUSIVELY from the barathon's
+ *   public route stops (`computeRouteTileBounds`).
  * - Personal GPS (`localPosition`) and friend GPS (`friendsLocations`) are rendered
- *   purely client-side as DOM markers and NEVER determine tile requests sent to
- *   CARTO or OpenStreetMap.
+ *   purely client-side as DOM markers (`Popup({ focusAfterOpen: false })`) and NEVER
+ *   determine tile requests sent to OpenFreeMap.
  */
 export default function GuestBarathonMap({
   stops,
@@ -67,17 +101,16 @@ export default function GuestBarathonMap({
   monoNowMs,
 }: GuestBarathonMapProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
-  const leafletRef = useRef<typeof import("leaflet") | null>(null);
-  const mapRef = useRef<import("leaflet").Map | null>(null);
-  const tileLayerRef = useRef<import("leaflet").TileLayer | null>(null);
-  const routeLayerRef = useRef<import("leaflet").LayerGroup | null>(null);
-  const friendsLayerRef = useRef<import("leaflet").LayerGroup | null>(null);
-  const selfLayerRef = useRef<import("leaflet").LayerGroup | null>(null);
+  const maplibreRef = useRef<typeof import("maplibre-gl") | null>(null);
+  const mapRef = useRef<MapLibreMap | null>(null);
+  const stopMarkersRef = useRef<MapLibreMarker[]>([]);
+  const friendMarkersRef = useRef<MapLibreMarker[]>([]);
+  const selfMarkersRef = useRef<MapLibreMarker[]>([]);
+  const styleLoadedRef = useRef(false);
   const hasFittedInitialBoundsRef = useRef(false);
 
   const [mapReady, setMapReady] = useState(false);
   const [mapError, setMapError] = useState<string | null>(null);
-  const [tileFallbackUsed, setTileFallbackUsed] = useState(false);
 
   const validStops = useMemo(
     () =>
@@ -89,6 +122,12 @@ export default function GuestBarathonMap({
     () => computeRouteTileBounds(validStops),
     [validStops]
   );
+
+  const routeBoundsRef = useRef(routeBounds);
+  routeBoundsRef.current = routeBounds;
+
+  const validStopsRef = useRef(validStops);
+  validStopsRef.current = validStops;
 
   const currentStop = useMemo(
     () => validStops.find((s) => s.id === currentStopId) ?? validStops[0] ?? null,
@@ -103,89 +142,144 @@ export default function GuestBarathonMap({
     [friendsLocations]
   );
 
-  // Initialize Leaflet client-side only, strictly locked to route stops bounds
+  const localOutsideRoute = useMemo(() => {
+    if (!localPosition || !routeBounds) return false;
+    return !isCoordinateWithinRouteBounds(
+      localPosition.latitude,
+      localPosition.longitude,
+      routeBounds
+    );
+  }, [localPosition, routeBounds]);
+
+  const friendsOutsideCount = useMemo(() => {
+    if (!routeBounds) return 0;
+    return friendsList.filter(
+      (f) => !isCoordinateWithinRouteBounds(f.latitude, f.longitude, routeBounds)
+    ).length;
+  }, [friendsList, routeBounds]);
+
+  // Initialize MapLibre GL client-side only, strictly locked to route stops bounds
   useEffect(() => {
-    if (typeof window === "undefined" || !containerRef.current || !routeBounds) {
+    const initialBounds = routeBoundsRef.current;
+    if (typeof window === "undefined" || !containerRef.current || !initialBounds) {
       return;
     }
 
     let cancelled = false;
-    let mapInstance: import("leaflet").Map | null = null;
+    let mapInstance: MapLibreMap | null = null;
 
     async function initMap() {
       try {
-        const L = await import("leaflet");
-        await import("leaflet/dist/leaflet.css");
-        if (cancelled || !containerRef.current || !routeBounds) return;
+        const [maplibreMod, clampedStyle] = await Promise.all([
+          import("maplibre-gl"),
+          loadPrivacyClampedMapStyle(getConfiguredMapStyleUrl(), initialBounds!),
+        ]);
+        await import("maplibre-gl/dist/maplibre-gl.css");
 
-        leafletRef.current = L;
+        const maplibre = (
+          "default" in maplibreMod && maplibreMod.default
+            ? maplibreMod.default
+            : maplibreMod
+        ) as typeof import("maplibre-gl");
 
-        const maxLatLngBounds = L.latLngBounds(
-          [routeBounds.minLat, routeBounds.minLng],
-          [routeBounds.maxLat, routeBounds.maxLng]
-        );
+        if (cancelled || !containerRef.current || !routeBoundsRef.current) return;
 
-        mapInstance = L.map(containerRef.current, {
-          center: [routeBounds.centerLat, routeBounds.centerLng],
+        maplibreRef.current = maplibre;
+        const activeBounds = routeBoundsRef.current;
+
+        mapInstance = new maplibre.Map({
+          container: containerRef.current,
+          style: clampedStyle as unknown as StyleSpecification,
+          center: [activeBounds.centerLng, activeBounds.centerLat],
           zoom: 15,
           minZoom: 12,
           maxZoom: 18,
-          maxBounds: maxLatLngBounds,
-          maxBoundsViscosity: 1.0,
-          zoomControl: true,
-          attributionControl: true,
+          maxBounds: [
+            [activeBounds.minLng, activeBounds.minLat],
+            [activeBounds.maxLng, activeBounds.maxLat],
+          ],
+          dragRotate: false,
+          pitchWithRotate: false,
+          touchPitch: false,
+          attributionControl: false,
+          transformRequest: (url, resourceType) => {
+            const boundsNow = routeBoundsRef.current;
+            if (
+              boundsNow &&
+              resourceType === "Tile" &&
+              !isTileUrlAllowedForRouteBounds(url, boundsNow)
+            ) {
+              throw new Error("Blocked tile outside route bounds");
+            }
+            return { url };
+          },
         });
 
-        let tileErrorCount = 0;
-        let switchedToOsm = false;
+        mapInstance.addControl(
+          new maplibre.NavigationControl({ showCompass: false }),
+          "top-left"
+        );
+        mapInstance.addControl(
+          new maplibre.AttributionControl({
+            compact: true,
+            customAttribution: OPENFREEMAP_ATTRIBUTION,
+          }),
+          "bottom-right"
+        );
 
-        const primaryTiles = L.tileLayer(DARK_TILES_URL, {
-          attribution: DARK_TILES_ATTR,
-          subdomains: "abcd",
-          maxZoom: 18,
-          bounds: maxLatLngBounds,
+        mapInstance.on("load", () => {
+          if (cancelled || !mapInstance) return;
+          if (!mapInstance.getSource(ROUTE_SOURCE_ID)) {
+            mapInstance.addSource(ROUTE_SOURCE_ID, {
+              type: "geojson",
+              data: buildRouteGeoJson(validStopsRef.current),
+            });
+          }
+          if (!mapInstance.getLayer(ROUTE_LAYER_ID)) {
+            mapInstance.addLayer({
+              id: ROUTE_LAYER_ID,
+              type: "line",
+              source: ROUTE_SOURCE_ID,
+              layout: {
+                "line-join": "round",
+                "line-cap": "round",
+              },
+              paint: {
+                "line-color": "#f59e0b",
+                "line-width": 3.5,
+                "line-opacity": 0.85,
+                "line-dasharray": [2, 2],
+              },
+            });
+          }
+          styleLoadedRef.current = true;
+          mapInstance.resize();
         });
 
-        primaryTiles.on("tileerror", () => {
-          tileErrorCount += 1;
-          if (!switchedToOsm && tileErrorCount >= 4 && mapInstance) {
-            switchedToOsm = true;
-            setTileFallbackUsed(true);
-            primaryTiles.remove();
-            const fallbackTiles = L.tileLayer(OSM_FALLBACK_URL, {
-              attribution: OSM_FALLBACK_ATTR,
-              subdomains: "abc",
-              maxZoom: 18,
-              bounds: maxLatLngBounds,
-            });
-            fallbackTiles.on("tileerror", () => {
-              setMapError(
-                "Les tuiles cartographiques sont indisponibles hors connexion. Utilise la vue liste."
-              );
-            });
-            fallbackTiles.addTo(mapInstance);
-            tileLayerRef.current = fallbackTiles;
+        mapInstance.on("error", (ev: { error?: { message?: string } }) => {
+          if (cancelled) return;
+          const msg = ev?.error?.message || "";
+          if (msg.includes("Blocked tile outside route bounds")) {
+            return;
+          }
+          if (!styleLoadedRef.current) {
+            setMapError(
+              "Les tuiles cartographiques sont indisponibles pour le moment. Utilise la vue liste."
+            );
           }
         });
-
-        primaryTiles.addTo(mapInstance);
-        tileLayerRef.current = primaryTiles;
-
-        routeLayerRef.current = L.layerGroup().addTo(mapInstance);
-        friendsLayerRef.current = L.layerGroup().addTo(mapInstance);
-        selfLayerRef.current = L.layerGroup().addTo(mapInstance);
 
         mapRef.current = mapInstance;
         setMapError(null);
         setMapReady(true);
 
         setTimeout(() => {
-          mapInstance?.invalidateSize();
+          mapInstance?.resize();
         }, 120);
       } catch {
         if (!cancelled) {
           setMapError(
-            "Impossible de charger la carte interactive sur cet appareil."
+            "Les tuiles cartographiques sont indisponibles hors connexion. Utilise la vue liste."
           );
         }
       }
@@ -195,14 +289,14 @@ export default function GuestBarathonMap({
 
     return () => {
       cancelled = true;
+      styleLoadedRef.current = false;
+      clearMarkers(stopMarkersRef.current);
+      clearMarkers(friendMarkersRef.current);
+      clearMarkers(selfMarkersRef.current);
       if (mapInstance) {
         mapInstance.remove();
       }
       mapRef.current = null;
-      tileLayerRef.current = null;
-      routeLayerRef.current = null;
-      friendsLayerRef.current = null;
-      selfLayerRef.current = null;
       hasFittedInitialBoundsRef.current = false;
       setMapReady(false);
     };
@@ -212,34 +306,23 @@ export default function GuestBarathonMap({
 
   // Render route polyline, numbered stop markers, and keep maxBounds aligned to stops ONLY
   useEffect(() => {
-    const L = leafletRef.current;
+    const maplibre = maplibreRef.current;
     const map = mapRef.current;
-    const layer = routeLayerRef.current;
-    if (!mapReady || !L || !map || !layer || !routeBounds) return;
+    if (!mapReady || !maplibre || !map || !routeBounds) return;
 
-    const maxLatLngBounds = L.latLngBounds(
-      [routeBounds.minLat, routeBounds.minLng],
-      [routeBounds.maxLat, routeBounds.maxLng]
-    );
-    map.setMaxBounds(maxLatLngBounds);
-    if (tileLayerRef.current?.options) {
-      tileLayerRef.current.options.bounds = maxLatLngBounds;
+    map.setMaxBounds([
+      [routeBounds.minLng, routeBounds.minLat],
+      [routeBounds.maxLng, routeBounds.maxLat],
+    ]);
+
+    if (styleLoadedRef.current) {
+      const routeSource = map.getSource(ROUTE_SOURCE_ID) as GeoJSONSource | undefined;
+      if (routeSource && typeof routeSource.setData === "function") {
+        routeSource.setData(buildRouteGeoJson(validStops));
+      }
     }
 
-    layer.clearLayers();
-
-    if (validStops.length >= 2) {
-      const latLngs: [number, number][] = validStops.map((s) => [
-        s.latitude,
-        s.longitude,
-      ]);
-      L.polyline(latLngs, {
-        color: "#f59e0b",
-        weight: 3.5,
-        opacity: 0.8,
-        dashArray: "7 6",
-      }).addTo(layer);
-    }
+    clearMarkers(stopMarkersRef.current);
 
     validStops.forEach((stop, idx) => {
       const isCurrent = stop.id === currentStopId;
@@ -255,15 +338,13 @@ export default function GuestBarathonMap({
       const size = isCurrent ? 34 : 28;
       const label = isDone ? "✓" : String(idx + 1);
 
-      const icon = L.divIcon({
-        className: "pubrush-stop-pin",
-        html: `<div style="width:${size}px;height:${size}px;border-radius:9999px;background:${bg};color:${fg};border:2.5px solid ${border};display:flex;align-items:center;justify-content:center;font-weight:800;font-size:${
-          isCurrent ? 14 : 12
-        }px;box-shadow:0 4px 14px rgba(0,0,0,0.45);">${label}</div>`,
-        iconSize: [size, size],
-        iconAnchor: [size / 2, size / 2],
-        popupAnchor: [0, -size / 2],
-      });
+      const el = document.createElement("div");
+      el.className = "pubrush-stop-pin";
+      el.style.zIndex = isCurrent ? "5" : "2";
+      el.style.cursor = "pointer";
+      el.innerHTML = `<div style="width:${size}px;height:${size}px;border-radius:9999px;background:${bg};color:${fg};border:2.5px solid ${border};display:flex;align-items:center;justify-content:center;font-weight:800;font-size:${
+        isCurrent ? 14 : 12
+      }px;box-shadow:0 4px 14px rgba(0,0,0,0.45);">${label}</div>`;
 
       const statusLabel = isDone
         ? "Étape validée"
@@ -288,51 +369,62 @@ export default function GuestBarathonMap({
         </div>
       `;
 
-      L.marker([stop.latitude, stop.longitude], {
-        icon,
-        zIndexOffset: isCurrent ? 500 : 100,
-      })
-        .bindPopup(popupHtml)
-        .addTo(layer);
+      const popup = new maplibre.Popup({
+        offset: 18,
+        focusAfterOpen: false,
+        closeButton: true,
+        closeOnClick: true,
+      }).setHTML(popupHtml);
+
+      const marker = new maplibre.Marker({ element: el, anchor: "center" })
+        .setLngLat([stop.longitude, stop.latitude])
+        .setPopup(popup)
+        .addTo(map);
+      stopMarkersRef.current.push(marker);
     });
 
     if (!hasFittedInitialBoundsRef.current && validStops.length > 0) {
       hasFittedInitialBoundsRef.current = true;
-      const bounds = L.latLngBounds(
-        validStops.map((s) => [s.latitude, s.longitude] as [number, number])
-      );
       if (validStops.length === 1) {
-        map.setView([validStops[0].latitude, validStops[0].longitude], 16);
+        map.jumpTo({
+          center: [validStops[0].longitude, validStops[0].latitude],
+          zoom: 16,
+        });
       } else {
-        map.fitBounds(bounds, { padding: [36, 36], maxZoom: 16 });
+        const bounds = validStops.reduce(
+          (acc, s) => acc.extend([s.longitude, s.latitude]),
+          new maplibre.LngLatBounds(
+            [validStops[0].longitude, validStops[0].latitude],
+            [validStops[0].longitude, validStops[0].latitude]
+          )
+        );
+        map.fitBounds(bounds, { padding: 36, maxZoom: 16, duration: 0 });
       }
     }
   }, [mapReady, validStops, currentStopId, routeBounds]);
 
-  // Reconcile GPS layers before painting, including on foreground invalidation.
+  // Reconcile GPS friend markers before painting, including on foreground invalidation.
   useLayoutEffect(() => {
-    const L = leafletRef.current;
-    const layer = friendsLayerRef.current;
-    if (!mapReady || !L || !layer) return;
+    const maplibre = maplibreRef.current;
+    const map = mapRef.current;
+    if (!mapReady || !maplibre || !map) return;
 
-    layer.clearLayers();
+    clearMarkers(friendMarkersRef.current);
 
     for (const friend of friendsList) {
       const badgeColor = friend.is_guest ? "#38bdf8" : "#f97316";
-      const icon = L.divIcon({
-        className: "pubrush-friend-pin",
-        html: `<div style="display:flex;flex-direction:column;align-items:center;">
-          <div style="width:28px;height:28px;border-radius:9999px;background:${badgeColor};color:#020617;border:2px solid #ffffff;display:flex;align-items:center;justify-content:center;font-weight:800;font-size:10px;box-shadow:0 3px 10px rgba(0,0,0,0.45);">${escapeHtml(
-            initialsOf(friend.username)
-          )}</div>
-          <div style="margin-top:2px;padding:1px 5px;border-radius:6px;background:rgba(2,6,23,0.88);color:#f8fafc;font-size:10px;font-weight:700;white-space:nowrap;border:1px solid rgba(255,255,255,0.15);">${escapeHtml(
-            friend.username
-          )}</div>
-        </div>`,
-        iconSize: [64, 46],
-        iconAnchor: [32, 14],
-        popupAnchor: [0, -14],
-      });
+      const el = document.createElement("div");
+      el.className = "pubrush-friend-pin";
+      el.style.zIndex = "7";
+      el.style.cursor = "pointer";
+      el.innerHTML = `<div style="display:flex;flex-direction:column;align-items:center;">
+        <div style="width:28px;height:28px;border-radius:9999px;background:${badgeColor};color:#020617;border:2px solid #ffffff;display:flex;align-items:center;justify-content:center;font-weight:800;font-size:10px;box-shadow:0 3px 10px rgba(0,0,0,0.45);">${escapeHtml(
+          initialsOf(friend.username)
+        )}</div>
+        <div style="margin-top:2px;padding:1px 5px;border-radius:6px;background:rgba(2,6,23,0.88);color:#f8fafc;font-size:10px;font-weight:700;white-space:nowrap;border:1px solid rgba(255,255,255,0.15);">${escapeHtml(
+          friend.username
+        )}</div>
+      </div>`;
 
       const freshness =
         friend.recordedAtMonoMs !== undefined && monoNowMs !== undefined
@@ -350,23 +442,28 @@ export default function GuestBarathonMap({
         </div>
       `;
 
-      L.marker([friend.latitude, friend.longitude], {
-        icon,
-        zIndexOffset: 700,
-        autoPanOnFocus: false,
-      })
-        .bindPopup(popupHtml, { autoPan: false, keepInView: false })
-        .addTo(layer);
+      const popup = new maplibre.Popup({
+        offset: 18,
+        focusAfterOpen: false,
+        closeButton: true,
+        closeOnClick: true,
+      }).setHTML(popupHtml);
+
+      const marker = new maplibre.Marker({ element: el, anchor: "center" })
+        .setLngLat([friend.longitude, friend.latitude])
+        .setPopup(popup)
+        .addTo(map);
+      friendMarkersRef.current.push(marker);
     }
   }, [mapReady, friendsList, nowMs, monoNowMs]);
 
   // Render local opt-in user GPS marker purely client-side (RAM only; never moves viewport)
   useLayoutEffect(() => {
-    const L = leafletRef.current;
-    const layer = selfLayerRef.current;
-    if (!mapReady || !L || !layer) return;
+    const maplibre = maplibreRef.current;
+    const map = mapRef.current;
+    if (!mapReady || !maplibre || !map) return;
 
-    layer.clearLayers();
+    clearMarkers(selfMarkersRef.current);
 
     if (
       !localPosition ||
@@ -375,58 +472,59 @@ export default function GuestBarathonMap({
       return;
     }
 
-    if (localPosition.accuracy && localPosition.accuracy <= 250) {
-      L.circle([localPosition.latitude, localPosition.longitude], {
-        radius: localPosition.accuracy,
-        color: "#10b981",
-        fillColor: "#10b981",
-        fillOpacity: 0.14,
-        weight: 1,
-        interactive: false,
-      }).addTo(layer);
-    }
+    const el = document.createElement("div");
+    el.className = "pubrush-self-pin";
+    el.style.zIndex = "9";
+    el.style.cursor = "pointer";
+    el.innerHTML = `<div style="width:18px;height:18px;border-radius:9999px;background:#10b981;border:3px solid #ffffff;box-shadow:0 0 0 4px rgba(16,185,129,0.35),0 2px 8px rgba(0,0,0,0.4);"></div>`;
 
-    const selfIcon = L.divIcon({
-      className: "pubrush-self-pin",
-      html: `<div style="width:18px;height:18px;border-radius:9999px;background:#10b981;border:3px solid #ffffff;box-shadow:0 0 0 4px rgba(16,185,129,0.35),0 2px 8px rgba(0,0,0,0.4);"></div>`,
-      iconSize: [18, 18],
-      iconAnchor: [9, 9],
-    });
+    const popup = new maplibre.Popup({
+      offset: 14,
+      focusAfterOpen: false,
+      closeButton: true,
+      closeOnClick: true,
+    }).setHTML(
+      `<div style="font-family:system-ui,-apple-system,sans-serif;color:#0f172a;font-size:12px;font-weight:700;">Ta position (affichage local uniquement)</div>`
+    );
 
-    L.marker([localPosition.latitude, localPosition.longitude], {
-      icon: selfIcon,
-      zIndexOffset: 900,
-      autoPanOnFocus: false,
-    })
-      .bindPopup(
-        `<div style="font-family:system-ui,-apple-system,sans-serif;color:#0f172a;font-size:12px;font-weight:700;">Ta position (affichage local uniquement)</div>`,
-        { autoPan: false, keepInView: false }
-      )
-      .addTo(layer);
+    const marker = new maplibre.Marker({ element: el, anchor: "center" })
+      .setLngLat([localPosition.longitude, localPosition.latitude])
+      .setPopup(popup)
+      .addTo(map);
+    selfMarkersRef.current.push(marker);
   }, [mapReady, localPosition]);
 
   // Recenter strictly on route stops ONLY (never uses personal or friend GPS)
   const handleRecenterRoute = () => {
-    const L = leafletRef.current;
+    const maplibre = maplibreRef.current;
     const map = mapRef.current;
-    if (!L || !map || validStops.length === 0) return;
+    if (!maplibre || !map || validStops.length === 0) return;
 
     if (validStops.length === 1) {
-      map.setView([validStops[0].latitude, validStops[0].longitude], 16);
+      map.easeTo({
+        center: [validStops[0].longitude, validStops[0].latitude],
+        zoom: 16,
+      });
       return;
     }
-    const stopPoints: [number, number][] = validStops.map((s) => [
-      s.latitude,
-      s.longitude,
-    ]);
-    map.fitBounds(L.latLngBounds(stopPoints), { padding: [36, 36], maxZoom: 16 });
+    const bounds = validStops.reduce(
+      (acc, s) => acc.extend([s.longitude, s.latitude]),
+      new maplibre.LngLatBounds(
+        [validStops[0].longitude, validStops[0].latitude],
+        [validStops[0].longitude, validStops[0].latitude]
+      )
+    );
+    map.fitBounds(bounds, { padding: 36, maxZoom: 16 });
   };
 
   // Focus on current barathon stop ONLY (public stop coordinates, never personal GPS)
   const handleCenterOnCurrentStop = () => {
     const map = mapRef.current;
     if (!map || !currentStop) return;
-    map.setView([currentStop.latitude, currentStop.longitude], 16);
+    map.easeTo({
+      center: [currentStop.longitude, currentStop.latitude],
+      zoom: 16,
+    });
   };
 
   if (validStops.length === 0) {
@@ -489,7 +587,24 @@ export default function GuestBarathonMap({
         </div>
       </div>
 
-      {/* Map error / tile fallback notice */}
+      {/* Out-of-bounds GPS privacy indicator (client-side only, never alters tile bounds) */}
+      {(localOutsideRoute || friendsOutsideCount > 0) && (
+        <div
+          role="status"
+          className="px-4 py-2 bg-sky-500/10 border-b border-sky-500/20 flex items-center gap-2 text-[11px] text-sky-200"
+        >
+          <Info className="w-3.5 h-3.5 text-sky-400 shrink-0" aria-hidden="true" />
+          <span>
+            {localOutsideRoute && friendsOutsideCount > 0
+              ? "Ta position et des participants sont hors du périmètre du parcours (voir « Amis localisés » ci-dessous)."
+              : localOutsideRoute
+              ? "Ta position est active mais située hors du périmètre du parcours (carte verrouillée sur les étapes pour protéger ta vie privée)."
+              : `${friendsOutsideCount} participant${friendsOutsideCount > 1 ? "s sont" : " est"} situé${friendsOutsideCount > 1 ? "s" : ""} hors du périmètre du parcours (voir « Amis localisés » ci-dessous).`}
+          </span>
+        </div>
+      )}
+
+      {/* Map error / fallback notice */}
       {mapError && (
         <div className="px-4 py-3 bg-amber-500/10 border-b border-amber-500/20 flex flex-wrap items-center justify-between gap-2 text-xs text-amber-200">
           <div className="flex items-center gap-2">
@@ -509,7 +624,7 @@ export default function GuestBarathonMap({
         </div>
       )}
 
-      {/* Leaflet container */}
+      {/* MapLibre container */}
       <div className="relative h-[340px] sm:h-[400px] w-full bg-slate-950">
         {!mapReady && !mapError && (
           <div className="absolute inset-0 flex items-center justify-center text-xs text-slate-400 z-10">
@@ -544,9 +659,6 @@ export default function GuestBarathonMap({
             Invité web
           </span>
         </div>
-        {tileFallbackUsed && (
-          <span className="text-[10px] text-slate-500">Tuiles OSM de secours</span>
-        )}
       </div>
     </div>
   );

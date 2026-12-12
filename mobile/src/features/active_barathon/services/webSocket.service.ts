@@ -215,7 +215,7 @@ export function disconnectBarathonSocket() {
   barathonRetryCount = 0;
 }
 
-export function sendBarathonLocation(latitude: number, longitude: number) {
+export function sendBarathonLocation(latitude: number, longitude: number): boolean {
   if (activeBarathonSocket && activeBarathonSocket.readyState === WebSocket.OPEN) {
     try {
       activeBarathonSocket.send(
@@ -225,8 +225,10 @@ export function sendBarathonLocation(latitude: number, longitude: number) {
           longitude,
         })
       );
+      return true;
     } catch (e) {
       console.error('[WS][BARATHON] Error sending location:', e);
     }
   }
+  return false;
 }

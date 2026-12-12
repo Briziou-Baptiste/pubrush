@@ -67,6 +67,7 @@ export default function ActiveBarathonScreen() {
   const [photoModalVisible, setPhotoModalVisible] = useState(false);
   const [friendLocations, setFriendLocations] = useState<Record<number, ParticipantLocation>>({});
   const [isSousSolMode, setIsSousSolMode] = useState(false);
+  const [barathonWsConnected, setBarathonWsConnected] = useState(false);
   const [pendingOfflineCount, setPendingOfflineCount] = useState(0);
   const [currentUserId, setCurrentUserId] = useState<number | undefined>(undefined);
   const lastLocationSentRef = useRef<{ lat: number; lng: number; time: number } | null>(null);
@@ -211,6 +212,7 @@ export default function ActiveBarathonScreen() {
         barathonId: currentBarathon.id,
         onOpen: () => {
           console.log('[WS][BARATHON] Connected to barathon room:', currentBarathon.id);
+          setBarathonWsConnected(true);
           setIsSousSolMode(false);
           void flushOfflineActionsQueue();
 
@@ -260,6 +262,8 @@ export default function ActiveBarathonScreen() {
         },
         onClose: () => {
           console.log('[WS][BARATHON] Closed barathon room:', currentBarathon.id);
+          setBarathonWsConnected(false);
+          lastLocationSentRef.current = null;
           setIsSousSolMode(true);
         },
         onMessage: (message: WSMessage) => {
@@ -409,6 +413,8 @@ export default function ActiveBarathonScreen() {
 
     return () => {
       isMounted = false;
+      setBarathonWsConnected(false);
+      lastLocationSentRef.current = null;
       disconnectBarathonSocket();
     };
   }, [barathon?.id, barathon?.name]);
@@ -416,7 +422,7 @@ export default function ActiveBarathonScreen() {
   // Broadcast own GPS location over WebSocket (throttled to preserve battery and bandwidth)
   useEffect(() => {
     const loc = tracking.state.currentLocation;
-    if (!loc || !barathon?.id || isSousSolMode) return;
+    if (!loc || !barathon?.id || isSousSolMode || !barathonWsConnected) return;
 
     const now = Date.now();
     const lastSent = lastLocationSentRef.current;
@@ -426,11 +432,13 @@ export default function ActiveBarathonScreen() {
       Math.abs(loc.latitude - lastSent.lat) > 0.0001 ||
       Math.abs(loc.longitude - lastSent.lng) > 0.0001
     ) {
-      sendBarathonLocation(loc.latitude, loc.longitude);
-      console.log('[GPS] Location beacon transmitted to barathon room');
-      lastLocationSentRef.current = { lat: loc.latitude, lng: loc.longitude, time: now };
+      const sent = sendBarathonLocation(loc.latitude, loc.longitude);
+      if (sent) {
+        console.log('[GPS] Location beacon transmitted to barathon room');
+        lastLocationSentRef.current = { lat: loc.latitude, lng: loc.longitude, time: now };
+      }
     }
-  }, [tracking.state.currentLocation, barathon?.id, isSousSolMode]);
+  }, [tracking.state.currentLocation, barathon?.id, isSousSolMode, barathonWsConnected]);
 
   // Quiet fallback check every 30 seconds in case WebSocket dropped
   useEffect(() => {
