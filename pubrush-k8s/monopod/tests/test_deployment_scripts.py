@@ -376,13 +376,330 @@ class DeploymentScripts(unittest.TestCase):
 
     def test_ci_only_expected_events_and_jobs(self):
         workflow = yaml.safe_load((ROOT / ".github/workflows/deploy.yml").read_text())
-        self.assertEqual(workflow["on"], {"pull_request": {"branches": ["main"]}, "push": {"branches": ["main"]}})
-        self.assertEqual(set(workflow["jobs"]), {"run-backend-tests", "run-mobile-typecheck", "run-web-typecheck", "deploy-mobile-test"})
+        self.assertEqual(set(workflow["on"]), {"pull_request", "push", "workflow_dispatch"})
+        self.assertEqual(workflow["on"]["pull_request"], {"branches": ["main"]})
+        self.assertEqual(workflow["on"]["push"], {"branches": ["main"]})
+        dispatch_inputs = workflow["on"]["workflow_dispatch"]["inputs"]
+        self.assertEqual(set(dispatch_inputs), {"publish_mobile_preview"})
+        self.assertEqual(dispatch_inputs["publish_mobile_preview"]["type"], "boolean")
+        self.assertIs(dispatch_inputs["publish_mobile_preview"]["default"], False)
+        self.assertEqual(
+            set(workflow["jobs"]),
+            {
+                "detect-mobile-changes",
+                "run-backend-tests",
+                "run-mobile-typecheck",
+                "run-web-typecheck",
+                "deploy-mobile-test",
+            },
+        )
         self.assertEqual(workflow["permissions"], {"contents": "read"})
-        # deploy-mobile-test must only run on push to main and after all 3 validations
+        # detect-mobile-changes must perform a full checkout so merge/multi-commit diffs resolve
+        detect_job = workflow["jobs"]["detect-mobile-changes"]
+        checkout_steps = [s for s in detect_job["steps"] if s.get("uses") == "actions/checkout@v4"]
+        self.assertEqual(len(checkout_steps), 1)
+        self.assertEqual(checkout_steps[0].get("with", {}).get("fetch-depth"), 0)
+        self.assertTrue(
+            any("python3 .github/scripts/check_mobile_deploy.py" in s.get("run", "") for s in detect_job["steps"])
+        )
+        # deploy-mobile-test must only run on main for eligible push/manual triggers after all validations
         mobile_job = workflow["jobs"]["deploy-mobile-test"]
-        self.assertEqual(set(mobile_job["needs"]), {"run-backend-tests", "run-mobile-typecheck", "run-web-typecheck"})
-        self.assertEqual(mobile_job["if"], "github.event_name == 'push' && github.ref == 'refs/heads/main'")
+        self.assertEqual(
+            set(mobile_job["needs"]),
+            {"detect-mobile-changes", "run-backend-tests", "run-mobile-typecheck", "run-web-typecheck"},
+        )
+        self.assertEqual(
+            mobile_job["if"],
+            "(github.event_name == 'push' || github.event_name == 'workflow_dispatch') && "
+            "github.ref == 'refs/heads/main' && "
+            "needs.detect-mobile-changes.outputs.should_deploy_mobile == 'true'",
+        )
+
+    def test_ci_python_version_aligned_with_production_dockerfile(self):
+        workflow = yaml.safe_load((ROOT / ".github/workflows/deploy.yml").read_text())
+        dockerfile = (ROOT / "backend/Dockerfile").read_text()
+        docker_versions = set(re.findall(r"^FROM\s+python:(\d+\.\d+)-slim", dockerfile, flags=re.MULTILINE))
+        self.assertEqual(docker_versions, {"3.11"})
+        setup_python_steps = [
+            s for s in workflow["jobs"]["run-backend-tests"]["steps"] if s.get("uses") == "actions/setup-python@v5"
+        ]
+        self.assertEqual(len(setup_python_steps), 1)
+        self.assertEqual(setup_python_steps[0]["with"]["python-version"], "3.11")
+
+    def test_ci_preserves_expo_preview_configuration_invariants(self):
+        workflow = yaml.safe_load((ROOT / ".github/workflows/deploy.yml").read_text())
+        mobile_job = workflow["jobs"]["deploy-mobile-test"]
+        expo_steps = [s for s in mobile_job["steps"] if s.get("uses") == "expo/expo-github-action@v8"]
+        self.assertEqual(len(expo_steps), 1)
+        self.assertEqual(expo_steps[0]["with"]["token"], "${{ secrets.EXPO_TOKEN }}")
+        publish_steps = [s for s in mobile_job["steps"] if "eas update" in s.get("run", "")]
+        self.assertEqual(len(publish_steps), 1)
+        self.assertEqual(publish_steps[0]["env"]["EXPO_PUBLIC_API_URL"], "https://api.pubrush.com")
+        self.assertEqual(publish_steps[0]["env"]["EXPO_PUBLIC_WEB_URL"], "https://pubrush.com/photo-capture")
+        self.assertIn("--branch preview --environment preview", publish_steps[0]["run"])
+        self.assertIn("--platform ios --non-interactive", publish_steps[0]["run"])
+        self.assertIn("--platform android --non-interactive", publish_steps[0]["run"])
+        self.assertTrue(
+            any("eas branch:view preview --non-interactive" in s.get("run", "") for s in mobile_job["steps"])
+        )
+        app_json = json.loads((ROOT / "mobile/app.json").read_text())
+        eas_json = json.loads((ROOT / "mobile/eas.json").read_text())
+        self.assertEqual(app_json["expo"]["owner"], "pubrush-tester")
+        self.assertEqual(app_json["expo"]["extra"]["eas"]["projectId"], "dd7be54d-4672-4fed-b273-1d72d0fc2d15")
+        self.assertEqual(app_json["expo"]["runtimeVersion"], {"policy": "appVersion"})
+        self.assertEqual(eas_json["build"]["preview"]["channel"], "preview")
+
+    def test_ci_mobile_delivery_path_classification(self):
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location(
+            "check_mobile_deploy", ROOT / ".github/scripts/check_mobile_deploy.py"
+        )
+        module = importlib.util.module_from_spec(spec)
+        assert spec.loader is not None
+        sys.modules["check_mobile_deploy"] = module
+        spec.loader.exec_module(module)
+
+        should_trigger = [
+            "mobile/src/app/index.tsx",
+            "mobile/app.json",
+            "mobile/eas.json",
+            "mobile/package.json",
+            "mobile/package-lock.json",
+            "mobile/assets/images/icon.png",
+            "mobile/tsconfig.json",
+            "mobile/metro.config.js",
+            "./mobile/src/utils/timer.ts",
+        ]
+        should_not_trigger = [
+            "docs/CURRENT_STATE.md",
+            "README.md",
+            "AGENTS.md",
+            "GEMINI.md",
+            "backend/app/main.py",
+            "backend/Dockerfile",
+            "web/src/app/page.tsx",
+            "web/package.json",
+            "pubrush-k8s/backend-deployment.yaml",
+            "pubrush-k8s/monopod/tests/test_deployment_scripts.py",
+            ".github/workflows/deploy.yml",
+            ".github/scripts/check_mobile_deploy.py",
+            "mobile/README.md",
+            "mobile/docs/notes.md",
+            "mobile/tests/timer-reconnect.test.cjs",
+            "mobile/eslint.config.js",
+            "mobile/.gitignore",
+            "mobile/.vscode/settings.json",
+        ]
+        for path in should_trigger:
+            self.assertTrue(module.is_mobile_runtime_path(path), f"Expected mobile trigger for {path}")
+        for path in should_not_trigger:
+            self.assertFalse(module.is_mobile_runtime_path(path), f"Expected NO mobile trigger for {path}")
+
+    def test_ci_mobile_delivery_trigger_matrix_with_git_scenarios(self):
+        import importlib.util
+
+        script_path = ROOT / ".github/scripts/check_mobile_deploy.py"
+        spec = importlib.util.spec_from_file_location("check_mobile_deploy", script_path)
+        module = importlib.util.module_from_spec(spec)
+        assert spec.loader is not None
+        sys.modules["check_mobile_deploy"] = module
+        spec.loader.exec_module(module)
+
+        def git(repo: Path, *args: str) -> str:
+            proc = subprocess.run(
+                ["git", "-C", str(repo), *args],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            return proc.stdout.strip()
+
+        def commit_files(repo: Path, files, message: str) -> str:
+            for rel, content in files.items():
+                target = repo / rel
+                if content is None:
+                    target.unlink()
+                else:
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    target.write_text(content)
+            git(repo, "add", "-A")
+            git(repo, "commit", "--allow-empty", "-m", message)
+            return git(repo, "rev-parse", "HEAD")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            repo.mkdir()
+            git(repo, "init", "-b", "main")
+            git(repo, "config", "user.email", "ci-test@pubrush.local")
+            git(repo, "config", "user.name", "CI Test")
+
+            base = commit_files(
+                repo,
+                {
+                    "README.md": "init\n",
+                    "backend/app/main.py": "print('v1')\n",
+                    "web/src/app/page.tsx": "export default function Page() { return null; }\n",
+                    "mobile/src/App.tsx": "export const v = 1;\n",
+                    ".github/workflows/deploy.yml": "name: ci\n",
+                },
+                "chore: initial commit",
+            )
+
+            # 1. Docs-only push on main -> NO deploy
+            c_docs = commit_files(repo, {"docs/CURRENT_STATE.md": "updated\n"}, "docs: update state")
+            res = module.evaluate_delivery(
+                event_name="push", ref="refs/heads/main", before_sha=base, after_sha=c_docs, repo_dir=repo
+            )
+            self.assertFalse(res.should_deploy_mobile)
+            self.assertEqual(res.decision, "no_mobile_runtime_changes")
+
+            # 2. Backend + web push on main -> NO deploy
+            c_be_web = commit_files(
+                repo,
+                {"backend/app/main.py": "print('v2')\n", "web/src/app/page.tsx": "export const x = 2;\n"},
+                "feat: backend and web change",
+            )
+            res = module.evaluate_delivery(
+                event_name="push", ref="refs/heads/main", before_sha=c_docs, after_sha=c_be_web, repo_dir=repo
+            )
+            self.assertFalse(res.should_deploy_mobile)
+
+            # 3. Workflow-only push on main -> NO deploy
+            c_ci = commit_files(repo, {".github/workflows/deploy.yml": "name: ci v2\n"}, "ci: update workflow")
+            res = module.evaluate_delivery(
+                event_name="push", ref="refs/heads/main", before_sha=c_be_web, after_sha=c_ci, repo_dir=repo
+            )
+            self.assertFalse(res.should_deploy_mobile)
+
+            # 4. Mobile tests/docs-only push on main -> NO deploy
+            c_mob_meta = commit_files(
+                repo,
+                {"mobile/README.md": "doc\n", "mobile/tests/unit.test.cjs": "test\n"},
+                "test(mobile): add unit test and readme",
+            )
+            res = module.evaluate_delivery(
+                event_name="push", ref="refs/heads/main", before_sha=c_ci, after_sha=c_mob_meta, repo_dir=repo
+            )
+            self.assertFalse(res.should_deploy_mobile)
+
+            # 5. Direct mobile code push on main -> DEPLOY
+            c_mob = commit_files(repo, {"mobile/src/App.tsx": "export const v = 2;\n"}, "fix(mobile): update app")
+            res = module.evaluate_delivery(
+                event_name="push", ref="refs/heads/main", before_sha=c_mob_meta, after_sha=c_mob, repo_dir=repo
+            )
+            self.assertTrue(res.should_deploy_mobile)
+            self.assertEqual(res.matched_paths, ("mobile/src/App.tsx",))
+
+            # 6. Merge commit (--no-ff) where mobile change is in earlier branch commit and tip is docs -> DEPLOY
+            git(repo, "checkout", "-b", "feat/mixed-merge")
+            commit_files(repo, {"mobile/app.json": '{"version":"1.0.1"}\n'}, "feat(mobile): bump config")
+            commit_files(repo, {"docs/RELEASE.md": "notes\n"}, "docs: add release notes")
+            git(repo, "checkout", "main")
+            git(repo, "merge", "--no-ff", "feat/mixed-merge", "-m", "Merge feat/mixed-merge")
+            c_merge = git(repo, "rev-parse", "HEAD")
+            res = module.evaluate_delivery(
+                event_name="push", ref="refs/heads/main", before_sha=c_mob, after_sha=c_merge, repo_dir=repo
+            )
+            self.assertTrue(res.should_deploy_mobile)
+            self.assertEqual(res.matched_paths, ("mobile/app.json",))
+
+            # 7. Multi-commit push spanning mobile + backend + docs -> DEPLOY
+            commit_files(repo, {"mobile/assets/icon.png": "png\n"}, "feat(mobile): icon")
+            commit_files(repo, {"backend/app/main.py": "print('v3')\n"}, "fix(backend): tweak")
+            c_multi_end = commit_files(repo, {"README.md": "v3\n"}, "docs: readme")
+            res = module.evaluate_delivery(
+                event_name="push", ref="refs/heads/main", before_sha=c_merge, after_sha=c_multi_end, repo_dir=repo
+            )
+            self.assertTrue(res.should_deploy_mobile)
+            self.assertEqual(res.matched_paths, ("mobile/assets/icon.png",))
+
+            # 8. Branch modifies then reverts mobile file so net diff has no mobile change -> NO deploy
+            git(repo, "checkout", "-b", "feat/self-reverted-mobile")
+            commit_files(repo, {"mobile/src/App.tsx": "export const v = 99;\n"}, "wip: mobile")
+            commit_files(repo, {"mobile/src/App.tsx": "export const v = 2;\n"}, "revert wip mobile")
+            commit_files(repo, {"docs/NOTES.md": "only doc remains\n"}, "docs: keep doc")
+            git(repo, "checkout", "main")
+            git(repo, "merge", "--no-ff", "feat/self-reverted-mobile", "-m", "Merge self-reverted")
+            c_self_rev = git(repo, "rev-parse", "HEAD")
+            res = module.evaluate_delivery(
+                event_name="push", ref="refs/heads/main", before_sha=c_multi_end, after_sha=c_self_rev, repo_dir=repo
+            )
+            self.assertFalse(res.should_deploy_mobile)
+
+            # 9. Empty commit -> NO deploy
+            c_empty = commit_files(repo, {}, "chore: empty commit")
+            res = module.evaluate_delivery(
+                event_name="push", ref="refs/heads/main", before_sha=c_self_rev, after_sha=c_empty, repo_dir=repo
+            )
+            self.assertFalse(res.should_deploy_mobile)
+
+            # 10. pull_request event with mobile changes -> NO deploy
+            res = module.evaluate_delivery(
+                event_name="pull_request", ref="refs/pull/42/merge", before_sha=c_mob_meta, after_sha=c_mob, repo_dir=repo
+            )
+            self.assertFalse(res.should_deploy_mobile)
+
+            # 11. push to non-main branch with mobile changes -> NO deploy
+            res = module.evaluate_delivery(
+                event_name="push", ref="refs/heads/feat/mobile", before_sha=c_mob_meta, after_sha=c_mob, repo_dir=repo
+            )
+            self.assertFalse(res.should_deploy_mobile)
+
+            # 12. workflow_dispatch matrix
+            res = module.evaluate_delivery(
+                event_name="workflow_dispatch", ref="refs/heads/main", manual_publish="true", repo_dir=repo
+            )
+            self.assertTrue(res.should_deploy_mobile)
+            self.assertEqual(res.decision, "manual_dispatch_main")
+
+            res = module.evaluate_delivery(
+                event_name="workflow_dispatch", ref="refs/heads/main", manual_publish="false", repo_dir=repo
+            )
+            self.assertFalse(res.should_deploy_mobile)
+            self.assertEqual(res.decision, "manual_dispatch_not_requested")
+
+            res = module.evaluate_delivery(
+                event_name="workflow_dispatch", ref="refs/heads/feature/web-pilot-001", manual_publish="true", repo_dir=repo
+            )
+            self.assertFalse(res.should_deploy_mobile)
+            self.assertEqual(res.decision, "ref_not_main")
+
+            # 13. Fail-closed on zero/missing/unresolvable before_sha
+            res = module.evaluate_delivery(
+                event_name="push", ref="refs/heads/main", before_sha="0" * 40, after_sha=c_mob, repo_dir=repo
+            )
+            self.assertFalse(res.should_deploy_mobile)
+            self.assertEqual(res.decision, "missing_or_zero_before_sha")
+
+            res = module.evaluate_delivery(
+                event_name="push", ref="refs/heads/main", before_sha="deadbeef" * 5, after_sha=c_mob, repo_dir=repo
+            )
+            self.assertFalse(res.should_deploy_mobile)
+            self.assertEqual(res.decision, "unresolvable_commit_range")
+
+            # 14. CLI writes GITHUB_OUTPUT accurately
+            out_file = Path(tmp) / "github_output.txt"
+            env = os.environ.copy()
+            env.update({
+                "EVENT_NAME": "push",
+                "REF": "refs/heads/main",
+                "BEFORE_SHA": c_mob_meta,
+                "AFTER_SHA": c_mob,
+                "MANUAL_PUBLISH": "",
+                "GITHUB_OUTPUT": str(out_file),
+            })
+            proc = subprocess.run(
+                [sys.executable, str(script_path)],
+                cwd=repo,
+                env=env,
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            self.assertIn("should_deploy_mobile=true", out_file.read_text())
+            self.assertIn("decision=mobile_runtime_changes_detected", out_file.read_text())
+            self.assertIn("mobile/src/App.tsx", proc.stdout)
 
     def test_ci_all_workflows_are_validation_only(self):
         workflows = list((ROOT / ".github/workflows").glob("*.y*ml"))
