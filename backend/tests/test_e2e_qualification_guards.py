@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import ast
 import importlib.util
-import io
+import os
 import json
 import py_compile
 import socket
@@ -13,6 +13,7 @@ import threading
 import traceback
 import urllib.error
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 
@@ -38,7 +39,10 @@ def load_e2e_module():
 
 
 @pytest.fixture
-def e2e_mod():
+def e2e_mod(monkeypatch):
+    for key in list(os.environ):
+        if key.startswith(("PG", "PUBRUSH_E2E_")) or key == "DATABASE_URL":
+            monkeypatch.delenv(key)
     mod = load_e2e_module()
     mod.clear_tracked_secrets()
     yield mod
@@ -65,14 +69,29 @@ class _LoopbackWsServer:
     def __init__(self, handler):
         self.handler = handler
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        self.sock.bind(("127.0.0.1", 0))
-        self.sock.listen(1)
-        self.port = self.sock.getsockname()[1]
+        self.patch = pytest.MonkeyPatch()
+        self.pair = None
+        try:
+            self.sock.bind(("127.0.0.1", 0))
+        except PermissionError:
+            # Offline runners may prohibit listen(). Keep real bidirectional
+            # sockets and the exact same HTTP/frame handler and assertions.
+            self.sock.close()
+            self.pair, client = socket.socketpair()
+            self.port = 18445
+            def connect(target, timeout):
+                assert target == ("127.0.0.1", self.port)
+                client.settimeout(timeout)
+                return client
+            self.patch.setattr(socket, "create_connection", connect)
+        else:
+            self.sock.listen(1)
+            self.port = self.sock.getsockname()[1]
         self._thread = threading.Thread(target=self._serve, daemon=True)
         self._thread.start()
 
     def _serve(self):
-        conn, _ = self.sock.accept()
+        conn = self.pair or self.sock.accept()[0]
         try:
             conn.settimeout(3.0)
             req_buf = b""
@@ -94,6 +113,7 @@ class _LoopbackWsServer:
         except Exception:
             pass
         self._thread.join(timeout=1.0)
+        self.patch.undo()
 
 
 def test_python39_syntax_and_import_compatibility(e2e_mod):
@@ -158,26 +178,18 @@ def test_python39_syntax_and_import_compatibility(e2e_mod):
     ],
 )
 def test_validate_targets_rejects_production_and_non_loopback_web_urls(e2e_mod, bad_web):
-    valid_dsn = "postgresql://qualif:Pass123@127.0.0.1:15434/pubrush_qualif"
-    with pytest.raises((ValueError, RuntimeError)) as exc_info:
-        e2e_mod.validate_targets(base_web=bad_web, db_dsn=valid_dsn)
+    with pytest.raises(ValueError) as exc_info:
+        e2e_mod._check_origin(bad_web)
     assert "EmbeddedSecret" not in str(exc_info.value)
 
 
-@pytest.mark.parametrize(
-    "good_web",
-    [
-        "http://127.0.0.1:18445",
-        "http://localhost:3000",
-        "https://[::1]:18443",
-    ],
-)
-def test_validate_targets_accepts_loopback_web_urls(e2e_mod, good_web):
-    res = e2e_mod.validate_targets(
-        base_web=good_web,
-        db_dsn="postgresql://qualif:Pass123@127.0.0.1:15434/pubrush_qualif",
-    )
-    assert res["web_host"] in {"127.0.0.1", "localhost", "::1"}
+@pytest.mark.parametrize("override", [
+    "http://127.0.0.1:18445", "http://localhost:3000", "https://[::1]:18443",
+])
+def test_even_loopback_overrides_are_forbidden(e2e_mod, monkeypatch, override):
+    monkeypatch.setenv("PUBRUSH_E2E_BASE_WEB", override)
+    with pytest.raises(RuntimeError, match="External"):
+        e2e_mod.validate_targets()
 
 
 @pytest.mark.parametrize(
@@ -202,78 +214,41 @@ def test_validate_targets_accepts_loopback_web_urls(e2e_mod, good_web):
     ],
 )
 def test_validate_targets_rejects_remote_or_non_disposable_db_dsns_and_redacts_secret(e2e_mod, bad_dsn):
-    with pytest.raises((ValueError, RuntimeError)) as exc_info:
-        e2e_mod.validate_targets(base_web="http://127.0.0.1:18445", db_dsn=bad_dsn)
-    assert "ProdSecret99" not in str(exc_info.value)
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setenv("PUBRUSH_E2E_DB_DSN", bad_dsn)
+        with pytest.raises(RuntimeError, match="External") as exc_info:
+            e2e_mod.validate_targets()
+        assert "ProdSecret99" not in str(exc_info.value)
 
 
-@pytest.mark.parametrize(
-    ("raw_dsn", "expected_scheme", "expected_db"),
-    [
-        (
-            "postgresql://u:Pass123@127.0.0.1:15434/pubrush_qualif",
-            "postgresql://",
-            "pubrush_qualif",
-        ),
-        (
-            "postgresql+psycopg://u:Pass123@localhost:15432/pubrush_photo_staging",
-            "postgresql://",
-            "pubrush_photo_staging",
-        ),
-        (
-            "postgresql://u:Pass123@[::1]:5432/e2e_sandbox",
-            "postgresql://",
-            "e2e_sandbox",
-        ),
-        (
-            "postgresql+psycopg://u:Pass123@127.0.0.1:5432/CI_TEST_DB",
-            "postgresql://",
-            "CI_TEST_DB",
-        ),
-    ],
-)
-def test_validate_targets_normalizes_disposable_dsns(e2e_mod, raw_dsn, expected_scheme, expected_db):
-    res = e2e_mod.validate_targets(base_web="http://127.0.0.1:18445", db_dsn=raw_dsn)
-    assert str(res["db_dsn"]).startswith(expected_scheme)
-    assert res["db_name"] == expected_db
+@pytest.mark.parametrize("key, value", [
+    ("PUBRUSH_E2E_DB_DSN", "postgresql://u:Pass123@127.0.0.1:15434/pubrush_qualif"),
+    ("PUBRUSH_E2E_DB_DSN", "postgresql+psycopg://u:Pass123@localhost:15432/pubrush_photo_staging"),
+    ("PUBRUSH_E2E_DB_DSN", "postgresql://u:Pass123@[::1]:5432/e2e_sandbox"),
+    ("PUBRUSH_E2E_DB_DSN", "postgresql+psycopg://u:Pass123@127.0.0.1:5432/CI_TEST_DB"),
+    ("PUBRUSH_E2E_DB_DSN", "postgresql://localhost/test?service=other&dbname=production"),
+    ("PUBRUSH_E2E_DB_DSN", "postgresql://localhost/contest"),
+    ("PUBRUSH_E2E_BASE_WEB", "https://api.pubrush.com"),
+    ("PUBRUSH_E2E_API_PATH", "//other.invalid"),
+    ("PUBRUSH_E2E_PROXY_LOG", "/untrusted"),
+    ("DATABASE_URL", "postgresql://unused.invalid/production"),
+    ("PGHOSTADDR", "192.0.2.1"), ("PGSERVICE", "other"),
+])
+def test_main_blocks_external_targets_before_io(e2e_mod, monkeypatch, capsys, key, value):
+    monkeypatch.setenv(key, value)
+    http, sql, start = Mock(), Mock(), Mock()
+    monkeypatch.setattr(e2e_mod._HTTP, "open", http)
+    monkeypatch.setattr(e2e_mod.subprocess, "check_output", sql)
+    monkeypatch.setattr(e2e_mod.subprocess, "run", start)
+    assert e2e_mod.main() == 1
+    assert not (http.called or sql.called or start.called)
+    err = capsys.readouterr().err
+    assert "External" in err and value not in err
 
 
-def test_main_blocks_production_targets_before_any_http_or_sql_write(e2e_mod, monkeypatch, capsys):
-    http_calls = []
-    sql_calls = []
-
-    def fail_urlopen(*args, **kwargs):
-        http_calls.append(args)
-        raise AssertionError("HTTP must not be called for production target")
-
-    def fail_psql(*args, **kwargs):
-        sql_calls.append(args)
-        raise AssertionError("psql must not be called for production target")
-
-    monkeypatch.setattr(e2e_mod.urllib.request, "urlopen", fail_urlopen)
-    monkeypatch.setattr(e2e_mod.subprocess, "check_output", fail_psql)
-
-    # 1. Production web target
-    monkeypatch.setattr(e2e_mod, "BASE_WEB", "https://api.pubrush.com")
-    monkeypatch.setattr(e2e_mod, "BASE_API", "https://api.pubrush.com/api-proxy")
-    monkeypatch.setattr(e2e_mod, "DB_DSN", "postgresql://u:TopSecretPass@127.0.0.1:15434/pubrush_qualif")
-    rc = e2e_mod.main()
-    assert rc != 0
-    assert http_calls == []
-    assert sql_calls == []
-    captured = capsys.readouterr()
-    assert "TopSecretPass" not in captured.err + captured.out
-
-    # 2. Production DB target
-    monkeypatch.setattr(e2e_mod, "BASE_WEB", "http://127.0.0.1:18445")
-    monkeypatch.setattr(e2e_mod, "BASE_API", "http://127.0.0.1:18445/api-proxy")
-    monkeypatch.setattr(e2e_mod, "DB_DSN", "postgresql://u:TopSecretPass2@pubrush.com:5432/pubrush")
-    rc2 = e2e_mod.main()
-    assert rc2 != 0
-    assert http_calls == []
-    assert sql_calls == []
-    captured2 = capsys.readouterr()
-    assert "TopSecretPass2" not in captured2.err + captured2.out
+def owned_stack(mod):
+    mod._nonce = "one-time-test-marker"
+    mod._db_socket = "/tmp/synthetic-socket"
 
 
 @pytest.mark.parametrize(
@@ -324,6 +299,7 @@ def test_main_blocks_production_targets_before_any_http_or_sql_write(e2e_mod, mo
 def test_preflight_blocks_unhealthy_or_wrong_schema_before_any_write(
     e2e_mod, monkeypatch, health_resp, delete_status, db_responses, expected_err
 ):
+    owned_stack(e2e_mod)
     writes = []
 
     def fake_http_json(method, url, body=None, token=None):
@@ -348,7 +324,7 @@ def test_preflight_blocks_unhealthy_or_wrong_schema_before_any_write(
 
     monkeypatch.setattr(e2e_mod, "BASE_WEB", "http://127.0.0.1:18445")
     monkeypatch.setattr(e2e_mod, "BASE_API", "http://127.0.0.1:18445/api-proxy")
-    monkeypatch.setattr(e2e_mod, "DB_DSN", "postgresql://u:Pass123@127.0.0.1:15434/pubrush_qualif")
+
     monkeypatch.setattr(e2e_mod, "http_json", fake_http_json)
     monkeypatch.setattr(e2e_mod, "http_get_status", fake_http_get_status)
     monkeypatch.setattr(e2e_mod, "psql", fake_psql)
@@ -358,8 +334,8 @@ def test_preflight_blocks_unhealthy_or_wrong_schema_before_any_write(
         lambda *a, **kw: writes.append(("REGISTER", a)),
     )
 
-    rc = e2e_mod.main()
-    assert rc != 0
+    with pytest.raises(RuntimeError):
+        e2e_mod.run_e2e()
     assert writes == []
 
     with pytest.raises(RuntimeError) as exc_info:
@@ -367,27 +343,93 @@ def test_preflight_blocks_unhealthy_or_wrong_schema_before_any_write(
     assert expected_err in str(exc_info.value)
 
 
-def test_preflight_passes_when_disposable_stack_is_healthy(e2e_mod, monkeypatch):
-    monkeypatch.setattr(e2e_mod, "BASE_WEB", "http://127.0.0.1:18445")
-    monkeypatch.setattr(e2e_mod, "BASE_API", "http://127.0.0.1:18445/api-proxy")
-    monkeypatch.setattr(e2e_mod, "DB_DSN", "postgresql+psycopg://u:Pass123@127.0.0.1:15434/pubrush_qualif")
-    monkeypatch.setattr(e2e_mod, "http_json", lambda m, u, **kw: (200, {"status": "ok"}))
+@pytest.mark.parametrize("mismatch", [None, "no_proof", "database", "cluster", "nonce", "sql_nonce"])
+def test_preflight_requires_run_specific_identity(e2e_mod, monkeypatch, mismatch):
+    owned_stack(e2e_mod)
+    proof = {"database": "pubrush_qualif", "cluster": "1234", "nonce": e2e_mod._nonce}
+    if mismatch in proof:
+        proof[mismatch] = "other"
+    if mismatch == "no_proof":
+        proof = {"status": "ok"}
+
+    def get(method, url):
+        assert method == "GET"
+        return (200, proof) if url.endswith("/identity") else (200, {"status": "ok"})
+
+    def sql(query):
+        assert query.startswith("SELECT ")
+        for part, result in [
+            ("current_database", "pubrush_qualif"), ("alembic_version", "d5a4a8f4e671"),
+            ("information_schema.columns", "timer_deadline_at\ntimer_version"),
+            ("pg_control_system", "1234"),
+            ("current_setting", "other" if mismatch == "sql_nonce" else e2e_mod._nonce),
+        ]:
+            if part in query:
+                return result
+        pytest.fail("unrecognized SQL")
+
+    monkeypatch.setattr(e2e_mod, "http_json", get)
     monkeypatch.setattr(e2e_mod, "http_get_status", lambda u: 200)
+    monkeypatch.setattr(e2e_mod, "psql", sql)
+    register = Mock()
+    monkeypatch.setattr(e2e_mod, "register_and_login", register)
+    if mismatch:
+        with pytest.raises(RuntimeError, match="identity mismatch"):
+            e2e_mod.run_e2e()
+        assert not e2e_mod._verified and not register.called
+    else:
+        res = e2e_mod.verify_disposable_stack_preflight()
+        assert e2e_mod._verified
+        assert res["db_name"] == "pubrush_qualif"
+        assert res["alembic_revision"] == "d5a4a8f4e671"
+        assert res["columns"] == ["timer_deadline_at", "timer_version"]
 
-    def fake_psql(sql):
-        if "current_database" in sql:
-            return "pubrush_qualif"
-        if "alembic_version" in sql:
-            return "d5a4a8f4e671"
-        if "information_schema.columns" in sql:
-            return "timer_deadline_at\ntimer_version"
-        raise AssertionError(sql)
 
-    monkeypatch.setattr(e2e_mod, "psql", fake_psql)
-    res = e2e_mod.verify_disposable_stack_preflight()
-    assert res["db_name"] == "pubrush_qualif"
-    assert res["alembic_revision"] == "d5a4a8f4e671"
-    assert res["columns"] == ["timer_deadline_at", "timer_version"]
+def test_read_only_until_verified_and_no_dsn_in_argv(e2e_mod, monkeypatch):
+    check = Mock(return_value="1")
+    monkeypatch.setattr(e2e_mod.subprocess, "check_output", check)
+    with pytest.raises(RuntimeError, match="No disposable"):
+        e2e_mod.verify_disposable_stack_preflight()
+    owned_stack(e2e_mod)
+    with pytest.raises(RuntimeError, match="before identity"):
+        e2e_mod.http_json("POST", e2e_mod.BASE_API + "/register")
+    with pytest.raises(RuntimeError, match="before identity"):
+        e2e_mod.psql("UPDATE barathon_stops SET timer_version = 1")
+    assert not check.called
+    monkeypatch.setenv("PGPASSWORD", "Pass123")
+    monkeypatch.setenv("PGHOSTADDR", "192.0.2.1")
+    assert e2e_mod.psql("SELECT 1") == "1"
+    args, kwargs = check.call_args
+    assert args[0] == ["psql", "-X", "-w", "-qAt", "-v", "ON_ERROR_STOP=1"]
+    assert "default_transaction_read_only=on" in kwargs["env"]["PGOPTIONS"]
+    assert kwargs["env"]["PGHOST"] == e2e_mod._db_socket
+    assert "Pass123" not in str(kwargs) and "PGHOSTADDR" not in kwargs["env"]
+
+
+@pytest.mark.parametrize("target", ["https://api.pubrush.com", "http://127.0.0.1:5432"])
+def test_no_redirect_or_foreign_browser_request(e2e_mod, target):
+    request = e2e_mod.urllib.request.Request(e2e_mod.BASE_API + "/health")
+    with pytest.raises(RuntimeError, match="redirect refused"):
+        e2e_mod._NoRedirect().http_error_302(request, None, 302, "Found", {"location": target})
+    route = Mock()
+    route.request.url = target
+    e2e_mod._guard_browser(route)
+    assert route.abort.called and not route.fetch.called
+    route.request.url = e2e_mod.BASE_WEB + "/delete-account"
+    route.fetch.return_value.status = 307
+    with pytest.raises(RuntimeError, match="redirect refused"):
+        e2e_mod._guard_browser(route)
+    route.fetch.assert_called_once_with(max_redirects=0)
+    assert not route.fulfill.called
+
+
+def test_invitation_errors_redacted_before_and_after_registration(e2e_mod):
+    for code in ("RUSH-ABCD", "ABCD99"):
+        sample = (f"/join/{code} /barathons/by-code/{code} pubrush_guest_{code} "
+                  f"join_code='{code}' ?code={code} " + json.dumps({"join_code": code}))
+        assert code not in e2e_mod.redact_sensitive(sample)
+        e2e_mod.register_secret(code)
+        assert code not in e2e_mod.redact_sensitive("error " + code)
 
 
 def test_redact_sensitive_scrubs_all_secret_patterns(e2e_mod):
@@ -449,7 +491,7 @@ def test_redact_sensitive_scrubs_all_secret_patterns(e2e_mod):
 )
 def test_psql_errors_never_leak_dsn_or_password(e2e_mod, monkeypatch, exc_factory):
     dsn = "postgresql://qualif:SecretDbPass!88@127.0.0.1:15434/pubrush_qualif"
-    monkeypatch.setattr(e2e_mod, "DB_DSN", dsn)
+    owned_stack(e2e_mod)
 
     def boom(*args, **kwargs):
         raise exc_factory(dsn)
@@ -486,7 +528,7 @@ def test_register_and_login_and_main_redact_errors(e2e_mod, monkeypatch, capsys)
 
     # Also verify main() catches uncaught exception and prints only redacted failure text
     secret_dsn = "postgresql://u:MainDsnSecret!@127.0.0.1:15434/pubrush_qualif"
-    monkeypatch.setattr(e2e_mod, "DB_DSN", secret_dsn)
+
 
     def raise_with_secrets():
         raise RuntimeError(
@@ -494,7 +536,7 @@ def test_register_and_login_and_main_redact_errors(e2e_mod, monkeypatch, capsys)
             'pubrush_guest_XYZ={"user_id":5,"token":"GuestLeak_99"}'
         )
 
-    monkeypatch.setattr(e2e_mod, "run_e2e", raise_with_secrets)
+    monkeypatch.setattr(e2e_mod, "disposable_stack", raise_with_secrets)
     rc = e2e_mod.main()
     assert rc == 1
     out = capsys.readouterr()
@@ -627,7 +669,7 @@ def test_http_json_and_ws_client_refuse_production_and_redact_network_errors(e2e
     def boom_urlopen(req, timeout=10):
         raise urllib.error.URLError(f"tunnel failed for token={SYNTHETIC_JWT}")
 
-    monkeypatch.setattr(e2e_mod.urllib.request, "urlopen", boom_urlopen)
+    monkeypatch.setattr(e2e_mod._HTTP, "open", boom_urlopen)
     with pytest.raises(RuntimeError) as exc_info:
         e2e_mod.http_json("GET", f"http://127.0.0.1:18445/health?token={SYNTHETIC_JWT}")
     assert SYNTHETIC_JWT not in str(exc_info.value)
@@ -660,3 +702,60 @@ def test_scenario_1_and_2_verify_ws_close_code_1008_and_redact_asserts():
     assert "got: {storage_after}" not in source
     assert "got: {tok_after}" not in source
     assert '"url": redact_sensitive(ws.url)' in source
+
+
+def test_launcher_owns_one_private_socket_and_cleans_up_on_failure(e2e_mod, monkeypatch):
+    commands, children = [], []
+
+    def run(argv, **kwargs):
+        commands.append((argv, kwargs["env"]))
+        if argv[0] == "initdb":
+            Path(argv[2]).mkdir()
+
+    def start(argv, **kwargs):
+        child = Mock()
+        child.poll.return_value = None
+        children.append((argv, kwargs["env"], child))
+        return child
+
+    monkeypatch.setattr(e2e_mod.sys, "argv", ["e2e-qualification.py"])
+    monkeypatch.setattr(e2e_mod.os, "getuid", lambda: 10000)
+    monkeypatch.setattr(e2e_mod.Path, "cwd", lambda: Path("/suite/backend"))
+    monkeypatch.setattr(e2e_mod.socket, "if_nameindex", lambda: [(1, "lo")])
+    monkeypatch.setattr(e2e_mod.subprocess, "run", run)
+    monkeypatch.setattr(e2e_mod.subprocess, "Popen", start)
+    monkeypatch.setattr(e2e_mod, "http_get_status", lambda url: 200)
+    with pytest.raises(RuntimeError, match="simulated scenario failure"):
+        with e2e_mod.disposable_stack():
+            work = Path(e2e_mod._db_socket)
+            config = (work / "data/postgresql.conf").read_text()
+            assert "listen_addresses = ''" in config
+            assert e2e_mod._nonce in config
+            assert f"unix_socket_directories = '{work}'" in config
+            assert [cmd[0] for cmd, _ in commands] == ["initdb", "pg_ctl", "createdb", "python"]
+            assert commands[2][0][2] == str(work)
+            uri = commands[3][1]["DATABASE_URL"]
+            assert uri == f"postgresql+psycopg://pubrush@/pubrush_qualif?host={work}"
+            assert children[0][1]["DATABASE_URL"] == uri
+            for argv, env, _ in children:
+                assert e2e_mod._nonce not in str((argv, env))
+                assert uri not in str(argv)
+            assert not e2e_mod._verified
+            raise RuntimeError("simulated scenario failure")
+    assert len(children) == 3 and all(child.terminate.called for _, _, child in children)
+    assert commands[-1][0][-1] == "stop"
+    assert not work.exists() and not e2e_mod._nonce and not e2e_mod._db_socket
+    assert not e2e_mod._verified
+
+
+def test_chromium_context_enforces_origin_and_disables_service_workers(e2e_mod):
+    browser = Mock()
+    ctx = e2e_mod._browser_context(browser, permissions=["geolocation"])
+    browser.new_context.assert_called_once_with(service_workers="block", permissions=["geolocation"])
+    ctx.route.assert_called_once_with("**/*", e2e_mod._guard_browser)
+    route = Mock()
+    route.request.url = e2e_mod.BASE_WEB + "/join/RUSH-ABCD"
+    route.fetch.return_value.status = 200
+    route.fetch.return_value.headers = {}
+    e2e_mod._guard_browser(route)
+    assert "ws://127.0.0.1:18445" in route.fulfill.call_args.kwargs["headers"]["content-security-policy"]

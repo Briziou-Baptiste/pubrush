@@ -1,0 +1,29 @@
+FROM node:22-bookworm-slim AS web
+WORKDIR /web
+COPY web/package*.json ./
+RUN npm ci
+COPY web/ ./
+ENV NEXT_TELEMETRY_DISABLED=1 NEXT_PUBLIC_API_URL=http://127.0.0.1:18445/api-proxy
+RUN npm run build
+
+FROM python:3.11-slim-bookworm
+ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 PLAYWRIGHT_BROWSERS_PATH=/ms-playwright \
+    PATH="/usr/lib/postgresql/15/bin:${PATH}" NEXT_TELEMETRY_DISABLED=1
+COPY backend/requirements.txt /tmp/requirements.txt
+RUN apt-get update && apt-get install -y --no-install-recommends postgresql-common libstdc++6 \
+    && echo 'create_main_cluster = false' >> /etc/postgresql-common/createcluster.conf \
+    && apt-get install -y --no-install-recommends postgresql-15 \
+    && pip install --no-cache-dir -r /tmp/requirements.txt playwright==1.60.0 \
+    && python -m playwright install --with-deps --only-shell chromium \
+    && rm -rf /var/lib/apt/lists/* \
+    && useradd --uid 10000 --create-home pubrush
+COPY --from=web /usr/local/bin/node /usr/local/bin/node
+COPY --from=web /web/.next/standalone /suite/web/
+COPY --from=web /web/.next/static /suite/web/.next/static/
+COPY --from=web /web/public /suite/web/public/
+WORKDIR /suite/backend
+COPY backend/app/ app/
+COPY backend/alembic/ alembic/
+COPY backend/alembic.ini docs/web-pilot-001/e2e_api.py docs/web-pilot-001/e2e-qualification.py docs/web-pilot-001/private-recette-proxy.mjs ./
+USER 10000
+ENTRYPOINT ["python", "e2e-qualification.py"]

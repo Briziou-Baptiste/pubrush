@@ -18,6 +18,8 @@ import https from "node:https";
 import net from "node:net";
 
 const REDACT_PATTERNS = [
+  [/(\/(?:join|by-code)\/|\b(?:join_code|invitation_code)=)[\w%-]+/gi, "$1[REDACTED]"],
+  [/\bRUSH(?:-|%2D)[A-Z0-9]{4,}\b/gi, "[REDACTED]"],
   [/((?:authorization\s*:\s*)?bearer\s+)(?:"[^"]*"|'[^']*'|[^\s"',]+)/gi, "$1[REDACTED]"],
   [/(\baccess_token=)(?:"[^"]*"|'[^']*'|[^&\s"',]+)/gi, "$1[REDACTED]"],
   [/(\btoken(?:=|%3D))(?:"[^"]*"|'[^']*'|[^&\s"',\])]+)/gi, "$1[REDACTED]"],

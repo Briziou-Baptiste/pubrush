@@ -3,35 +3,29 @@
 Reproducible End-to-End Chrome + PostgreSQL qualification suite for PubRush
 (WEB-PILOT-001 / PR #6 + WEB-TIMER-SYNC-001 / PR #8).
 
-Scenarios verified against an isolated local staging stack:
+Scenarios for a fresh, isolated stack:
 1. Guest geolocation + live marker -> Organizer revocation -> REST 403, WS 1008,
    GPS watch cleared, peer marker expired, localStorage cleared, DB rows removed.
 2. Disposable account deletion via /delete-account (Chrome UI) -> peer
    FRIEND_LOCATION_EXPIRED, open WS closed 1008, DB purge, JWT invalidation (401/1008).
 3. Stop timer expiry reaching 00:00 on active barathon -> barathon stays started ->
    next-step advances cleanly to stop 2 in Chrome.
-4. Optional proxy log JWT redaction check + PostgreSQL zero-GPS column verification.
+4. Proxy log redaction and PostgreSQL zero-GPS column verification.
 
-Required environment variables:
-  PUBRUSH_E2E_DB_DSN      PostgreSQL DSN for the isolated staging database
-                          (e.g. postgresql://user:pass@127.0.0.1:15434/pubrush_qualif)
-
-Optional environment variables:
-  PUBRUSH_E2E_BASE_WEB    Web/proxy base URL (default: http://127.0.0.1:18445)
-  PUBRUSH_E2E_API_PATH    API proxy prefix (default: /api-proxy)
-  PUBRUSH_E2E_CHROME_PATH Optional Chrome/Chromium executable path
-  PUBRUSH_E2E_PROXY_LOG   Optional proxy log file path to verify token redaction
+Run via run-e2e.sh only. No target arguments or external DSNs.
 """
 
 from __future__ import annotations
 
+from contextlib import contextmanager, ExitStack
+from pathlib import Path
+import tempfile
 import base64
 import json
 import os
 import re
 import secrets
 import socket
-import ssl
 import struct
 import subprocess
 import sys
@@ -47,24 +41,15 @@ try:
 except ImportError:  # Allows Python 3.9 static/guard tests without Playwright installed
     sync_playwright = None  # type: ignore[assignment]
 
-BASE_WEB = os.environ.get("PUBRUSH_E2E_BASE_WEB", "http://127.0.0.1:18445").rstrip("/")
-API_PATH = os.environ.get("PUBRUSH_E2E_API_PATH", "/api-proxy").rstrip("/")
-BASE_API = f"{BASE_WEB}{API_PATH}"
-DB_DSN = os.environ.get("PUBRUSH_E2E_DB_DSN", "").strip()
-CHROME_PATH = os.environ.get("PUBRUSH_E2E_CHROME_PATH", "").strip() or None
-PROXY_LOG = os.environ.get("PUBRUSH_E2E_PROXY_LOG", "").strip() or None
-
+WEB_HOST, WEB_PORT, WEB_SCHEME = "127.0.0.1", 18445, "http"
+BASE_WEB = f"http://{WEB_HOST}:{WEB_PORT}"
+API_PATH = "/api-proxy"
+BASE_API = BASE_WEB + API_PATH
+PROXY_LOG = "/tmp/e2e-proxy.log"
+DB_NAME = "pubrush_qualif"
 EXPECTED_ALEMBIC_REVISION = "d5a4a8f4e671"
-LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
-FORBIDDEN_DB_NAMES = frozenset({"pubrush", "pubrush_prod", "postgres", "template0", "template1"})
-DISPOSABLE_DB_TOKENS = ("qualif", "staging", "test", "e2e")
-
-PARSED_WEB = urllib.parse.urlparse(BASE_WEB)
-WEB_SCHEME = (PARSED_WEB.scheme or "http").lower()
-WEB_HOST = PARSED_WEB.hostname or "127.0.0.1"
-WEB_PORT = PARSED_WEB.port or (443 if WEB_SCHEME == "https" else 80)
-
-_ACTIVE_DB_DSN: str | None = None
+_nonce = _db_socket = None
+_verified = False
 _SECRET_LOCK = threading.Lock()
 _TRACKED_SECRETS: set[str] = set()
 
@@ -78,7 +63,7 @@ _QUERY_TOKEN_RE = re.compile(
     re.IGNORECASE,
 )
 _JSON_SECRET_RE = re.compile(
-    r"""(["']?(?:access_token|refresh_token|token|password|secret)["']?\s*:\s*)(?:"[^"]*"|'[^']*'|[^\s,}\]]+)""",
+    r"""(["']?(?:access_token|refresh_token|token|password|secret|join_code|invitation_code|joinCode|nonce)["']?\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^\s,}\]]+)""",
     re.IGNORECASE,
 )
 _DSN_CREDS_RE = re.compile(r"(postgresql(?:\+psycopg)?://)[^@\s'\"]+@")
@@ -135,6 +120,9 @@ def redact_sensitive(text: object, extra_secrets: Iterable[str] = ()) -> str:
 
     out = _DSN_CREDS_RE.sub(r"\1[REDACTED]@", out)
     out = _STORAGE_BLOB_RE.sub(r"\1[REDACTED]", out)
+    out = re.sub(r"(?i)(/join/|/by-code/|pubrush_guest_|\b(?:join_code|code|invitation_code)=)[\w%-]+",
+                 r"\1[REDACTED]", out)
+    out = re.sub(r"(?i)\bRUSH(?:-|%2D)[A-Z0-9]{4,}\b", "[REDACTED]", out)
     out = _BEARER_RE.sub(r"\1[REDACTED]", out)
     out = _QUERY_TOKEN_RE.sub(r"\1[REDACTED]", out)
     out = _JSON_SECRET_RE.sub(r'\1"[REDACTED]"', out)
@@ -155,216 +143,157 @@ def redact_sensitive(text: object, extra_secrets: Iterable[str] = ()) -> str:
     return out
 
 
-def _is_forbidden_pubrush_host(host: str) -> bool:
-    return host == "pubrush.com" or host.endswith(".pubrush.com") or "pubrush.com" in host
+def validate_targets():
+    if any(key.startswith("PUBRUSH_E2E_") or key.startswith("PG") or key == "DATABASE_URL"
+           for key in os.environ):
+        raise RuntimeError("External E2E targets and PostgreSQL overrides are forbidden")
+    if (BASE_WEB, BASE_API, API_PATH, WEB_HOST, WEB_PORT, WEB_SCHEME) != (
+        "http://127.0.0.1:18445", "http://127.0.0.1:18445/api-proxy",
+        "/api-proxy", "127.0.0.1", 18445, "http",
+    ):
+        raise RuntimeError("Unexpected qualification origin")
 
 
-def _validate_web_url(raw_url: str, label: str = "BASE_WEB") -> tuple[urllib.parse.ParseResult, str, int]:
-    candidate = (raw_url or "").strip()
-    if not candidate:
-        raise ValueError(f"{label} must be set to a local loopback URL")
+def _check_origin(url):
+    parsed = urllib.parse.urlsplit(url)
+    if (parsed.scheme != "http" or parsed.netloc != "127.0.0.1:18445"
+            or "\\" in url or any(ord(c) < 32 for c in url)):
+        raise ValueError("Outside qualification origin")
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        raise RuntimeError("HTTP redirect refused")
+
+
+_HTTP = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
+
+
+def _guard_browser(route):
+    # Playwright's continue_ may follow redirects without another interception.
+    # Inspect the first response ourselves and never forward a Location.
     try:
-        parsed = urllib.parse.urlparse(candidate)
-        port = parsed.port
-        hostname = parsed.hostname
+        _check_origin(route.request.url)
     except ValueError:
-        raise ValueError(redact_sensitive(f"Malformed {label} URL")) from None
-
-    scheme = (parsed.scheme or "").lower()
-    if scheme not in {"http", "https"}:
-        raise ValueError(redact_sensitive(f"Refusing {label} scheme '{scheme}': require http or https"))
-    if parsed.username or parsed.password:
-        register_secret(parsed.password)
-        raise ValueError(redact_sensitive(f"Refusing embedded credentials in {label}"))
-    host = (hostname or "").lower()
-    if not host or _is_forbidden_pubrush_host(host):
-        raise ValueError(redact_sensitive(f"Refusing production {label} target: {host or '<empty>'}"))
-    if host not in LOOPBACK_HOSTS:
-        raise ValueError(
-            redact_sensitive(
-                f"Refusing non-loopback {label} target '{host}'; allowed hosts: {sorted(LOOPBACK_HOSTS)}"
-            )
-        )
-    resolved_port = port or (443 if scheme == "https" else 80)
-    return parsed, host, resolved_port
+        route.abort()
+        return
+    response = route.fetch(max_redirects=0)
+    if 300 <= response.status < 400:
+        route.abort()
+        raise RuntimeError("Browser redirect refused")
+    headers = dict(response.headers)
+    headers["content-security-policy"] = "connect-src 'self' ws://127.0.0.1:18445"
+    route.fulfill(response=response, headers=headers)
 
 
-def _normalize_and_validate_db_dsn(raw_dsn: str) -> tuple[str, str]:
-    candidate = (raw_dsn or "").strip()
-    if not candidate:
-        raise RuntimeError("PUBRUSH_E2E_DB_DSN must be set to an isolated staging PostgreSQL DSN")
-    register_secret(candidate)
-
-    try:
-        parsed = urllib.parse.urlparse(candidate)
-        port = parsed.port
-        hostname = parsed.hostname
-        if parsed.password:
-            register_secret(parsed.password)
-    except ValueError:
-        raise ValueError("Malformed PUBRUSH_E2E_DB_DSN") from None
-
-    scheme = (parsed.scheme or "").lower()
-    if scheme not in {"postgresql", "postgresql+psycopg"}:
-        raise ValueError(
-            redact_sensitive(
-                f"Refusing PUBRUSH_E2E_DB_DSN scheme '{scheme}'; require postgresql or postgresql+psycopg"
-            )
-        )
-    host = (hostname or "").lower()
-    if not host or _is_forbidden_pubrush_host(host):
-        raise ValueError(
-            redact_sensitive(f"Refusing production PostgreSQL host in PUBRUSH_E2E_DB_DSN: {host or '<empty>'}")
-        )
-    if host not in LOOPBACK_HOSTS:
-        raise ValueError(
-            redact_sensitive(
-                f"Refusing non-loopback PostgreSQL host '{host}' in PUBRUSH_E2E_DB_DSN; allowed: {sorted(LOOPBACK_HOSTS)}"
-            )
-        )
-    _ = port
-
-    qs = urllib.parse.parse_qs(parsed.query, keep_blank_values=False)
-    for param_name in ("host", "hostaddr"):
-        for val in qs.get(param_name, ()):
-            norm_val = val.strip().strip("[]").lower()
-            if _is_forbidden_pubrush_host(norm_val) or norm_val not in LOOPBACK_HOSTS:
-                raise ValueError(
-                    redact_sensitive(
-                        f"Refusing non-loopback PostgreSQL {param_name}='{norm_val}' in PUBRUSH_E2E_DB_DSN"
-                    )
-                )
-
-    raw_path = parsed.path or ""
-    db_name = raw_path.lstrip("/")
-    if not db_name or "/" in db_name:
-        raise ValueError("PUBRUSH_E2E_DB_DSN must specify a valid single disposable database name")
-    db_lower = db_name.lower()
-    if db_lower in FORBIDDEN_DB_NAMES:
-        raise ValueError(f"Refusing non-disposable database name '{db_name}' in PUBRUSH_E2E_DB_DSN")
-    if not any(tok in db_lower for tok in DISPOSABLE_DB_TOKENS):
-        raise ValueError(
-            f"Refusing database name '{db_name}': must contain one of {DISPOSABLE_DB_TOKENS}"
-        )
-
-    if scheme == "postgresql+psycopg":
-        normalized_dsn = urllib.parse.urlunparse(parsed._replace(scheme="postgresql"))
-    else:
-        normalized_dsn = candidate
-    register_secret(normalized_dsn)
-    return normalized_dsn, db_name
+def _browser_context(browser, **kwargs):
+    context = browser.new_context(service_workers="block", **kwargs)
+    context.route("**/*", _guard_browser)
+    return context
 
 
-def validate_targets(base_web: str | None = None, db_dsn: str | None = None) -> dict[str, object]:
-    """Validate that web and DB targets are strictly local loopback and disposable."""
-    global WEB_SCHEME, WEB_HOST, WEB_PORT
-
-    effective_web = (base_web if base_web is not None else BASE_WEB).rstrip("/")
-    effective_dsn = db_dsn if db_dsn is not None else DB_DSN
-
-    parsed_web, web_host, web_port = _validate_web_url(effective_web, label="BASE_WEB")
-    web_scheme = (parsed_web.scheme or "http").lower()
-
-    if base_web is None and BASE_API:
-        _validate_web_url(BASE_API, label="BASE_API")
-
-    normalized_dsn, db_name = _normalize_and_validate_db_dsn(effective_dsn)
-
-    if base_web is None:
-        WEB_SCHEME = web_scheme
-        WEB_HOST = web_host
-        WEB_PORT = web_port
-
-    return {
-        "base_web": effective_web,
-        "web_scheme": web_scheme,
-        "web_host": web_host,
-        "web_port": web_port,
-        "db_dsn": normalized_dsn,
-        "db_name": db_name,
-    }
+def _stop(process):
+    if process.poll() is None:
+        process.terminate()
+        try:
+            process.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait()
 
 
-def _resolve_effective_base_api(effective_web: str, api_path: str | None = None) -> str:
-    effective_prefix = (api_path if api_path is not None else API_PATH).rstrip("/")
-    if api_path is None and BASE_API and BASE_API.rstrip("/").startswith(effective_web.rstrip("/")):
-        candidate = BASE_API.rstrip("/")
-    else:
-        candidate = f"{effective_web.rstrip('/')}{effective_prefix}"
-    _validate_web_url(candidate, label="BASE_API")
-    return candidate
+@contextmanager
+def disposable_stack():
+    global _nonce, _db_socket, _verified
+    validate_targets()
+    if (sys.argv[1:] or not __debug__ or os.getuid() != 10000
+            or Path.cwd() != Path("/suite/backend")
+            or {name for _, name in socket.if_nameindex()} != {"lo"}):
+        raise RuntimeError("Use run-e2e.sh in its isolated container")
+    with tempfile.TemporaryDirectory(dir="/tmp") as work, ExitStack() as cleanup:
+        data = Path(work) / "data"
+        env = {"PATH": os.environ["PATH"], "HOME": work, "LANG": "C.UTF-8"}
+        quiet = dict(stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+        def run(*cmd, extra=None):
+            subprocess.run(cmd, check=True, timeout=60, env={**env, **(extra or {})}, **quiet)
+
+        def start(*cmd, extra=None):
+            proc = subprocess.Popen(cmd, env={**env, **(extra or {})}, **quiet)
+            cleanup.callback(_stop, proc)
+            return proc
+
+        run("initdb", "-D", str(data), "-U", "pubrush", "--auth-local=trust",
+            "--auth-host=reject", "--encoding=UTF8", "--no-locale")
+        nonce = secrets.token_hex(32)
+        register_secret(nonce)
+        with (data / "postgresql.conf").open("a") as conf:
+            conf.write(f"\nlisten_addresses = ''\nunix_socket_directories = '{work}'\n"
+                       f"pubrush.qualification_nonce = '{nonce}'\n")
+        run("pg_ctl", "-D", str(data), "-l", str(data / "server.log"), "-w", "start")
+        cleanup.callback(run, "pg_ctl", "-D", str(data), "-m", "immediate", "-w", "stop")
+        run("createdb", "-h", work, "-U", "pubrush", DB_NAME)
+        db_env = {"DATABASE_URL": f"postgresql+psycopg://pubrush@/{DB_NAME}?host={work}",
+                  "PYTHON_DOTENV_DISABLED": "1", "PYTHONPATH": "."}
+        run("python", "-m", "alembic", "upgrade", "head", extra=db_env)
+        services = [
+            start("python", "-m", "uvicorn", "e2e_api:app", "--port", "18000",
+                  "--lifespan", "off", "--no-access-log",
+                  extra={**db_env, "JWT_SECRET_KEY": secrets.token_hex(32)}),
+            start("node", "/suite/web/server.js",
+                  extra={"HOSTNAME": WEB_HOST, "PORT": "3001", "NEXT_TELEMETRY_DISABLED": "1"}),
+            start("node", "private-recette-proxy.mjs", "--port", str(WEB_PORT),
+                  "--log-file", PROXY_LOG),
+        ]
+        for _ in range(150):
+            if any(p.poll() is not None for p in services):
+                raise RuntimeError("Disposable service exited before preflight")
+            try:
+                if http_get_status(BASE_API + "/health") == http_get_status(BASE_WEB + "/delete-account") == 200:
+                    break
+            except urllib.error.URLError:
+                pass
+            time.sleep(0.1)
+        else:
+            raise RuntimeError("Disposable services failed to start")
+        _nonce, _db_socket = nonce, work
+        try:
+            yield
+        finally:
+            _nonce = _db_socket = None
+            _verified = False
 
 
-def verify_disposable_stack_preflight(
-    base_web: str | None = None,
-    api_path: str | None = None,
-    db_dsn: str | None = None,
-    expected_alembic_revision: str | None = None,
-) -> dict[str, object]:
-    """Run read-only HTTP and PostgreSQL preflight checks before any write."""
-    global _ACTIVE_DB_DSN
-
-    targets = validate_targets(base_web=base_web, db_dsn=db_dsn)
-    effective_web = str(targets["base_web"])
-    effective_api = _resolve_effective_base_api(effective_web, api_path=api_path)
-    expected_rev = expected_alembic_revision or EXPECTED_ALEMBIC_REVISION
-
-    health_code, health_body = http_json("GET", f"{effective_api}/health")
-    if health_code != 200 or not isinstance(health_body, dict) or health_body.get("status") != "ok":
-        raise RuntimeError(
-            redact_sensitive(
-                f"Preflight failed: GET {effective_api}/health returned status={health_code} body={health_body}"
-            )
-        )
-
-    del_code = http_get_status(f"{effective_web}/delete-account")
-    if del_code != 200:
-        raise RuntimeError(
-            redact_sensitive(
-                f"Preflight failed: GET {effective_web}/delete-account returned status={del_code}"
-            )
-        )
-
-    prev_active_dsn = _ACTIVE_DB_DSN
-    if db_dsn is not None:
-        _ACTIVE_DB_DSN = str(targets["db_dsn"])
-    try:
-        current_db = psql("SELECT current_database();").strip()
-        if current_db != targets["db_name"]:
-            raise RuntimeError(
-                f"Preflight failed: current_database()='{current_db}' != expected '{targets['db_name']}'"
-            )
-
-        alembic_rev = psql("SELECT version_num FROM alembic_version;").strip()
-        if alembic_rev != expected_rev:
-            raise RuntimeError(
-                f"Preflight failed: alembic_version='{alembic_rev}' != expected '{expected_rev}'"
-            )
-
-        cols_out = psql(
-            "SELECT column_name "
-            "FROM information_schema.columns "
-            "WHERE table_schema = current_schema() "
-            "AND table_name = 'barathon_stops' "
-            "AND column_name IN ('timer_deadline_at', 'timer_version');"
-        )
-        found_cols = {line.strip() for line in cols_out.splitlines() if line.strip()}
-        required_cols = {"timer_deadline_at", "timer_version"}
-        missing_cols = sorted(required_cols - found_cols)
-        if missing_cols:
-            raise RuntimeError(
-                f"Preflight failed: barathon_stops missing required columns {missing_cols}"
-            )
-    finally:
-        _ACTIVE_DB_DSN = prev_active_dsn
-
-    return {
-        "base_web": effective_web,
-        "base_api": effective_api,
-        "db_name": current_db,
-        "alembic_revision": alembic_rev,
-        "columns": sorted(found_cols),
-    }
+def verify_disposable_stack_preflight():
+    global _verified
+    _verified = False
+    validate_targets()
+    if not _nonce or not _db_socket:
+        raise RuntimeError("No disposable stack owned by this run")
+    status, health = http_json("GET", BASE_API + "/health")
+    if status != 200 or not isinstance(health, dict) or health.get("status") != "ok":
+        raise RuntimeError("Preflight failed on /health")
+    if http_get_status(BASE_WEB + "/delete-account") != 200:
+        raise RuntimeError("Preflight failed on /delete-account")
+    if psql("SELECT current_database()") != DB_NAME:
+        raise RuntimeError("Unexpected current_database")
+    if psql("SELECT version_num FROM alembic_version") != EXPECTED_ALEMBIC_REVISION:
+        raise RuntimeError("Unexpected alembic_version")
+    columns = psql(
+        "SELECT column_name FROM information_schema.columns WHERE table_schema = current_schema() "
+        "AND table_name = 'barathon_stops' AND column_name IN ('timer_deadline_at', 'timer_version')"
+    ).splitlines()
+    if sorted(columns) != ["timer_deadline_at", "timer_version"]:
+        raise RuntimeError("Expected timer_deadline_at and timer_version")
+    cluster = psql("SELECT system_identifier::text FROM pg_control_system()")
+    marker = psql("SELECT current_setting('pubrush.qualification_nonce')")
+    status, proof = http_json("GET", BASE_API + "/_qualification/identity")
+    if (not cluster.isdigit() or marker != _nonce or status != 200
+            or proof != {"database": DB_NAME, "cluster": cluster, "nonce": _nonce}):
+        raise RuntimeError("API and PostgreSQL identity mismatch")
+    _verified = True
+    return {"base_web": BASE_WEB, "base_api": BASE_API, "db_name": DB_NAME,
+            "alembic_revision": EXPECTED_ALEMBIC_REVISION, "columns": sorted(columns)}
 
 
 def ephemeral_password() -> str:
@@ -374,7 +303,9 @@ def ephemeral_password() -> str:
 
 
 def http_json(method: str, url: str, body=None, token: str | None = None):
-    _validate_web_url(url, label="HTTP target")
+    _check_origin(url)
+    if method != "GET" and not _verified:
+        raise RuntimeError("Write before identity verification")
     if token:
         register_secret(token)
     data = None
@@ -386,11 +317,11 @@ def http_json(method: str, url: str, body=None, token: str | None = None):
         headers["Authorization"] = f"Bearer {token}"
     req = urllib.request.Request(url, data=data, headers=headers, method=method)
     try:
-        with urllib.request.urlopen(req, timeout=10) as resp:
+        with _HTTP.open(req, timeout=10) as resp:
             raw = resp.read().decode("utf-8")
             parsed = json.loads(raw) if raw else None
             if isinstance(parsed, dict):
-                for key in ("access_token", "token"):
+                for key in ("access_token", "token", "join_code"):
                     val = parsed.get(key)
                     if isinstance(val, str):
                         register_secret(val)
@@ -409,46 +340,33 @@ def http_json(method: str, url: str, body=None, token: str | None = None):
 
 
 def http_get_status(url: str) -> int:
-    _validate_web_url(url, label="HTTP target")
+    _check_origin(url)
     req = urllib.request.Request(url, method="GET")
     try:
-        with urllib.request.urlopen(req, timeout=10) as resp:
+        with _HTTP.open(req, timeout=10) as resp:
             return int(resp.status)
     except urllib.error.HTTPError as exc:
         return int(exc.code)
-    except urllib.error.URLError as exc:
-        raise RuntimeError(redact_sensitive(f"HTTP GET {url} failed: {exc.reason}")) from None
 
 
 def psql(sql: str) -> str:
-    raw_dsn = _ACTIVE_DB_DSN if _ACTIVE_DB_DSN is not None else DB_DSN
-    normalized_dsn, _ = _normalize_and_validate_db_dsn(raw_dsn)
+    if not _db_socket or not _nonce:
+        raise RuntimeError("No disposable database") from None
+    # No URI, password, SQL or host-supplied libpq options in argv. Only the
+    # private Unix socket exists, and preflight sessions are read-only.
+    env = {"PATH": os.environ["PATH"], "PGHOST": _db_socket, "PGUSER": "pubrush",
+           "PGDATABASE": DB_NAME, "PGOPTIONS": "-c statement_timeout=8000"}
+    if not _verified:
+        if not sql.lstrip().upper().startswith("SELECT "):
+            raise RuntimeError("SQL write before identity verification")
+        env["PGOPTIONS"] += " -c default_transaction_read_only=on"
     try:
-        out = subprocess.check_output(
-            ["psql", normalized_dsn, "-tAc", sql],
-            text=True,
-            stderr=subprocess.PIPE,
-            timeout=10,
-        )
-        return out.strip()
-    except subprocess.CalledProcessError as exc:
-        parts = [p for p in (getattr(exc, "stderr", None), getattr(exc, "output", None)) if p]
-        detail = "\n".join(parts) if parts else f"exit status {exc.returncode}"
-        raise RuntimeError(
-            redact_sensitive(
-                f"psql query failed (returncode={exc.returncode}): {detail}",
-                extra_secrets=(raw_dsn, normalized_dsn),
-            )
-        ) from None
-    except subprocess.TimeoutExpired:
-        raise RuntimeError("psql query timed out after 10s (DSN redacted)") from None
-    except OSError as exc:
-        raise RuntimeError(
-            redact_sensitive(
-                f"psql execution error: {exc}",
-                extra_secrets=(raw_dsn, normalized_dsn),
-            )
-        ) from None
+        return subprocess.check_output(
+            ["psql", "-X", "-w", "-qAt", "-v", "ON_ERROR_STOP=1"],
+            input=sql, text=True, env=env, stderr=subprocess.PIPE, timeout=10,
+        ).strip()
+    except (OSError, subprocess.SubprocessError):
+        raise RuntimeError("Qualification SQL failed (details redacted)") from None
 
 
 class WsHandshakeError(RuntimeError):
@@ -476,17 +394,15 @@ class MinimalWsClient:
         target_port = port if port is not None else WEB_PORT
         target_tls = use_tls if use_tls is not None else (WEB_SCHEME == "https")
 
-        norm_host = (target_host or "").lower()
-        if not norm_host or _is_forbidden_pubrush_host(norm_host) or norm_host not in LOOPBACK_HOSTS:
-            raise RuntimeError(redact_sensitive(f"Refusing non-loopback WS host: {norm_host or '<empty>'}"))
+        if ((target_host, target_port, target_tls) != ("127.0.0.1", WEB_PORT, False)
+                or not path_and_query.startswith("/api-proxy/ws/")
+                or any(ord(c) < 32 for c in path_and_query)):
+            raise RuntimeError("Unexpected WebSocket origin or path")
 
         key = base64.b64encode(os.urandom(16)).decode("ascii")
         sock = None
         try:
             sock = socket.create_connection((target_host, target_port), timeout=5)
-            if target_tls:
-                ctx = ssl.create_default_context()
-                sock = ctx.wrap_socket(sock, server_hostname=target_host)
 
             req = (
                 f"GET {path_and_query} HTTP/1.1\r\n"
@@ -733,6 +649,7 @@ def run_e2e() -> int:
     assert status == 201, redact_sensitive(f"Create barathon failed ({status}): {barathon}")
     barathon_id = barathon["id"]
     join_code = barathon["join_code"]
+    register_secret(join_code)
     stop1_id = barathon["stops"][0]["id"]
     stop2_id = barathon["stops"][1]["id"]
 
@@ -744,8 +661,6 @@ def run_e2e() -> int:
     orga_ws.wait_for_message(lambda m: m.get("type") == "PONG", timeout_s=4.0)
 
     launch_kwargs = {"headless": True, "args": ["--no-sandbox"]}
-    if CHROME_PATH:
-        launch_kwargs["executable_path"] = CHROME_PATH
 
     with sync_playwright() as p:
         browser = p.chromium.launch(**launch_kwargs)
@@ -753,7 +668,7 @@ def run_e2e() -> int:
         # ------------------------------------------------------------------
         # SCENARIO 1: Chrome Guest Join -> GPS -> Revocation -> Effective check
         # ------------------------------------------------------------------
-        guest_ctx = browser.new_context(
+        guest_ctx = _browser_context(browser,
             permissions=["geolocation"],
             geolocation={"latitude": 48.8570, "longitude": 2.3530, "accuracy": 8},
         )
@@ -948,7 +863,7 @@ def run_e2e() -> int:
             timeout_s=6.0,
         )
 
-        del_ctx = browser.new_context()
+        del_ctx = _browser_context(browser)
         del_page = del_ctx.new_page()
         del_page.goto(f"{effective_web}/delete-account", wait_until="networkidle")
         stale_tok = "stale-token-to-clear"
@@ -997,7 +912,7 @@ def run_e2e() -> int:
         # ------------------------------------------------------------------
         # SCENARIO 3: Timer expiration (00:00 stays active & allows next-step)
         # ------------------------------------------------------------------
-        timer_ctx = browser.new_context()
+        timer_ctx = _browser_context(browser)
         timer_page = timer_ctx.new_page()
         timer_page.goto(f"{effective_web}/join/{join_code}", wait_until="domcontentloaded")
         timer_page.get_by_placeholder("Ex : Sophie, Thomas, Alex…").fill("ChronoChrome")
@@ -1053,22 +968,20 @@ def run_e2e() -> int:
 
     orga_ws.close()
 
-    if PROXY_LOG:
-        with open(PROXY_LOG, "r", encoding="utf-8") as fh:
-            log_text = fh.read()
-        assert "token=[REDACTED]" in log_text, "Expected WS token redaction in proxy log"
-        for raw_secret in (orga_token, guest_token, jetable_token):
-            assert raw_secret not in log_text, "RAW JWT leaked in proxy log!"
-        print("PASS Security: Proxy log redacted all tokens cleanly.")
-    else:
-        print("INFO Security: PUBRUSH_E2E_PROXY_LOG unset; skipped proxy log redaction check.")
+    with open(PROXY_LOG, "r", encoding="utf-8") as fh:
+        log_text = fh.read()
+    assert "token=[REDACTED]" in log_text, "Expected WS token redaction in proxy log"
+    for raw_secret in (orga_token, guest_token, jetable_token, join_code):
+        assert raw_secret not in log_text, "Secret leaked in proxy log!"
+    print("PASS Security: Proxy log redacted all tokens cleanly.")
 
     return 0
 
 
 def main() -> int:
     try:
-        return run_e2e()
+        with disposable_stack():
+            return run_e2e()
     except Exception as exc:
         detail = redact_sensitive(str(exc) or repr(exc))
         print(f"ERROR ({type(exc).__name__}): {detail}", file=sys.stderr)

@@ -580,12 +580,8 @@ def test_disconnect_and_close_does_not_block_on_slow_websocket_close():
         assert 99 not in mgr.barathon_user_sockets
         assert 101 not in mgr.barathon_user_sockets
 
-        for task in list(mgr._closing_tasks):
-            task.cancel()
-            try:
-                await task
-            except asyncio.CancelledError:
-                pass
+        await mgr.shutdown()
+        assert not mgr._peers
 
     asyncio.run(scenario())
 
@@ -628,22 +624,18 @@ class _RecordingFakeWebSocket:
 
 def _ordered_blocked_and_fast_sockets(blocked_delay: float = 5.0, fast_count: int = 2):
     """Return (ws_blocked, fast_sockets) ordered so set iteration visits ws_blocked first."""
-    while True:
-        ws_blocked = _RecordingFakeWebSocket(send_delay=blocked_delay)
-        fast_sockets = [_RecordingFakeWebSocket() for _ in range(fast_count)]
-        if list({ws_blocked, *fast_sockets})[0] is ws_blocked:
-            return ws_blocked, fast_sockets
+    # Reallocating until hash order changes can loop forever on CPython.
+    sockets = [_RecordingFakeWebSocket() for _ in range(fast_count + 1)]
+    first, *others = set(sockets)
+    first.send_delay = blocked_delay
+    return first, others
 
 
 async def _cleanup_ws_manager_state(mgr, barathon_ids=(), user_ids=()):
     import asyncio
 
-    for task in list(mgr._broadcast_tasks) + list(mgr._closing_tasks):
-        task.cancel()
-        try:
-            await task
-        except asyncio.CancelledError:
-            pass
+    await mgr.shutdown()
+    assert not mgr._peers
 
     for b_id in barathon_ids:
         for ws in list(mgr.barathon_connections.get(b_id, set())):
@@ -686,7 +678,7 @@ def test_ws_manager_broadcast_to_barathon_is_concurrent_and_bounded():
                 assert ws_fast.messages == [payload]
                 assert len(ws_fast.received_at) == 1
                 assert (ws_fast.received_at[0] - start) < 0.15
-            assert len(mgr._broadcast_tasks) == 1
+            assert sum(p.sending is not None for p in mgr._peers.values()) == 1
         finally:
             await _cleanup_ws_manager_state(mgr, barathon_ids=(301,), user_ids=(10, 11, 12))
 
@@ -702,7 +694,7 @@ def test_ws_manager_broadcast_to_barathon_is_concurrent_and_bounded():
 
         try:
             start2 = time.monotonic()
-            await mgr2.broadcast_to_barathon(302, payload, timeout_seconds=0.02)
+            await mgr2.broadcast_to_barathon(302, payload)
             assert ws_ok.messages == [payload]
             assert (ws_ok.received_at[0] - start2) < 0.15
             assert ws_dead not in mgr2.barathon_connections.get(302, set())
@@ -711,7 +703,7 @@ def test_ws_manager_broadcast_to_barathon_is_concurrent_and_bounded():
             assert ws_slow not in mgr2.barathon_connections.get(302, set())
             assert ws_slow not in mgr2.socket_barathon_user
             assert 20 not in mgr2.barathon_user_sockets.get(302, {})
-            assert mgr2._broadcast_tasks == set()
+            assert set(mgr2._peers) == {ws_ok}
         finally:
             await _cleanup_ws_manager_state(mgr2, barathon_ids=(302,), user_ids=(20, 21, 22))
 
