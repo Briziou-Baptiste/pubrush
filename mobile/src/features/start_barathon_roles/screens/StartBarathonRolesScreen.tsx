@@ -83,6 +83,7 @@ export default function StartBarathonRolesScreen() {
         token,
         barathonId: config.barathon_id,
         onMessage: (message) => {
+          if (!isMounted) return;
           if (message.type === 'BARATHON_PARTICIPANT_JOINED') {
             const newUser = message.payload?.user;
             if (newUser) {

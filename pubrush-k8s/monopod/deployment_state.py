@@ -204,6 +204,9 @@ def main(args):
         print(load_state(args[1])["images"][args[2]])
     elif command == "image-ref":
         print(image_ref(args[1]))
+    elif command == "migration-image":
+        directory = Path(args[1])
+        print(resolve_image(read(directory / "deployment.json"), read(directory / "pods.json"), "migration", init=True))
     elif command == "terminating":
         print(sum(bool(p["metadata"].get("deletionTimestamp")) for p in json.load(sys.stdin)["items"]))
     elif command == "verify":

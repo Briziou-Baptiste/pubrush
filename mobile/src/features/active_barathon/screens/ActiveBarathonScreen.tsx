@@ -373,6 +373,7 @@ export default function ActiveBarathonScreen() {
         token,
         barathonId: currentBarathon.id,
         onOpen: () => {
+          if (!isMounted) return;
           console.log('[WS][BARATHON] Connected to barathon room:', currentBarathon.id);
           setBarathonWsConnected(true);
           setIsSousSolMode(false);
@@ -381,6 +382,7 @@ export default function ActiveBarathonScreen() {
           });
         },
         onClose: (closeCode?: number) => {
+          if (!isMounted) return;
           console.log('[WS][BARATHON] Closed barathon room:', currentBarathon.id, closeCode);
           if (closeCode === 1008) {
             handleRevokedAccess("Ta session n'est plus autorisée pour ce barathon.");
@@ -391,6 +393,7 @@ export default function ActiveBarathonScreen() {
           setIsSousSolMode(true);
         },
         onMessage: (message: WSMessage) => {
+          if (!isMounted) return;
           console.log('[WS][BARATHON] Event received:', message.type);
 
           if (message.type === 'BARATHON_STOP_TIMER_UPDATED' ||
@@ -430,7 +433,9 @@ export default function ActiveBarathonScreen() {
               );
               if (token && currentBarathon.id) {
                 fetchBarathonRoles(currentBarathon.id, token)
-                  .then((updatedRoles) => setRoles(updatedRoles))
+                  .then((updatedRoles) => {
+                    if (isMounted) setRoles(updatedRoles);
+                  })
                   .catch(() => {});
               }
               void reconcileBarathon();

@@ -12,6 +12,7 @@ BACKUP_DIR="${PUBRUSH_BACKUP_DIR:-$SCRIPT_DIR/backups}"
 STATE_ENV_FILE=""
 TARGET_IMAGE=""
 TARGET_MIGRATION_IMAGE=""
+KEEP_MIGRATION=false
 
 parse_arguments() {
   while [[ $# -gt 0 ]]; do
@@ -27,12 +28,19 @@ parse_arguments() {
           --migration-image) TARGET_MIGRATION_IMAGE="$2" ;;
         esac
         shift 2 ;;
+      --keep-migration)
+        KEEP_MIGRATION=true
+        shift ;;
       -h|--help)
-        echo "Usage: $0 [--context ctx] [--namespace ns] [--expected-cluster cluster] [--from-env snapshot.json] [--image repo@sha256:...] [--migration-image repo@sha256:...]"
+        echo "Usage: $0 [--context ctx] [--namespace ns] [--expected-cluster cluster] [--from-env snapshot.json] [--image repo@sha256:...] [--migration-image repo@sha256:... | --keep-migration]"
         exit 0 ;;
       *) echo "Option inconnue : $1" >&2; return 1 ;;
     esac
   done
+  [[ "$KEEP_MIGRATION" != true || -z "$TARGET_MIGRATION_IMAGE" ]] || {
+    echo "Choisir --keep-migration OU --migration-image." >&2
+    return 1
+  }
 }
 
 prepare_workspace() {

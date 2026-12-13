@@ -193,6 +193,194 @@ test('webSocket.service stops reconnecting on close code 1008 and forwards close
   wsSvc.disconnectBarathonSocket();
 });
 
+for (const channel of ['barathon', 'user']) {
+  test(`webSocket.service isolates stale ${channel} socket callbacks across replacement and disconnect`, (t) => {
+    const sockets = [];
+    const photoEvents = [];
+    const intervals = new Map();
+    const timeouts = new Map();
+    const clearedIntervals = [];
+    const clearedTimeouts = [];
+    let nextTimerId = 1;
+
+    class MockWebSocket {
+      static CONNECTING = 0;
+      static OPEN = 1;
+      static CLOSED = 3;
+      constructor(url) {
+        this.url = url;
+        this.readyState = MockWebSocket.CONNECTING;
+        this.sent = [];
+        sockets.push(this);
+      }
+      send(data) {
+        this.sent.push(data);
+      }
+      close() {
+        this.readyState = MockWebSocket.CLOSED;
+        // Simulate synchronous close event delivery on explicit close/replacement
+        this.onclose?.({ code: 1000 });
+      }
+    }
+
+    const prevWs = global.WebSocket;
+    const prevSetTimeout = global.setTimeout;
+    const prevClearTimeout = global.clearTimeout;
+    const prevSetInterval = global.setInterval;
+    const prevClearInterval = global.clearInterval;
+
+    global.WebSocket = MockWebSocket;
+    global.setTimeout = (fn, ms) => {
+      const id = nextTimerId++;
+      timeouts.set(id, { fn, ms });
+      return id;
+    };
+    global.clearTimeout = (id) => {
+      clearedTimeouts.push(id);
+      timeouts.delete(id);
+    };
+    global.setInterval = (fn, ms) => {
+      const id = nextTimerId++;
+      intervals.set(id, { fn, ms });
+      return id;
+    };
+    global.clearInterval = (id) => {
+      clearedIntervals.push(id);
+      intervals.delete(id);
+    };
+
+    const wsSvc = loadTs('features/active_barathon/services/webSocket.service.ts', {
+      './photoMysteryEvents': { emitPhotoMysteryEvent: (e) => photoEvents.push(e) },
+      '../types/webSocker.types': {},
+    });
+
+    const connect = (cfg) =>
+      channel === 'barathon'
+        ? wsSvc.connectBarathonSocket({ barathonId: 30, ...cfg })
+        : wsSvc.connectUserSocket(cfg);
+    const disconnect = () =>
+      channel === 'barathon'
+        ? wsSvc.disconnectBarathonSocket()
+        : wsSvc.disconnectUserSocket();
+
+    t.after(() => {
+      disconnect();
+      global.WebSocket = prevWs;
+      global.setTimeout = prevSetTimeout;
+      global.clearTimeout = prevClearTimeout;
+      global.setInterval = prevSetInterval;
+      global.clearInterval = prevClearInterval;
+    });
+
+    const firstEvents = [];
+    const secondEvents = [];
+
+    connect({
+      apiBaseUrl: 'https://staging.example.test',
+      token: 'tok-1',
+      onOpen: () => firstEvents.push('open'),
+      onMessage: (m) => firstEvents.push(['message', m.type]),
+      onClose: (code) => firstEvents.push(['close', code]),
+    });
+    assert.equal(sockets.length, 1);
+    const s1 = sockets[0];
+    s1.readyState = MockWebSocket.OPEN;
+    s1.onopen();
+    assert.deepEqual(firstEvents, ['open']);
+    assert.equal(intervals.size, 1);
+
+    // Replace s1 with s2 (s1.close() fires synchronous onclose(1000) which must be ignored)
+    connect({
+      apiBaseUrl: 'https://staging.example.test',
+      token: 'tok-2',
+      onOpen: () => secondEvents.push('open'),
+      onMessage: (m) => secondEvents.push(['message', m.type]),
+      onClose: (code) => secondEvents.push(['close', code]),
+    });
+    assert.equal(sockets.length, 2);
+    const s2 = sockets[1];
+    assert.deepEqual(firstEvents, ['open'], 'synchronous close on replacement must not fire old onClose');
+
+    s2.readyState = MockWebSocket.OPEN;
+    s2.onopen();
+    assert.deepEqual(secondEvents, ['open']);
+    assert.equal(intervals.size, 1);
+    const [s2PingId, s2Ping] = intervals.entries().next().value;
+
+    // Late stale callbacks on s1 must NOT clear s2's ping, emit events, fire onOpen/onClose, poison explicitClose, or schedule reconnects
+    s1.onopen();
+    s1.onmessage({ data: JSON.stringify({ type: 'PHOTO_MYSTERY_UPDATE', barathon_id: 30 }) });
+    s1.onerror(new Error('stale socket error'));
+    s1.onclose({ code: 1006 });
+    s1.onclose({ code: 1008 });
+
+    assert.deepEqual(firstEvents, ['open']);
+    assert.equal(photoEvents.length, 0);
+    assert.equal(intervals.has(s2PingId), true, 'stale s1 close must not clear s2 ping interval');
+    assert.equal(timeouts.size, 0, 'stale s1 close must not schedule duplicate reconnect');
+
+    // Active s2 ping continues sending on s2 only
+    s2Ping.fn();
+    assert.equal(s1.sent.length, 0);
+    assert.deepEqual(JSON.parse(s2.sent[0]), { type: 'PING' });
+
+    // Active s2 transient close (1006) forwards code, clears s2 ping, and schedules 1000ms reconnect (not poisoned by stale s1 1008)
+    s2.readyState = MockWebSocket.CLOSED;
+    s2.onclose({ code: 1006 });
+    assert.deepEqual(secondEvents, ['open', ['close', 1006]]);
+    assert.equal(intervals.has(s2PingId), false);
+    assert.equal(timeouts.size, 1);
+    const [retry1Id, retry1] = timeouts.entries().next().value;
+    assert.equal(retry1.ms, 1000);
+    timeouts.delete(retry1Id);
+
+    // Run reconnect -> creates s3
+    retry1.fn();
+    assert.equal(sockets.length, 3);
+    const s3 = sockets[2];
+
+    // Late stale s1.onopen() must NOT reset retryCount for s2/s3 session
+    s1.onopen();
+    assert.deepEqual(firstEvents, ['open']);
+    assert.equal(intervals.size, 0);
+
+    // Active s3 transient close (undefined event -> defaults to 1006) uses backed-off delay 1500ms (retryCount stayed 1)
+    s3.readyState = MockWebSocket.CLOSED;
+    s3.onclose();
+    assert.deepEqual(secondEvents, ['open', ['close', 1006], ['close', 1006]]);
+    assert.equal(timeouts.size, 1);
+    const [retry2Id, retry2] = timeouts.entries().next().value;
+    assert.equal(retry2.ms, 1500);
+    timeouts.delete(retry2Id);
+
+    // Run reconnect -> creates s4, which receives server revocation 1008 -> stops reconnecting
+    retry2.fn();
+    assert.equal(sockets.length, 4);
+    const s4 = sockets[3];
+    s4.readyState = MockWebSocket.CLOSED;
+    s4.onclose({ code: 1008 });
+    assert.deepEqual(secondEvents.at(-1), ['close', 1008]);
+    assert.equal(timeouts.size, 0, 'Must NOT schedule reconnect after 1008 on active socket');
+
+    // Explicit disconnect detaches and ignores late onclose
+    connect({
+      apiBaseUrl: 'https://staging.example.test',
+      token: 'tok-3',
+      onMessage: () => {},
+      onClose: (code) => secondEvents.push(['unexpected-close', code]),
+    });
+    const s5 = sockets[4];
+    disconnect();
+    s5.onclose({ code: 1006 });
+    assert.equal(
+      secondEvents.some((e) => Array.isArray(e) && e[0] === 'unexpected-close'),
+      false,
+      'Late onclose after explicit disconnect must be ignored'
+    );
+    assert.equal(timeouts.size, 0);
+  });
+}
+
 test('ActiveBarathonScreen handles timer expiration (00:00) without closing and permits next-step, and stops GPS/WS on 1008 revocation', async (t) => {
   let mono = 1000;
   let wall = 1_700_000_000_000;
@@ -369,8 +557,11 @@ test('ActiveBarathonScreen handles timer expiration (00:00) without closing and 
   const container = document.createElement('div');
   document.body.appendChild(container);
   const root = createRoot(container);
+  let unmounted = false;
   t.after(async () => {
-    await flush(() => root.unmount());
+    if (!unmounted) {
+      await flush(() => root.unmount());
+    }
     document.body.removeChild(container);
   });
 
@@ -407,4 +598,15 @@ test('ActiveBarathonScreen handles timer expiration (00:00) without closing and 
   assert.ok(socketDisconnects.length >= 1);
   assert.equal(alerts.at(-1)[0], 'Accès interrompu');
   assert.equal(navigations.at(-1), '/home');
+
+  // 4. Stale socket callbacks after unmount are ignored (defense in depth)
+  const alertsBeforeUnmount = alerts.length;
+  const navigationsBeforeUnmount = navigations.length;
+  await flush(() => root.unmount());
+  unmounted = true;
+  await flush(() => socketConfig.onOpen?.());
+  await flush(() => socketConfig.onMessage?.({ type: 'BARATHON_STOPPED' }));
+  await flush(() => socketConfig.onClose?.(1008));
+  assert.equal(alerts.length, alertsBeforeUnmount);
+  assert.equal(navigations.length, navigationsBeforeUnmount);
 });

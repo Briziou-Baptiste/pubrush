@@ -24,6 +24,7 @@ SCRIPTS = ROOT / "pubrush-k8s/monopod"
 OLD = "docker.io/pubrush/backend@sha256:" + "b" * 64
 OLD_MIGRATION = "docker.io/pubrush/backend@sha256:" + "c" * 64
 NEW = "baptistebriziou/pubrush-backend@sha256:" + "a" * 64
+NEW_MIGRATION = "baptistebriziou/pubrush-backend@sha256:" + "d" * 64
 
 
 FAKE = r'''#!/usr/bin/env python3
@@ -373,6 +374,99 @@ class DeploymentScripts(unittest.TestCase):
         self.run_script("rollback-backend.sh", "--from-env", str(file), ok=False,
                         env={"MOCK_FAIL": "set image"})
         self.assertEqual(self.read()["mutations"], count)
+
+    def test_rollback_image_keep_migration_preserves_deployment_digest_and_monopod(self):
+        self.activate()
+        state = self.read()
+        state["deployment"]["spec"]["template"]["spec"]["containers"][0]["image"] = NEW
+        state["deployment"]["spec"]["template"]["spec"]["initContainers"][0]["image"] = NEW_MIGRATION
+        self.save(state)
+        self.invoke_fake("rollout", "status", "deployment/pubrush-backend")
+
+        self.run_script("rollback-backend.sh", "--image", OLD, "--keep-migration")
+
+        after = self.read()
+        spec = after["deployment"]["spec"]
+        self.assertEqual(spec["template"]["spec"]["containers"][0]["image"], OLD)
+        self.assertEqual(spec["template"]["spec"]["initContainers"][0]["image"], NEW_MIGRATION)
+        self.assertEqual(spec["strategy"], {"type": "Recreate"})
+        self.assertEqual(spec["replicas"], 1)
+        self.assertEqual((after["hpa"]["spec"]["minReplicas"], after["hpa"]["spec"]["maxReplicas"]), (1, 1))
+
+    def test_rollback_image_keep_migration_resolves_from_pod_image_id(self):
+        self.activate()
+        state = self.read()
+        state["deployment"]["spec"]["template"]["spec"]["containers"][0]["image"] = NEW
+        state["deployment"]["spec"]["template"]["spec"]["initContainers"][0]["image"] = "baptistebriziou/pubrush-backend:latest"
+        state["pods"]["items"][0]["status"]["initContainerStatuses"][0]["imageID"] = "docker-pullable://" + NEW_MIGRATION
+        self.save(state)
+
+        self.run_script("rollback-backend.sh", "--image", OLD, "--keep-migration")
+
+        after = self.read()
+        spec = after["deployment"]["spec"]
+        self.assertEqual(spec["template"]["spec"]["containers"][0]["image"], OLD)
+        self.assertEqual(spec["template"]["spec"]["initContainers"][0]["image"], NEW_MIGRATION)
+        self.assertEqual(spec["strategy"], {"type": "Recreate"})
+        self.assertEqual(spec["replicas"], 1)
+        self.assertEqual((after["hpa"]["spec"]["minReplicas"], after["hpa"]["spec"]["maxReplicas"]), (1, 1))
+
+    def test_rollback_from_env_keep_migration_preserves_active_migration_digest(self):
+        file = self.activate()
+        state = self.read()
+        state["deployment"]["spec"]["template"]["spec"]["containers"][0]["image"] = NEW
+        state["deployment"]["spec"]["template"]["spec"]["initContainers"][0]["image"] = NEW_MIGRATION
+        self.save(state)
+        self.invoke_fake("rollout", "status", "deployment/pubrush-backend")
+
+        self.run_script("rollback-backend.sh", "--from-env", str(file), "--keep-migration")
+
+        after = self.read()
+        spec = after["deployment"]["spec"]
+        self.assertEqual(spec["template"]["spec"]["containers"][0]["image"], OLD)
+        self.assertEqual(spec["template"]["spec"]["initContainers"][0]["image"], NEW_MIGRATION)
+        self.assertEqual(spec["strategy"], {"type": "Recreate"})
+        self.assertEqual(spec["replicas"], 1)
+        self.assertEqual((after["hpa"]["spec"]["minReplicas"], after["hpa"]["spec"]["maxReplicas"]), (1, 1))
+
+    def test_rollback_rejects_keep_migration_with_migration_image(self):
+        file = self.activate()
+        count = self.read()["mutations"]
+        self.run_script(
+            "rollback-backend.sh", "--image", OLD, "--keep-migration", "--migration-image", NEW_MIGRATION, ok=False
+        )
+        self.assertEqual(self.read()["mutations"], count)
+        self.run_script(
+            "rollback-backend.sh", "--from-env", str(file), "--migration-image", NEW_MIGRATION, "--keep-migration",
+            ok=False,
+        )
+        self.assertEqual(self.read()["mutations"], count)
+
+    def test_rollback_keep_migration_aborts_when_migration_image_unresolvable(self):
+        self.activate()
+        state = self.read()
+        state["deployment"]["spec"]["template"]["spec"]["initContainers"][0]["image"] = "pubrush/migration:latest"
+        state["pods"]["items"][0]["status"]["conditions"][0]["status"] = "False"
+        self.save(state)
+        count = self.read()["mutations"]
+        self.run_script("rollback-backend.sh", "--image", OLD, "--keep-migration", ok=False)
+        self.assertEqual(self.read()["mutations"], count)
+
+        state = self.read()
+        state["pods"]["items"][0]["status"]["conditions"][0]["status"] = "True"
+        state["pods"]["items"][0]["status"]["initContainerStatuses"][0]["imageID"] = "pubrush/migration:latest"
+        self.save(state)
+        self.run_script("rollback-backend.sh", "--image", OLD, "--keep-migration", ok=False)
+        self.assertEqual(self.read()["mutations"], count)
+
+        self.reset()
+        self.run_script("rollback-backend.sh", "--image", OLD, "--keep-migration", ok=False)
+        self.assertEqual(self.read()["mutations"], 0)
+
+    def test_rollback_help_includes_keep_migration(self):
+        res = self.run_script("rollback-backend.sh", "--help")
+        self.assertIn("--keep-migration", res.stdout)
+        self.assertIn("--migration-image", res.stdout)
 
     def test_ci_only_expected_events_and_jobs(self):
         workflow = yaml.safe_load((ROOT / ".github/workflows/deploy.yml").read_text())
