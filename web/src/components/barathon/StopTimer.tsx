@@ -1,0 +1,85 @@
+import { useRef, useState, type FormEvent } from "react";
+import { fetchJsonWithTimeout } from "@/lib/barathon/http";
+import type { StopTimerAction, StopTimerSnapshot } from "@/lib/barathon/stopTimer";
+
+type Props = {
+  endpoint: string;
+  token: string;
+  snapshot: StopTimerSnapshot | null;
+  seconds: number;
+  canManage: boolean;
+  refresh: () => Promise<unknown>;
+};
+
+const buttonClass = "rounded-lg border border-slate-600 px-3 py-2 text-sm text-slate-100 disabled:opacity-50";
+
+export default function StopTimer({ endpoint, token, snapshot, seconds, canManage, refresh }: Props) {
+  const updating = useRef(false);
+  const [pending, setPending] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [duration, setDuration] = useState("");
+
+  async function update(action: StopTimerAction, durationSeconds?: number) {
+    if (!snapshot || updating.current) return;
+    updating.current = true;
+    setPending(true);
+    setError(null);
+    try {
+      const result = await fetchJsonWithTimeout(endpoint, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+        body: JSON.stringify({ action, version: snapshot.version, duration_seconds: durationSeconds }),
+      }, new AbortController(), undefined, { parseSuccessBody: false });
+      if (!result.ok) setError("Le chrono a changé ou l’action a été refusée.");
+      else setDuration("");
+    } catch {
+      setError("Impossible de confirmer la mise à jour du chrono.");
+    } finally {
+      try {
+        await refresh();
+      } finally {
+        updating.current = false;
+        setPending(false);
+      }
+    }
+  }
+
+  function saveDuration(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    void update("set_duration", Number(duration) * 60);
+  }
+
+  const time = `${String(Math.floor(seconds / 60)).padStart(2, "0")}:${String(seconds % 60).padStart(2, "0")}`;
+  const paused = snapshot?.paused_at_ms != null;
+  const waiting = snapshot?.deadline_at_ms === null;
+  return (
+    <div className="relative my-3 space-y-2 border-y border-slate-700 py-3">
+      <div className="flex items-center justify-between gap-2 text-sm text-slate-300">
+        <span>{!snapshot ? "Chrono indisponible" : paused ? "Chrono en pause" : waiting ? "Chrono en attente" : "Temps restant"}</span>
+        <span className="font-bold tabular-nums text-white">{snapshot ? time : "—"}</span>
+      </div>
+      {waiting && (
+        <button type="button" className={buttonClass} disabled={pending} onClick={() => void update("start")}>
+          Lancer le chrono
+        </button>
+      )}
+      {canManage && snapshot && (
+        <div className="flex flex-wrap gap-2">
+          {!waiting && (paused || seconds > 0) && (
+            <button type="button" className={buttonClass} disabled={pending} onClick={() => void update(paused ? "resume" : "pause")}>
+              {paused ? "Reprendre" : "Pause"}
+            </button>
+          )}
+          <form onSubmit={saveDuration} className="flex gap-2">
+            <input aria-label="Durée en minutes" type="number" min={1} max={1440} required
+              value={duration} onChange={(event) => setDuration(event.target.value)}
+              placeholder={String(snapshot.duration_seconds / 60)}
+              className="w-24 rounded-lg bg-slate-950 px-2 text-sm text-white" />
+            <button className={buttonClass} disabled={pending}>Modifier la durée</button>
+          </form>
+        </div>
+      )}
+      {error && <p role="status" className="text-sm text-amber-300">{error}</p>}
+    </div>
+  );
+}

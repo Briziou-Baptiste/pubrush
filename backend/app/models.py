@@ -122,6 +122,32 @@ class Barathon(Base):
     )
 
 
+    @property
+    def current_stop(self) -> Optional["BarathonStop"]:
+        if self.status == "started":
+            return next((stop for stop in self.stops if not stop.is_completed), None)
+        return None
+
+    @property
+    def stop_timer(self) -> Optional[dict]:
+        stop = self.current_stop
+        if stop is None:
+            return None
+
+        def epoch_ms(value: Optional[datetime]) -> Optional[int]:
+            return int(value.replace(tzinfo=timezone.utc).timestamp() * 1000) if value else None
+
+        return {
+            "stop_id": stop.id,
+            "version": stop.timer_version,
+            "started_at_ms": epoch_ms(stop.entered_at),
+            "deadline_at_ms": epoch_ms(stop.timer_deadline_at),
+            "paused_at_ms": epoch_ms(stop.timer_paused_at),
+            "server_now_ms": epoch_ms(utc_now()),
+            "duration_seconds": stop.timer_duration_seconds or self.max_time_in_bar_minutes * 60,
+        }
+
+
 class BarathonParticipant(Base):
     __tablename__ = "barathon_participants"
     __table_args__ = (
@@ -197,6 +223,11 @@ class BarathonStop(Base):
         DateTime,
         nullable=True,
     )
+
+    timer_deadline_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
+    timer_paused_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
+    timer_duration_seconds: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    timer_version: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
 
     left_at: Mapped[Optional[datetime]] = mapped_column(
         DateTime,

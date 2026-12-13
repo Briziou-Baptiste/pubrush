@@ -9,15 +9,20 @@ type Props = {
   title: string;
   stepLabel: string;
   phaseLabel: string;
-  remainingSeconds: number;
+  remainingSeconds: number | null;
   totalBarSeconds?: number;
   onStopPress?: () => void;
   onExpensesPress?: () => void;
   onRolesPress?: () => void;
+  onParticipantsPress?: () => void;
+  participantsCount?: number;
   onInvitePress?: () => void;
   onPhotoPress?: () => void;
   photoPendingCount?: number;
   onTimerPress?: () => void;
+  timerPaused?: boolean;
+  onToggleTimerPause?: () => void;
+  onEditTimer?: () => void;
   isSousSolMode?: boolean;
   onSousSolPress?: () => void;
   pendingOfflineActionsCount?: number;
@@ -32,20 +37,25 @@ function ActiveBarathonHeader({
   onStopPress,
   onExpensesPress,
   onRolesPress,
+  onParticipantsPress,
+  participantsCount,
   onInvitePress,
   onPhotoPress,
   photoPendingCount = 0,
   onTimerPress,
+  timerPaused,
+  onToggleTimerPause,
+  onEditTimer,
   isSousSolMode,
   onSousSolPress,
   pendingOfflineActionsCount = 0,
 }: Props) {
-  const tone = getTimerTone(remainingSeconds);
+  const tone = getTimerTone(remainingSeconds ?? 0);
 
   // Calculate percentage of time elapsed in bar
   const progressPercent =
     totalBarSeconds && totalBarSeconds > 0
-      ? Math.max(0, Math.min(100, Math.round((remainingSeconds / totalBarSeconds) * 100)))
+      ? Math.max(0, Math.min(100, Math.round(((remainingSeconds ?? 0) / totalBarSeconds) * 100)))
       : 100;
 
   return (
@@ -175,6 +185,23 @@ function ActiveBarathonHeader({
               </TouchableOpacity>
             )}
 
+            {onParticipantsPress && (
+              <TouchableOpacity
+                accessibilityRole="button"
+                accessibilityLabel="Participants"
+                style={[styles.rolesButton, { flexDirection: 'row', alignItems: 'center', gap: 4, paddingHorizontal: 10, paddingVertical: 7, backgroundColor: '#2563EB' }]}
+                activeOpacity={0.85}
+                onPress={onParticipantsPress}
+              >
+                <Ionicons name="people-outline" size={13} color="#FFFFFF" />
+                <Text style={[styles.rolesButtonText, { fontSize: 12 }]}>
+                  {typeof participantsCount === 'number' && participantsCount > 0
+                    ? `Participants (${participantsCount})`
+                    : 'Participants'}
+                </Text>
+              </TouchableOpacity>
+            )}
+
             {onExpensesPress && (
               <TouchableOpacity
                 style={[styles.expensesButton, { marginTop: 0, flexDirection: 'row', alignItems: 'center', gap: 4, paddingHorizontal: 10, paddingVertical: 7 }]}
@@ -200,7 +227,10 @@ function ActiveBarathonHeader({
               <Ionicons name="play-circle" size={16} color="#2563EB" />
             )}
             <Text style={styles.timerLabel} numberOfLines={1}>
-              {onTimerPress ? 'Chrono en attente (toucher pour lancer)' : 'Temps restant au bar'}
+              {remainingSeconds === null ? 'Chrono indisponible'
+                : timerPaused ? 'Chrono en pause'
+                : onTimerPress ? 'Chrono en attente (toucher pour lancer)'
+                : 'Temps restant au bar'}
             </Text>
           </View>
           <Text
@@ -213,7 +243,7 @@ function ActiveBarathonHeader({
                 : styles.timerRed,
             ]}
           >
-            {formatRemainingTime(remainingSeconds)}
+            {remainingSeconds === null ? '—' : formatRemainingTime(remainingSeconds)}
           </Text>
         </View>
 
@@ -235,6 +265,20 @@ function ActiveBarathonHeader({
           />
         </View>
       </TouchableOpacity>
+      {(onToggleTimerPause || onEditTimer) && (
+        <View style={{ flexDirection: 'row', justifyContent: 'flex-end', gap: 12 }}>
+          {onToggleTimerPause && (
+            <TouchableOpacity onPress={onToggleTimerPause} accessibilityRole="button">
+              <Text style={{ color: '#1D4ED8', paddingVertical: 8 }}>{timerPaused ? 'Reprendre' : 'Pause'}</Text>
+            </TouchableOpacity>
+          )}
+          {onEditTimer && (
+            <TouchableOpacity onPress={onEditTimer} accessibilityRole="button">
+              <Text style={{ color: '#1D4ED8', paddingVertical: 8 }}>Modifier la durée</Text>
+            </TouchableOpacity>
+          )}
+        </View>
+      )}
     </View>
   );
 }

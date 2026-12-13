@@ -1,5 +1,5 @@
 from datetime import datetime
-from typing import Optional
+from typing import Literal, Optional
 from pydantic import BaseModel, EmailStr, Field, field_validator
 
 
@@ -132,6 +132,22 @@ class BarathonCreate(BaseModel):
     partner_event_id: Optional[int] = None
 
 
+class StopTimerRead(BaseModel):
+    stop_id: int
+    version: int
+    started_at_ms: Optional[int]
+    deadline_at_ms: Optional[int]
+    paused_at_ms: Optional[int]
+    server_now_ms: int
+    duration_seconds: int
+
+
+class StopTimerAction(BaseModel):
+    action: Literal["start", "pause", "resume", "set_duration"]
+    version: int = Field(ge=0, strict=True)
+    duration_seconds: Optional[int] = Field(default=None, ge=60, le=86400, strict=True)
+
+
 class BarathonRead(BaseModel):
     id: int
     name: str
@@ -148,6 +164,8 @@ class BarathonRead(BaseModel):
     participants: list[BarathonParticipantRead] = []
     stops: list[BarathonStopRead] = []
     partner_event_id: Optional[int] = None
+
+    stop_timer: Optional[StopTimerRead] = None
 
     model_config = {
         "from_attributes": True
@@ -182,6 +200,8 @@ class ActiveBarathonRead(BaseModel):
     created_by_user_id: Optional[int] = None
     join_code: Optional[str] = None
     stops: list[ActiveBarathonStopRead] = []
+
+    stop_timer: Optional[StopTimerRead] = None
 
     model_config = {
         "from_attributes": True

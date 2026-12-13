@@ -167,41 +167,53 @@ for (const status of ['completed','stopped','failed',undefined]) test(`list and 
   assert.ok(detailText.includes(outcome.progressLabel)); assert.ok(cardText.includes(outcome.progressLabel));
   assert.doesNotMatch(detailText+cardText,/Mission failed|Tournée accomplie/);
 });
-function active({ failCompletion=false,invitationState='started' }={}) {
+async function active({ failCompletion=false,invitationState='started' }={}) {
   const data={ ...item,status:'started',stops:[{ id:5,name:'Dernier bar',is_completed:false }] };
-  const h=harness('ios',{ 2:data,3:false }),calls=[],navigations=[];
+  const h=harness('ios'),calls=[],navigations=[];
+  let fetchCount=0;
   const Screen=load('features/active_barathon/screens/ActiveBarathonScreen.tsx',{ ...base(h),
-    'react-native':{ ...h.RN,useWindowDimensions:() => ({ width:390,height:844 }) },
+    'react-native':{ ...h.RN,useWindowDimensions:() => ({ width:390,height:844 }),AppState:{ addEventListener:() => ({ remove() {} }) } },
     'expo-router':{ useNavigation:() => ({ getState:() => null }),useLocalSearchParams:() => ({ barathonId:'42' }),router:{ replace:value => navigations.push(value) } },
     '../services/activeBarathon.service':{
-      getBarathonById:async () => { if (invitationState==='deleted') throw Error('Barathon introuvable'); return { ...data,status:invitationState,join_code:'RUSH-FRESH' }; },
+      getBarathonById:async () => {
+        fetchCount+=1;
+        if (fetchCount===1) return data;
+        if (invitationState==='deleted') throw Error('Barathon introuvable');
+        return { ...data,status:invitationState,join_code:'RUSH-FRESH' };
+      },
       completeBarathonStop:async () => { calls.push('complete'); if (failCompletion) throw Error('completion failed'); },
       markBarathonFinished:async () => { calls.push('finish'); return { status:'completed',ended_at:'2026-10-30T23:00:00Z' }; },
       stopBarathon:async () => { calls.push('stop'); return { status:'stopped',ended_at:'2026-10-30T23:00:00Z' }; },
     },
     '../hooks/useActiveBarathonTracking':{ useActiveBarathonTracking:() => ({ state:{ activeStopIndex:0,phase:'en_route' },activeStop:data.stops[0],stopTracking:async () => calls.push('trackingStopped') }) },
-    '../components/ActiveBarathonHeader':'Header','../components/ActiveBarathonBottomPanel':'Panel','../components/ActiveBarathonMap':'Map','../components/BarathonRolesModal':'Roles','../components/ReplaceOrAddStopModal':'Modify','../components/InviteFriendsModal':'Invite','../components/PhotoMysteryModal':'PhotoMystery',
-    '../../../lib/api':{},'../../../lib/authStorage':{},'../services/webSocket.service':{},'../services/offlineSync.service':{},'../services/photoMysteryService':{ fetchPhotoMysteryState: async () => ({ enabled: false, items: [] }) },
+    '../components/ActiveBarathonHeader':'Header','../components/ActiveBarathonBottomPanel':'Panel','../components/ActiveBarathonMap':'Map','../components/BarathonRolesModal':'Roles','../components/ActiveParticipantsModal':'Participants','../components/ReplaceOrAddStopModal':'Modify','../components/InviteFriendsModal':'Invite','../components/PhotoMysteryModal':'PhotoMystery',
+    '../../../lib/api':{},'../../../lib/authStorage':{ getAccessToken:async () => null },'../services/webSocket.service':{},'../services/offlineSync.service':{ saveCachedBarathon:async () => {},getOfflineActionsQueue:async () => [] },'../services/photoMysteryService':{ fetchPhotoMysteryState: async () => ({ enabled: false, items: [] }) },
     '../../create_barathon/components/RoutingAttribution':'Attribution','../../create_barathon/services/mapLayout.service':{ getMapControlsLayout:() => ({}) },
   }).default;
+  h.render(Screen);
+  for (const effect of [...h.effects]) {
+    if (fetchCount===0) effect();
+  }
+  await flush();
+  assert.equal(fetchCount,1);
   return { ...h,calls,navigations,render:() => h.render(Screen) };
 }
 test('last-stop Finish validates the stop then calls /finish once and navigates on confirmation',async () => {
-  const a=active(); find(a.render(),n => n.type==='Panel').props.onNextStep();
+  const a=await active(); find(a.render(),n => n.type==='Panel').props.onNextStep();
   const tree=a.render(),confirm=(button(tree,'Terminer') || button(tree,'Arrêter')).props.onPress; await Promise.all([confirm(),confirm()]);
   assert.deepEqual(a.calls,['complete','finish','trackingStopped']); assert.equal(a.navigations.length,1); assert.equal(a.navigations[0].pathname,'/barathon-stop-summary');
 });
 test('explicit Stop at last stop calls /stop without fabricating completion',async () => {
-  const a=active(); find(a.render(),n => n.type==='Header').props.onStopPress(); await button(a.render(),'Arrêter').props.onPress();
+  const a=await active(); find(a.render(),n => n.type==='Header').props.onStopPress(); await button(a.render(),'Arrêter').props.onPress();
   assert.deepEqual(a.calls,['stop','trackingStopped']);
 });
 test('failed final-stop validation prevents finish and summary navigation',async () => {
-  const a=active({ failCompletion:true }); find(a.render(),n => n.type==='Panel').props.onNextStep(); await button(a.render(),'Terminer').props.onPress();
+  const a=await active({ failCompletion:true }); find(a.render(),n => n.type==='Panel').props.onNextStep(); await button(a.render(),'Terminer').props.onPress();
   assert.deepEqual(a.calls,['complete']); assert.equal(a.navigations.length,0); assert.equal(a.alerts.at(-1)[0],'Erreur');
 });
 
 for (const state of ['started','completed','stopped','failed','deleted']) test(`active invitation ${state} revalidates lifecycle and code`,async () => {
-  const a=active({ invitationState:state }); await find(a.render(),n => n.type==='Header').props.onInvitePress();
+  const a=await active({ invitationState:state }); await find(a.render(),n => n.type==='Header').props.onInvitePress();
   const invite=find(a.render(),n => n.type==='Invite');
   assert.equal(invite.props.visible,state==='started');
   if (state==='started') assert.equal(invite.props.joinCode,'RUSH-FRESH');

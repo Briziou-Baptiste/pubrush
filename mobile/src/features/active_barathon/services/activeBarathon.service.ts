@@ -1,5 +1,6 @@
 import { authenticatedJsonRequest } from '../../../lib/apiClient';
-import { ActiveBarathonData } from '../types/activeBarathon.types';
+import type { ActiveBarathonData } from '../types/activeBarathon.types';
+import type { StopTimerAction } from '../utils/activeBarathon.timer';
 
 export async function getMyActiveBarathon() {
   return authenticatedJsonRequest<ActiveBarathonData | null>(
@@ -42,13 +43,14 @@ export async function completeBarathonStop(
   );
 }
 
-export async function advanceBarathonNextStep(barathonId: number) {
+export async function advanceBarathonNextStep(barathonId: number, expectedStopId?: number) {
+  const query = expectedStopId === undefined ? '' : `?expected_stop_id=${expectedStopId}`;
   return authenticatedJsonRequest<{
     success: boolean;
     completed_stop_id: number | null;
     next_stop_index: number;
     next_stop_id: number | null;
-  }>(`/barathons/${barathonId}/next-step`, {
+  }>(`/barathons/${barathonId}/next-step${query}`, {
     method: 'POST',
   });
 }
@@ -107,3 +109,34 @@ export async function addBarathonStop(
   );
 }
 
+export async function removeActiveBarathonParticipant(
+  barathonId: number,
+  userId: number
+) {
+  return authenticatedJsonRequest<ActiveBarathonData>(
+    `/barathons/${barathonId}/participants/${userId}`,
+    {
+      method: 'DELETE',
+    }
+  );
+}
+
+export async function updateStopTimer(
+  barathonId: number,
+  stopId: number,
+  version: number,
+  action: StopTimerAction,
+  durationSeconds?: number,
+) {
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 8000);
+  try {
+    await authenticatedJsonRequest<void>(`/barathons/${barathonId}/stops/${stopId}/timer`, {
+      method: 'POST',
+      signal: controller.signal,
+      body: JSON.stringify({ action, version, duration_seconds: durationSeconds }),
+    });
+  } finally {
+    clearTimeout(timeout);
+  }
+}

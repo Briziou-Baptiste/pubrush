@@ -42,16 +42,16 @@ def pg_photo_engine():
 def test_real_alembic_migration_and_rollback_on_postgres(pg_photo_engine):
     """
     P1-C : Vérification rigoureuse des migrations Alembic sur PostgreSQL réel.
-    1. Upgrade vers b1c2d3e4f5a6 : création des tables photo_*.
+    1. Upgrade vers head : création des tables photo_*.
     2. Vérification de l'existence des tables et colonnes.
     3. Downgrade vers a7b8c9d0e1f2 : suppression propre des tables photo_*.
     4. Vérification que l'ancien schéma et les données préexistantes sont intacts.
-    5. Re-upgrade vers b1c2d3e4f5a6 pour laisser la base de test opérationnelle.
+    5. Re-upgrade vers head pour laisser la base de test opérationnelle.
     """
     cfg = get_alembic_config(PG_TEST_URL)
 
     # 1. Appliquer d'abord la révision Photo
-    command.upgrade(cfg, "b1c2d3e4f5a6")
+    command.upgrade(cfg, "head")
 
     insp = inspect(pg_photo_engine)
     tables = insp.get_table_names()
@@ -79,8 +79,8 @@ def test_real_alembic_migration_and_rollback_on_postgres(pg_photo_engine):
     assert "users" in tables_post
     assert "barathons" in tables_post
 
-    # 3. Re-upgrade vers b1c2d3e4f5a6 pour la suite des tests
-    command.upgrade(cfg, "b1c2d3e4f5a6")
+    # 3. Re-upgrade vers head pour la suite des tests
+    command.upgrade(cfg, "head")
 
 
 def test_additive_schema_and_backward_compatibility_on_real_pg(pg_photo_engine):

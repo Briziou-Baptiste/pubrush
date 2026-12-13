@@ -46,7 +46,9 @@ export async function authenticatedJsonRequest<T>(
       typeof data?.detail === 'string'
         ? data.detail
         : 'Erreur serveur.';
-    throw new Error(message);
+    const err = new Error(message) as Error & { status?: number };
+    err.status = response.status;
+    throw err;
   }
 
   return data as T;

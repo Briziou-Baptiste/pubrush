@@ -1,6 +1,6 @@
 from fastapi import Depends, HTTPException
 from sqlalchemy import select
-from sqlalchemy.orm import Session, selectinload
+from sqlalchemy.orm import Session, joinedload, selectinload
 from app.db import get_db
 from app.models import Barathon, BarathonParticipant, User
 from app.api.deps.auth import get_current_user
@@ -13,12 +13,12 @@ def get_barathon_with_access(
     query = (
         select(Barathon)
         .options(
-            selectinload(Barathon.stops),
+            joinedload(Barathon.stops),
             selectinload(Barathon.participants).selectinload(BarathonParticipant.user)
         )
         .where(Barathon.id == barathon_id)
     )
-    barathon = db.scalar(query)
+    barathon = db.execute(query).unique().scalar_one_or_none()
     
     if not barathon:
         raise HTTPException(status_code=404, detail="Barathon introuvable")

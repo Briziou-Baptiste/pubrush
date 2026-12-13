@@ -2864,3 +2864,108 @@ test('[FIX-002] Home page exposes visible Rejoindre un barathon CTA linked to /j
     'Expected prominent hero CTA button linked to /join'
   );
 });
+
+test('guest chronometer ticks locally, reanchors after suspension, and never applies an old stage snapshot', async (t) => {
+  let mono = 100;
+  let wall = 4_000_000;
+  let server = 60_180_000;
+  let reads = 0;
+  let holdNextRead = false;
+  let resolveStaleRead;
+  const ticks = new Set();
+  const nativeSetInterval = global.setInterval;
+  const nativeClearInterval = global.clearInterval;
+  t.mock.method(performance, 'now', () => mono);
+  t.mock.method(Date, 'now', () => wall);
+  t.mock.method(global, 'setInterval', (callback, delay, ...args) => {
+    if (delay === 1000) {
+      ticks.add(callback);
+      return callback;
+    }
+    return nativeSetInterval(callback, delay, ...args);
+  });
+  t.mock.method(global, 'clearInterval', (id) => {
+    if (typeof id === 'function') ticks.delete(id);
+    else nativeClearInterval(id);
+  });
+  const a = { id: 401, name: 'Bar Alpha', latitude: 43.6, longitude: 1.44, stop_order: 1, is_completed: false };
+  const b = { ...a, id: 402, name: 'Bar Bravo', stop_order: 2 };
+  const base = {
+    id: 101, name: 'Soirée Chrono', status: 'started', join_code: 'CHRO01',
+    creator_username: 'Orga', stops_count: 2, participants_count: 2,
+  };
+  let stops = [a, b];
+  let timer = {
+    stop_id: a.id, version: 1, started_at_ms: 60_000_000,
+    deadline_at_ms: 60_600_000, paused_at_ms: null, duration_seconds: 600,
+  };
+  const json = (body) => ({ ok: true, status: 200, json: async () => body });
+  const env = setupJoinPageEnv({
+    code: 'CHRO01',
+    initialStorage: {
+      pubrush_guest_CHRO01: JSON.stringify({
+        token: 'synthetic-timer', user_id: 52, username: 'Invité', barathon_id: 101, barathon_name: base.name,
+      }),
+    },
+    fetchHandler: async (url) => {
+      if (url.endsWith('/by-code/CHRO01')) return json(base);
+      if (url.endsWith('/my-role')) return json({ role: null });
+      if (url.endsWith('/barathons/101')) {
+        reads += 1;
+        const response = json({ ...base, stops, stop_timer: { ...timer, server_now_ms: server } });
+        if (holdNextRead) {
+          holdNextRead = false;
+          return new Promise((resolve) => { resolveStaleRead = () => resolve(response); });
+        }
+        return response;
+      }
+      throw Error(`Unexpected request ${url}`);
+    },
+  });
+  const container = document.createElement('div');
+  document.body.appendChild(container);
+  const root = createRoot(container);
+  t.after(async () => {
+    await flush(() => root.unmount());
+    document.body.removeChild(container);
+    env.restoreConsole();
+  });
+  await flush(() => root.render(React.createElement(env.Page)));
+  await flush(() => env.sockets[0].open());
+  assert.match(container.textContent, /Temps restant07:00/);
+  const beforeTick = reads;
+  mono += 10_000;
+  wall += 10_000;
+  server += 10_000;
+  await flush(() => { for (const tick of ticks) tick(); });
+  assert.match(container.textContent, /Temps restant06:50/);
+  assert.equal(reads, beforeTick, 'a one-second display tick must not call REST');
+
+  function visibility(state) {
+    Object.defineProperty(global.document, 'visibilityState', { configurable: true, value: state });
+    document.dispatchEvent({ type: 'visibilitychange' });
+  }
+  await flush(() => visibility('hidden'));
+  assert.doesNotMatch(container.textContent, /06:50/);
+  server += 70_000;
+  wall -= 3_600_000;
+  await flush(() => visibility('visible'));
+  assert.match(container.textContent, /Temps restant05:40/);
+  timer = { ...timer, version: 2, paused_at_ms: server };
+  await flush(() => env.sockets[0].receive({ type: 'BARATHON_STOP_TIMER_UPDATED', barathon_id: 101 }));
+  assert.match(container.textContent, /Chrono en pause05:40/);
+
+  holdNextRead = true;
+  await flush(() => env.sockets[0].receive({ type: 'BARATHON_STOP_TIMER_UPDATED', barathon_id: 101 }));
+  assert.ok(resolveStaleRead);
+  stops = [{ ...a, is_completed: true }, b];
+  timer = { stop_id: b.id, version: 0, started_at_ms: null, deadline_at_ms: null, paused_at_ms: null, duration_seconds: 600 };
+  await flush(() => env.sockets[0].receive({
+    type: 'BARATHON_NEXT_STEP', barathon_id: 101,
+    payload: { completed_stop_id: a.id, next_stop_id: b.id, next_stop_index: 1 },
+  }));
+  assert.match(container.textContent, /Chrono en attente10:00/);
+  await flush(() => resolveStaleRead());
+  assert.match(container.textContent, /Chrono en attente10:00/);
+  assert.doesNotMatch(container.textContent, /Chrono en pause05:40/);
+});

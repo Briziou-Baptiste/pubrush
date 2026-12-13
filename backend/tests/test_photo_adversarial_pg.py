@@ -913,7 +913,7 @@ def test_adversarial_process_restart_with_new_aes_key_and_orphaned_cleanup(
 def test_adversarial_alembic_full_upgrade_downgrade_upgrade_cycle(pg_photo_engine):
     """
     Attaque 4.1 : Cycle complet Alembic sur PostgreSQL réel.
-    Upgrade b1c2d3e4f5a6 -> Downgrade a7b8c9d0e1f2 -> Upgrade b1c2d3e4f5a6.
+    Upgrade head -> Downgrade a7b8c9d0e1f2 -> Upgrade head.
     Vérification :
     - Application stricte des DDL (tables photo_*, index, contraintes).
     - Downgrade propre sans résidus ni corruption des tables coeur (users, barathons).
@@ -921,8 +921,8 @@ def test_adversarial_alembic_full_upgrade_downgrade_upgrade_cycle(pg_photo_engin
     """
     cfg = get_alembic_config(PG_TEST_URL)
 
-    # 1. Étape 1 : Upgrade vers b1c2d3e4f5a6
-    command.upgrade(cfg, "b1c2d3e4f5a6")
+    # 1. Étape 1 : Upgrade vers head
+    command.upgrade(cfg, "head")
 
     insp = inspect(pg_photo_engine)
     tables = insp.get_table_names()
@@ -968,8 +968,8 @@ def test_adversarial_alembic_full_upgrade_downgrade_upgrade_cycle(pg_photo_engin
     assert "barathons" in tables_post_down
     assert "barathon_participants" in tables_post_down
 
-    # 3. Étape 3 : Ré-upgrade vers b1c2d3e4f5a6 pour rétablir la base opérationnelle
-    command.upgrade(cfg, "b1c2d3e4f5a6")
+    # 3. Étape 3 : Ré-upgrade vers head pour rétablir la base opérationnelle
+    command.upgrade(cfg, "head")
 
     insp_final = inspect(pg_photo_engine)
     tables_final = insp_final.get_table_names()
