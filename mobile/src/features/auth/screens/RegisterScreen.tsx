@@ -1,6 +1,6 @@
 import { useUnsavedNavigation } from '../../../hooks/useUnsavedNavigation';
 import { useHeaderHeight } from '@react-navigation/elements';
-import { useNavigation, Link, router } from 'expo-router';
+import { useNavigation, Link } from 'expo-router';
 import type { NavigationProp, ParamListBase } from '@react-navigation/native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import * as WebBrowser from 'expo-web-browser';
@@ -35,9 +35,9 @@ export default function RegisterScreen() {
   useUnsavedNavigation(!authenticated && Boolean(email || username || password), !authenticated && loading);
   useEffect(() => {
     if (authenticated) {
-      router.replace('/home');
+      navigation.reset({ index: 0, routes: [{ name: 'home' }] });
     }
-  }, [authenticated]);
+  }, [authenticated, navigation]);
   const [usernameIsTaken, setUsernameIsTaken] = useState<boolean | null>(null);
 
   const normalizedEmail = useMemo(() => email.trim().toLowerCase(), [email]);

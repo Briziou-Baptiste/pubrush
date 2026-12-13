@@ -208,20 +208,26 @@ test('native Android date picker: dismissal cancels, selection confirms once and
 });
 
 test('successful login and registration clear the auth stack instead of returning to an obsolete form', async () => {
-  for (const screen of ['Login','Register']) {
+  const cases = [
+    { screen: 'Login', initialRoutes: [{ name: 'login' }] },
+    { screen: 'Login', initialRoutes: [{ name: 'login' }, { name: 'forgot-password' }, { name: 'login' }] },
+    { screen: 'Register', initialRoutes: [{ name: 'login' }, { name: 'register' }] },
+  ];
+  for (const { screen, initialRoutes } of cases) {
     const registering = screen === 'Register';
     const h = harness('ios', registering
       ? { 0: 'navigation@example.test', 1: 'Navigation', 2: 'test-password-only' }
       : { 0: 'navigation@example.test', 1: 'test-password-only' });
-    const nav = stack([{ name: 'login' }, ...(registering ? [{ name: 'register' }] : [])]);
+    const nav = stack(initialRoutes);
     let stored = false;
+    const unsavedCalls = [];
     const Screen = load(`features/auth/screens/${screen}Screen.tsx`, {
       react: h.hooks, 'react-native': { ...h.RN, SafeAreaView: 'SafeAreaView', Image: 'Image' },
       'react-native-safe-area-context': { SafeAreaView: 'SafeAreaView' },
       '@expo/vector-icons': { Ionicons: 'Icon' },
       '@react-navigation/native': {}, '@react-navigation/elements': { useHeaderHeight: () => 96 },
-      'expo-router': { Link: 'Link', useNavigation: () => nav, router: { replace: target => nav.reset({ index: 0, routes: [{ name: String(target).replace(/^\//, '') }] }) } }, 'expo-web-browser': {}, 'expo-secure-store': {},
-      '../../../hooks/useUnsavedNavigation': { useUnsavedNavigation() {} },
+      'expo-router': { Link: 'Link', useNavigation: () => nav, router: { replace: target => nav.dispatch(StackActions.replace(String(target).replace(/^\//, ''))) } }, 'expo-web-browser': {}, 'expo-secure-store': {},
+      '../../../hooks/useUnsavedNavigation': { useUnsavedNavigation: (...args) => unsavedCalls.push(args) },
       '../../../lib/api': { loginUser: async () => ({ access_token: 'fake-session' }), registerUser: async () => {}, checkUsernameAvailability: async () => true },
       '../../../lib/authStorage': { saveSession: async () => { stored = true; } },
     }).default;
@@ -229,10 +235,17 @@ test('successful login and registration clear the auth stack instead of returnin
     const submit = find(tree, n => n.type === 'TouchableOpacity' && find(n, c => c.type === 'Text' && c.props.children === (registering ? 'Créer mon compte' : 'Se connecter')));
     assert.ok(submit);
     await submit.props.onPress();
-    if (registering) { h.effects.length = 0; h.render(Screen); h.effects[0](); }
+    if (registering) {
+      assert.deepEqual(unsavedCalls[0], [true, false]);
+      h.effects.length = 0;
+      h.render(Screen);
+      assert.deepEqual(unsavedCalls.at(-1), [false, false]);
+      h.effects[0]();
+    }
     assert.equal(stored, true);
     assert.equal(h.alerts.length, 0);
     assert.deepEqual(nav.getState().routes.map(r => r.name), ['home']);
+    assert.equal(nav.canGoBack(), false);
   }
 });
 

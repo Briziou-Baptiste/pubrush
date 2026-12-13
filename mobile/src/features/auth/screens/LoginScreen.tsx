@@ -1,4 +1,4 @@
-import { useNavigation, Link, router } from 'expo-router';
+import { useNavigation, Link } from 'expo-router';
 import type { NavigationProp, ParamListBase } from '@react-navigation/native';
 //
 //  HomeScreen.tsx
@@ -59,7 +59,7 @@ export default function LoginScreen() {
       });
 
       await saveSession(result.access_token);
-      router.replace('/home');
+      navigation.reset({ index: 0, routes: [{ name: 'home' }] });
     } catch (error) {
       Alert.alert(
         'Connexion impossible',

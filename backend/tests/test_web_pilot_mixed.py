@@ -590,3 +590,407 @@ def test_disconnect_and_close_does_not_block_on_slow_websocket_close():
     asyncio.run(scenario())
 
 
+class _RecordingFakeWebSocket:
+    """Async fake WebSocket recording payloads, timestamps, and close frames."""
+
+    def __init__(self, send_delay: float = 0.0, send_error=None, close_delay: float = 0.0):
+        import asyncio
+
+        self.send_delay = send_delay
+        self.send_error = send_error
+        self.close_delay = close_delay
+        self.messages = []
+        self.received_at = []
+        self.close_calls = []
+        self.send_started = asyncio.Event()
+
+    async def accept(self):
+        return None
+
+    async def send_json(self, payload):
+        import asyncio
+
+        self.send_started.set()
+        if self.send_delay > 0:
+            await asyncio.sleep(self.send_delay)
+        if self.send_error is not None:
+            raise self.send_error
+        self.received_at.append(time.monotonic())
+        self.messages.append(payload)
+
+    async def close(self, code: int = 1000, reason: str = ""):
+        import asyncio
+
+        self.close_calls.append((code, reason))
+        if self.close_delay > 0:
+            await asyncio.sleep(self.close_delay)
+
+
+def _ordered_blocked_and_fast_sockets(blocked_delay: float = 5.0, fast_count: int = 2):
+    """Return (ws_blocked, fast_sockets) ordered so set iteration visits ws_blocked first."""
+    while True:
+        ws_blocked = _RecordingFakeWebSocket(send_delay=blocked_delay)
+        fast_sockets = [_RecordingFakeWebSocket() for _ in range(fast_count)]
+        if list({ws_blocked, *fast_sockets})[0] is ws_blocked:
+            return ws_blocked, fast_sockets
+
+
+async def _cleanup_ws_manager_state(mgr, barathon_ids=(), user_ids=()):
+    import asyncio
+
+    for task in list(mgr._broadcast_tasks) + list(mgr._closing_tasks):
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+
+    for b_id in barathon_ids:
+        for ws in list(mgr.barathon_connections.get(b_id, set())):
+            mgr.socket_barathon_user.pop(ws, None)
+        mgr.barathon_connections.pop(b_id, None)
+        mgr.barathon_user_sockets.pop(b_id, None)
+        mgr.clear_barathon_locations(b_id)
+
+    for u_id in user_ids:
+        mgr.user_connections.pop(u_id, None)
+
+
+def test_ws_manager_broadcast_to_barathon_is_concurrent_and_bounded():
+    import asyncio
+    from app.websocket.manager import WSManager
+
+    async def scenario():
+        mgr = WSManager()
+        ws_blocked, (ws_fast_1, ws_fast_2) = _ordered_blocked_and_fast_sockets(
+            blocked_delay=5.0, fast_count=2
+        )
+        await mgr.connect_barathon(301, 10, ws_blocked)
+        await mgr.connect_barathon(301, 11, ws_fast_1)
+        await mgr.connect_barathon(301, 12, ws_fast_2)
+
+        payload = {
+            "type": "FRIEND_LOCATION_EXPIRED",
+            "barathon_id": 301,
+            "payload": {"user_id": 99},
+        }
+        start = time.monotonic()
+        await mgr.broadcast_to_barathon(301, payload)
+        elapsed = time.monotonic() - start
+
+        try:
+            assert elapsed < 0.6, f"broadcast_to_barathon stalled for {elapsed:.3f}s"
+            assert ws_blocked.send_started.is_set()
+            assert ws_blocked.messages == []
+            for ws_fast in (ws_fast_1, ws_fast_2):
+                assert ws_fast.messages == [payload]
+                assert len(ws_fast.received_at) == 1
+                assert (ws_fast.received_at[0] - start) < 0.15
+            assert len(mgr._broadcast_tasks) == 1
+        finally:
+            await _cleanup_ws_manager_state(mgr, barathon_ids=(301,), user_ids=(10, 11, 12))
+
+        # Secondary per-socket send timeout and send exception detach stalled/dead peers cleanly.
+        mgr2 = WSManager()
+        mgr2.DEFAULT_SEND_TIMEOUT_SECONDS = 0.05
+        ws_slow = _RecordingFakeWebSocket(send_delay=5.0)
+        ws_dead = _RecordingFakeWebSocket(send_error=RuntimeError("broken pipe"))
+        ws_ok = _RecordingFakeWebSocket()
+        await mgr2.connect_barathon(302, 20, ws_slow)
+        await mgr2.connect_barathon(302, 21, ws_dead)
+        await mgr2.connect_barathon(302, 22, ws_ok)
+
+        try:
+            start2 = time.monotonic()
+            await mgr2.broadcast_to_barathon(302, payload, timeout_seconds=0.02)
+            assert ws_ok.messages == [payload]
+            assert (ws_ok.received_at[0] - start2) < 0.15
+            assert ws_dead not in mgr2.barathon_connections.get(302, set())
+
+            await asyncio.sleep(0.08)
+            assert ws_slow not in mgr2.barathon_connections.get(302, set())
+            assert ws_slow not in mgr2.socket_barathon_user
+            assert 20 not in mgr2.barathon_user_sockets.get(302, {})
+            assert mgr2._broadcast_tasks == set()
+        finally:
+            await _cleanup_ws_manager_state(mgr2, barathon_ids=(302,), user_ids=(20, 21, 22))
+
+    asyncio.run(scenario())
+
+
+def test_remove_participant_async_route_not_blocked_by_stalled_peer(
+    db_session, test_user, test_user_2
+):
+    import asyncio
+    import httpx
+    from app.db import get_db
+    from app.main import app
+
+    barathon = _create_barathon(db_session, test_user, "PILOT-WSS-REM", status="started")
+    db_session.add(
+        BarathonParticipant(barathon_id=barathon.id, user_id=test_user_2.id, role="participant")
+    )
+    db_session.commit()
+
+    orga_token = create_access_token({"sub": str(test_user.id)})
+    revoked_token = create_access_token({"sub": str(test_user_2.id)})
+
+    def override_get_db():
+        try:
+            yield db_session
+        finally:
+            pass
+
+    async def scenario():
+        app.dependency_overrides[get_db] = override_get_db
+        ws_revoked = _RecordingFakeWebSocket()
+        ws_blocked, (ws_fast_1, ws_fast_2) = _ordered_blocked_and_fast_sockets(
+            blocked_delay=5.0, fast_count=2
+        )
+
+        await ws_manager.connect_barathon(barathon.id, test_user_2.id, ws_revoked)
+        await ws_manager.connect_barathon(barathon.id, test_user.id, ws_blocked)
+        await ws_manager.connect_barathon(barathon.id, test_user.id + 100, ws_fast_1)
+        await ws_manager.connect_barathon(barathon.id, test_user.id + 101, ws_fast_2)
+        ws_manager.set_user_location(
+            barathon.id,
+            test_user_2.id,
+            {"user_id": test_user_2.id, "latitude": 43.6041, "longitude": 1.4441},
+        )
+
+        transport = httpx.ASGITransport(app=app)
+        try:
+            async with httpx.AsyncClient(transport=transport, base_url="http://test") as ac:
+                start = time.monotonic()
+                del_res = await ac.delete(
+                    f"/barathons/{barathon.id}/participants/{test_user_2.id}",
+                    headers={"Authorization": f"Bearer {orga_token}"},
+                )
+                elapsed = time.monotonic() - start
+
+                assert del_res.status_code == 200
+                assert elapsed < 0.8, f"DELETE participant stalled for {elapsed:.3f}s"
+
+                # Immediate RAM purge and DB deletion
+                assert ws_manager.get_barathon_locations(barathon.id) == []
+                assert test_user_2.id not in ws_manager.barathon_locations.get(barathon.id, {})
+                db_session.expire_all()
+                assert (
+                    db_session.query(BarathonParticipant)
+                    .filter_by(barathon_id=barathon.id, user_id=test_user_2.id)
+                    .first()
+                    is None
+                )
+
+                after_get = await ac.get(
+                    f"/barathons/{barathon.id}",
+                    headers={"Authorization": f"Bearer {revoked_token}"},
+                )
+                assert after_get.status_code == 403
+
+                # Revoked socket closed with 1008 and never receives FRIEND_LOCATION_EXPIRED
+                assert ws_revoked.close_calls == [(1008, "Removed from barathon")]
+                assert ws_revoked.messages == []
+
+                # Fast peers receive expiry immediately despite blocked peer
+                expected_msg = {
+                    "type": "FRIEND_LOCATION_EXPIRED",
+                    "barathon_id": barathon.id,
+                    "payload": {"user_id": test_user_2.id},
+                }
+                assert ws_blocked.send_started.is_set()
+                assert ws_blocked.messages == []
+                for ws_fast in (ws_fast_1, ws_fast_2):
+                    assert ws_fast.messages == [expected_msg]
+                    assert (ws_fast.received_at[0] - start) < 0.15
+        finally:
+            await _cleanup_ws_manager_state(
+                ws_manager,
+                barathon_ids=(barathon.id,),
+                user_ids=(test_user.id, test_user_2.id),
+            )
+            app.dependency_overrides.clear()
+
+    asyncio.run(scenario())
+
+
+def test_delete_me_async_route_across_multiple_barathons_with_stalled_peers(
+    db_session, test_user, test_user_2
+):
+    import asyncio
+    import httpx
+    from sqlalchemy import func
+    from app.db import get_db
+    from app.main import app
+    from app.models import PasswordResetToken, User
+
+    barathons = [
+        _create_barathon(db_session, test_user, f"PILOT-ME-{idx}", status="started")
+        for idx in range(5)
+    ]
+    for b in barathons:
+        db_session.add(
+            BarathonParticipant(barathon_id=b.id, user_id=test_user_2.id, role="participant")
+        )
+    db_session.add(
+        PasswordResetToken(
+            email=test_user_2.email,
+            token="123456",
+            expires_at=datetime.now(timezone.utc).replace(tzinfo=None) + timedelta(hours=1),
+        )
+    )
+    db_session.commit()
+
+    deleted_user_id = test_user_2.id
+    deleted_email = test_user_2.email
+    disposable_token = create_access_token({"sub": str(deleted_user_id)})
+    barathon_ids = [b.id for b in barathons]
+
+    def override_get_db():
+        try:
+            yield db_session
+        finally:
+            pass
+
+    async def scenario():
+        app.dependency_overrides[get_db] = override_get_db
+        ws_me = _RecordingFakeWebSocket()
+        await ws_manager.connect_user(deleted_user_id, ws_me)
+
+        room_sockets = []
+        for idx, b in enumerate(barathons):
+            ws_user_room = _RecordingFakeWebSocket()
+            ws_blocked, (ws_fast_1, ws_fast_2) = _ordered_blocked_and_fast_sockets(
+                blocked_delay=5.0, fast_count=2
+            )
+            await ws_manager.connect_barathon(b.id, deleted_user_id, ws_user_room)
+            await ws_manager.connect_barathon(b.id, test_user.id, ws_blocked)
+            await ws_manager.connect_barathon(b.id, test_user.id + 200 + idx, ws_fast_1)
+            await ws_manager.connect_barathon(b.id, test_user.id + 300 + idx, ws_fast_2)
+            ws_manager.set_user_location(
+                b.id,
+                deleted_user_id,
+                {"user_id": deleted_user_id, "latitude": 43.6041 + idx * 0.001, "longitude": 1.4441},
+            )
+            room_sockets.append((b.id, ws_user_room, ws_blocked, ws_fast_1, ws_fast_2))
+
+        transport = httpx.ASGITransport(app=app)
+        try:
+            async with httpx.AsyncClient(transport=transport, base_url="http://test") as ac:
+                start = time.monotonic()
+                del_res = await ac.delete(
+                    "/me",
+                    headers={"Authorization": f"Bearer {disposable_token}"},
+                )
+                elapsed = time.monotonic() - start
+
+                assert del_res.status_code == 200
+                assert elapsed < 0.8, f"DELETE /me across 5 barathons stalled for {elapsed:.3f}s"
+
+                # All RAM locations purged immediately across every barathon
+                for b_id in barathon_ids:
+                    assert ws_manager.get_barathon_locations(b_id) == []
+                    assert deleted_user_id not in ws_manager.barathon_locations.get(b_id, {})
+
+                # DB user, participant memberships, and password reset tokens purged
+                db_session.expire_all()
+                assert db_session.get(User, deleted_user_id) is None
+                assert (
+                    db_session.query(BarathonParticipant)
+                    .filter_by(user_id=deleted_user_id)
+                    .all()
+                    == []
+                )
+                assert (
+                    db_session.query(PasswordResetToken)
+                    .filter(func.lower(PasswordResetToken.email) == deleted_email.lower())
+                    .all()
+                    == []
+                )
+
+                # Deleted user's JWT is immediately rejected with 401
+                me_res = await ac.get(
+                    "/me",
+                    headers={"Authorization": f"Bearer {disposable_token}"},
+                )
+                assert me_res.status_code == 401
+
+                # Deleted user's /ws/me and /ws/barathons/{id} sockets closed 1008 with no broadcast
+                assert ws_me.close_calls == [(1008, "User deleted")]
+                assert ws_me.messages == []
+                for b_id, ws_user_room, ws_blocked, ws_fast_1, ws_fast_2 in room_sockets:
+                    assert ws_user_room.close_calls == [(1008, "User deleted")]
+                    assert ws_user_room.messages == []
+                    assert ws_blocked.send_started.is_set()
+                    assert ws_blocked.messages == []
+
+                    expected_msg = {
+                        "type": "FRIEND_LOCATION_EXPIRED",
+                        "barathon_id": b_id,
+                        "payload": {"user_id": deleted_user_id},
+                    }
+                    for ws_fast in (ws_fast_1, ws_fast_2):
+                        assert ws_fast.messages == [expected_msg]
+                        assert (ws_fast.received_at[0] - start) < 0.15
+        finally:
+            await _cleanup_ws_manager_state(
+                ws_manager,
+                barathon_ids=barathon_ids,
+                user_ids=(deleted_user_id, test_user.id),
+            )
+            app.dependency_overrides.clear()
+
+    asyncio.run(scenario())
+
+
+def test_location_expiry_watcher_uses_bounded_batch_broadcast(monkeypatch):
+    import asyncio
+    from app.core import lifespan as lifespan_mod
+
+    async def scenario():
+        barathon_ids = (401, 402, 403)
+        rooms = []
+        for idx, b_id in enumerate(barathon_ids):
+            ws_blocked, (ws_fast,) = _ordered_blocked_and_fast_sockets(
+                blocked_delay=5.0, fast_count=1
+            )
+            await ws_manager.connect_barathon(b_id, 1000 + idx, ws_blocked)
+            await ws_manager.connect_barathon(b_id, 2000 + idx, ws_fast)
+            ws_manager.set_user_location(
+                b_id,
+                3000 + idx,
+                {"user_id": 3000 + idx, "latitude": 43.6, "longitude": 1.4},
+                recorded_at=time.time() - 120.0,
+            )
+            rooms.append((b_id, 3000 + idx, ws_blocked, ws_fast))
+
+        async def stop_after_one_iteration(_seconds):
+            raise asyncio.CancelledError
+
+        monkeypatch.setattr(lifespan_mod.asyncio, "sleep", stop_after_one_iteration)
+
+        try:
+            start = time.monotonic()
+            try:
+                await lifespan_mod.location_expiry_watcher(interval_seconds=15, max_age_seconds=60.0)
+            except asyncio.CancelledError:
+                pass
+            elapsed = time.monotonic() - start
+
+            assert elapsed < 0.6, f"location_expiry_watcher stalled for {elapsed:.3f}s"
+            for b_id, expired_uid, ws_blocked, ws_fast in rooms:
+                assert ws_manager.get_barathon_locations(b_id) == []
+                assert ws_blocked.send_started.is_set()
+                assert ws_fast.messages == [
+                    {
+                        "type": "FRIEND_LOCATION_EXPIRED",
+                        "barathon_id": b_id,
+                        "payload": {"user_id": expired_uid},
+                    }
+                ]
+                assert (ws_fast.received_at[0] - start) < 0.15
+        finally:
+            await _cleanup_ws_manager_state(ws_manager, barathon_ids=barathon_ids)
+
+    asyncio.run(scenario())
+
