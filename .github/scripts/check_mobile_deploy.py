@@ -4,7 +4,9 @@
 Rules:
 - Never publish on pull_request or on any ref other than refs/heads/main.
 - On workflow_dispatch on refs/heads/main, publish only when MANUAL_PUBLISH == "true".
-- On push to refs/heads/main, publish only when the git diff between BEFORE_SHA
+- On push to refs/heads/main, if PAUSE_AUTO_EAS_PREVIEW is truthy ("true", "1", "yes", "on"),
+  suspend automatic EAS Preview publication cleanly without affecting CI validation jobs.
+- Otherwise on push to refs/heads/main, publish only when the git diff between BEFORE_SHA
   and AFTER_SHA includes at least one mobile runtime/config/dependency/asset file.
 - Pure documentation, backend, web, Kubernetes, CI workflow, or mobile-only test/lint
   changes must not trigger automatic EAS Preview publication.
@@ -102,6 +104,13 @@ def _git_changed_files(repo_dir: Path, before_sha: str, after_sha: str) -> List[
     return [entry for entry in raw_entries if entry]
 
 
+TRUTHY_FLAGS = frozenset({"1", "true", "yes", "on"})
+
+
+def _is_truthy(value: str) -> bool:
+    return value.strip().lower() in TRUTHY_FLAGS
+
+
 def evaluate_delivery(
     *,
     event_name: str,
@@ -109,6 +118,7 @@ def evaluate_delivery(
     before_sha: str = "",
     after_sha: str = "",
     manual_publish: str = "",
+    pause_auto_eas_preview: str = "",
     repo_dir: Optional[Path] = None,
 ) -> DeliveryDecision:
     event = event_name.strip()
@@ -126,6 +136,9 @@ def evaluate_delivery(
 
     if target_ref != "refs/heads/main":
         return DeliveryDecision(False, "ref_not_main")
+
+    if _is_truthy(pause_auto_eas_preview):
+        return DeliveryDecision(False, "auto_eas_preview_paused")
 
     before = before_sha.strip()
     after = after_sha.strip()
@@ -164,6 +177,7 @@ def main() -> int:
         before_sha=os.environ.get("BEFORE_SHA", ""),
         after_sha=os.environ.get("AFTER_SHA", ""),
         manual_publish=os.environ.get("MANUAL_PUBLISH", ""),
+        pause_auto_eas_preview=os.environ.get("PAUSE_AUTO_EAS_PREVIEW", ""),
         repo_dir=Path.cwd(),
     )
     write_github_outputs(result, os.environ.get("GITHUB_OUTPUT"))
