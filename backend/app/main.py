@@ -545,14 +545,19 @@ async def delete_my_account(
 
     # Disconnect, close active WebSockets, purge RAM locations, and expire markers for peers
     await ws_manager.disconnect_and_close_user(target_user_id, code=1008, reason="User deleted")
-    for b_id in affected_barathon_ids:
-        await ws_manager.broadcast_to_barathon(
-            b_id,
-            {
-                "type": "FRIEND_LOCATION_EXPIRED",
-                "barathon_id": b_id,
-                "payload": {"user_id": target_user_id},
-            },
+    if affected_barathon_ids:
+        await ws_manager.broadcast_many_to_barathons(
+            [
+                (
+                    b_id,
+                    {
+                        "type": "FRIEND_LOCATION_EXPIRED",
+                        "barathon_id": b_id,
+                        "payload": {"user_id": target_user_id},
+                    },
+                )
+                for b_id in sorted(affected_barathon_ids)
+            ]
         )
 
     return {"message": "Votre compte et toutes vos données associées ont été supprimés conformément au RGPD."}

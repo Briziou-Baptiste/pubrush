@@ -15,6 +15,9 @@ def location_clock_ms() -> float:
 
 
 class WSManager:
+    DEFAULT_BROADCAST_TIMEOUT_SECONDS = 0.2
+    DEFAULT_SEND_TIMEOUT_SECONDS = 2.0
+
     def __init__(self):
         self.user_connections: dict[int, set[WebSocket]] = defaultdict(set)
         self.barathon_connections: dict[int, set[WebSocket]] = defaultdict(set)
@@ -23,6 +26,7 @@ class WSManager:
         self.barathon_locations: dict[int, dict[int, dict]] = defaultdict(dict)
         self.barathon_location_timestamps: dict[int, dict[int, float]] = defaultdict(dict)
         self._closing_tasks: set[asyncio.Task] = set()
+        self._broadcast_tasks: set[asyncio.Task] = set()
 
     def set_user_location(
         self,
@@ -173,6 +177,22 @@ class WSManager:
         except Exception:
             pass
 
+    async def _run_bounded_tasks(
+        self,
+        coros: list,
+        tracking_set: set[asyncio.Task],
+        timeout_seconds: float,
+    ) -> None:
+        if not coros:
+            return
+        tasks: set[asyncio.Task] = set()
+        for coro in coros:
+            task = asyncio.create_task(coro)
+            tracking_set.add(task)
+            task.add_done_callback(tracking_set.discard)
+            tasks.add(task)
+        await asyncio.wait(tasks, timeout=timeout_seconds)
+
     async def _close_sockets(
         self,
         sockets: list[WebSocket],
@@ -180,17 +200,13 @@ class WSManager:
         reason: str,
         handshake_wait_seconds: float = 0.2,
     ) -> None:
-        if not sockets:
-            return
-        tasks: set[asyncio.Task] = set()
-        for ws in sockets:
-            task = asyncio.create_task(self._safe_close_socket(ws, code=code, reason=reason))
-            self._closing_tasks.add(task)
-            task.add_done_callback(self._closing_tasks.discard)
-            tasks.add(task)
         # Wait briefly for responsive clients/TestClient without letting dead/half-open
         # sockets stall HTTP deletion or revocation endpoints for Uvicorn's 10s close_timeout.
-        await asyncio.wait(tasks, timeout=handshake_wait_seconds)
+        await self._run_bounded_tasks(
+            [self._safe_close_socket(ws, code=code, reason=reason) for ws in sockets],
+            self._closing_tasks,
+            handshake_wait_seconds,
+        )
 
     def _pop_barathon_user_sockets(self, barathon_id: int, user_id: int) -> list[WebSocket]:
         user_map = self.barathon_user_sockets.get(barathon_id)
@@ -252,12 +268,44 @@ class WSManager:
         for ws in dead:
             self.disconnect_user(user_id, ws)
 
-    async def broadcast_to_barathon(self, barathon_id: int, payload: dict):
-        dead = []
-        for ws in list(self.barathon_connections.get(barathon_id, set())):
-            try:
-                await ws.send_json(payload)
-            except Exception:
-                dead.append(ws)
-        for ws in dead:
+    async def _send_barathon_json(
+        self,
+        barathon_id: int,
+        ws: WebSocket,
+        payload: dict,
+    ) -> None:
+        """Send JSON to one room socket under a secondary hard timeout and detach on failure."""
+        try:
+            await asyncio.wait_for(
+                ws.send_json(payload),
+                timeout=self.DEFAULT_SEND_TIMEOUT_SECONDS,
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception:
             self.disconnect_barathon(barathon_id, ws)
+
+    async def broadcast_many_to_barathons(
+        self,
+        broadcasts: list[tuple[int, dict]],
+        timeout_seconds: float = DEFAULT_BROADCAST_TIMEOUT_SECONDS,
+    ) -> None:
+        """Concurrently broadcast payloads across barathon rooms within one global timeout."""
+        coros = [
+            self._send_barathon_json(barathon_id, ws, payload)
+            for barathon_id, payload in broadcasts
+            for ws in list(self.barathon_connections.get(barathon_id, set()))
+        ]
+        await self._run_bounded_tasks(coros, self._broadcast_tasks, timeout_seconds)
+
+    async def broadcast_to_barathon(
+        self,
+        barathon_id: int,
+        payload: dict,
+        timeout_seconds: float = DEFAULT_BROADCAST_TIMEOUT_SECONDS,
+    ) -> None:
+        """Concurrently broadcast a payload to all sockets in one barathon room."""
+        await self.broadcast_many_to_barathons(
+            [(barathon_id, payload)],
+            timeout_seconds=timeout_seconds,
+        )
