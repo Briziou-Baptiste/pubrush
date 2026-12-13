@@ -44,6 +44,7 @@ jobs:
           BEFORE_SHA: ${{ github.event.before }}
           AFTER_SHA: ${{ github.sha }}
           MANUAL_PUBLISH: ${{ inputs.publish_mobile_preview }}
+          PAUSE_AUTO_EAS_PREVIEW: ${{ vars.PAUSE_AUTO_EAS_PREVIEW }}
         run: python3 .github/scripts/check_mobile_deploy.py
 
   # --- PHASE 1 : VALIDATION TESTS BACKEND & INVARIANTS MONOPOD ---

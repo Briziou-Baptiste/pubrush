@@ -701,6 +701,72 @@ class DeploymentScripts(unittest.TestCase):
             self.assertIn("decision=mobile_runtime_changes_detected", out_file.read_text())
             self.assertIn("mobile/src/App.tsx", proc.stdout)
 
+            # 15. Explicit reversible pause of automatic EAS preview on push to main
+            for flag in ("true", "TRUE", "1", "yes", "on"):
+                res = module.evaluate_delivery(
+                    event_name="push",
+                    ref="refs/heads/main",
+                    before_sha=c_mob_meta,
+                    after_sha=c_mob,
+                    pause_auto_eas_preview=flag,
+                    repo_dir=repo,
+                )
+                self.assertFalse(res.should_deploy_mobile)
+                self.assertEqual(res.decision, "auto_eas_preview_paused")
+
+            # Non-truthy pause values preserve normal automatic mobile detection
+            for flag in ("", "false", "0", "off"):
+                res = module.evaluate_delivery(
+                    event_name="push",
+                    ref="refs/heads/main",
+                    before_sha=c_mob_meta,
+                    after_sha=c_mob,
+                    pause_auto_eas_preview=flag,
+                    repo_dir=repo,
+                )
+                self.assertTrue(res.should_deploy_mobile)
+                self.assertEqual(res.decision, "mobile_runtime_changes_detected")
+
+            # Manual workflow_dispatch on main remains explicitly available while auto push is paused
+            res = module.evaluate_delivery(
+                event_name="workflow_dispatch",
+                ref="refs/heads/main",
+                manual_publish="true",
+                pause_auto_eas_preview="true",
+                repo_dir=repo,
+            )
+            self.assertTrue(res.should_deploy_mobile)
+            self.assertEqual(res.decision, "manual_dispatch_main")
+
+            # CLI honors PAUSE_AUTO_EAS_PREVIEW=true in GITHUB_OUTPUT
+            paused_out = Path(tmp) / "github_output_paused.txt"
+            paused_env = env.copy()
+            paused_env.update({
+                "PAUSE_AUTO_EAS_PREVIEW": "true",
+                "GITHUB_OUTPUT": str(paused_out),
+            })
+            subprocess.run(
+                [sys.executable, str(script_path)],
+                cwd=repo,
+                env=paused_env,
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            self.assertIn("should_deploy_mobile=false", paused_out.read_text())
+            self.assertIn("decision=auto_eas_preview_paused", paused_out.read_text())
+
+            # Workflow wires repository variable PAUSE_AUTO_EAS_PREVIEW into detect-mobile-changes
+            workflow = yaml.safe_load((ROOT / ".github/workflows/deploy.yml").read_text())
+            detect_step = next(
+                s for s in workflow["jobs"]["detect-mobile-changes"]["steps"]
+                if s.get("id") == "detect"
+            )
+            self.assertEqual(
+                detect_step["env"]["PAUSE_AUTO_EAS_PREVIEW"],
+                "${{ vars.PAUSE_AUTO_EAS_PREVIEW }}",
+            )
+
     def test_ci_all_workflows_are_validation_only(self):
         workflows = list((ROOT / ".github/workflows").glob("*.y*ml"))
         self.assertEqual([f.name for f in workflows], ["deploy.yml"])
