@@ -1,3 +1,5 @@
+import type { StopTimerSnapshot } from "./stopTimer";
+
 export type BarathonStatus =
   | "planned"
   | "started"
@@ -68,6 +70,7 @@ export interface BarathonDetail {
   join_code?: string | null;
   participants?: BarathonParticipantSummary[];
   stops: BarathonStop[];
+  stop_timer?: StopTimerSnapshot | null;
 }
 
 export interface GuestSession {
@@ -140,6 +143,7 @@ export type ReconcileReason =
 export type ReconcileOutcome = "active" | "terminal" | "revoked" | "network_error";
 
 export type BarathonWSMessage =
+  | { type: "BARATHON_STOP_TIMER_UPDATED"; barathon_id: number }
   | {
       type: "PONG";
       ping_id?: number | string;

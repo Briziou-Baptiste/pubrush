@@ -212,9 +212,11 @@ export async function fetchBarathonRoles(barathonId: number, token: string): Pro
 }
 
 
-export async function fetchBarathon(barathonId: number, token: string): Promise<any> {
+export async function fetchBarathon(barathonId: number, token: string, signal?: AbortSignal): Promise<any> {
   const response = await fetch(`${API_BASE_URL}/barathons/${barathonId}`, {
     method: 'GET',
+    signal,
+    cache: 'no-store',
     headers: {
       Authorization: `Bearer ${token}`,
     },

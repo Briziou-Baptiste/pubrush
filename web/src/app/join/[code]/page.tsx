@@ -63,6 +63,14 @@ import {
   WsMessageMeta,
 } from "@/lib/barathon/wsClient";
 import { useGuestGeolocation } from "@/lib/barathon/useGuestGeolocation";
+import {
+  anchorStopTimer,
+  clockIsContinuous,
+  remainingStopSeconds,
+  sampleStopTimerClock,
+  type StopTimerSample,
+} from "@/lib/barathon/stopTimer";
+import StopTimer from "@/components/barathon/StopTimer";
 
 const GuestBarathonMap = dynamic(
   () => import("@/components/barathon/GuestBarathonMap"),
@@ -108,6 +116,13 @@ export default function JoinBarathonPage() {
 
   const [session, setSession] = useState<GuestSession | null>(null);
   const [stops, setStops] = useState<BarathonStop[]>([]);
+  const [timerSample, setTimerSample] = useState<{
+    epoch: number;
+    value: StopTimerSample;
+  } | null>(null);
+  const [timerSeconds, setTimerSeconds] = useState(0);
+  const supportsTimerRef = useRef(false);
+  const timerClockEpoch = useRef(0);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
   const [wsStatus, setWsStatus] = useState<WsConnectionStatus>("idle");
   const [terminalLocked, setTerminalLocked] = useState(false);
@@ -144,6 +159,7 @@ export default function JoinBarathonPage() {
     sessionEpoch: number;
     connectionGen: number | undefined;
     stateVersion: number;
+    timerClockEpoch: number;
     promise: Promise<ReconcileOutcome>;
   } | null>(null);
   const reconcileSeqRef = useRef(0);
@@ -551,6 +567,7 @@ export default function JoinBarathonPage() {
       }
 
       const versionAtStart = stateVersionRef.current;
+      const timerEpochAtSend = timerClockEpoch.current;
 
       // Coalesce redundant concurrent reconciles ONLY for the exact same context,
       // session epoch, business state version, and compatible WS connection generation
@@ -570,6 +587,7 @@ export default function JoinBarathonPage() {
         existing.code === codeAtStart &&
         existing.sessionKey === sessionKeyAtStart &&
         existing.sessionEpoch === sessionEpochAtStart &&
+        existing.timerClockEpoch === timerEpochAtSend &&
         existing.stateVersion === versionAtStart
       ) {
         return existing.promise;
@@ -588,6 +606,7 @@ export default function JoinBarathonPage() {
       const runPromise = (async (): Promise<ReconcileOutcome> => {
         setReconciling(true);
         try {
+          const sent = sampleStopTimerClock();
           const res = await fetchJsonWithTimeout<BarathonDetail>(
             `${API_BASE_URL}/barathons/${targetBarathonId}`,
             {
@@ -685,6 +704,14 @@ export default function JoinBarathonPage() {
             wsClientRef.current.getConnectionGeneration() !== connectionGen
           ) {
             return "active";
+          }
+
+          supportsTimerRef.current = detail.stop_timer !== undefined;
+          if (timerEpochAtSend === timerClockEpoch.current && document.visibilityState !== "hidden") {
+            const received = sampleStopTimerClock();
+            const value = anchorStopTimer(detail.stop_timer, sent, received);
+            setTimerSample(value ? { epoch: sessionEpochAtStart, value } : null);
+            if (value) setTimerSeconds(remainingStopSeconds(value, received.monoMs));
           }
 
           stopsRef.current = orderedStops;
@@ -827,6 +854,7 @@ export default function JoinBarathonPage() {
         sessionEpoch: sessionEpochAtStart,
         connectionGen,
         stateVersion: versionAtStart,
+        timerClockEpoch: timerEpochAtSend,
         promise: runPromise,
       };
 
@@ -839,6 +867,51 @@ export default function JoinBarathonPage() {
       lockTerminalState,
     ]
   );
+
+  const refreshTimer = useCallback(() => {
+    return reconcileBarathonState("event", wsClientRef.current?.getConnectionGeneration());
+  }, [reconcileBarathonState]);
+
+  useEffect(() => {
+    if (!session?.token || isTerminal || isRevoked) return;
+    function invalidateTimer() {
+      timerClockEpoch.current += 1;
+      setTimerSample(null);
+    }
+    function refreshOnResume() {
+      if (supportsTimerRef.current && navigator.onLine && document.visibilityState !== "hidden") {
+        void reconcileBarathonState("foreground", wsClientRef.current?.getConnectionGeneration());
+      }
+    }
+    function onVisibilityChange() {
+      if (document.visibilityState === "hidden") invalidateTimer();
+      else refreshOnResume();
+    }
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    window.addEventListener("pagehide", invalidateTimer);
+    window.addEventListener("pageshow", refreshOnResume);
+    return () => {
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+      window.removeEventListener("pagehide", invalidateTimer);
+      window.removeEventListener("pageshow", refreshOnResume);
+    };
+  }, [session?.token, isTerminal, isRevoked, reconcileBarathonState]);
+
+  const timer = timerSample?.epoch === sessionEpochRef.current ? timerSample.value : null;
+  useEffect(() => {
+    if (!timer || isTerminal || isRevoked ||
+        timer.snapshot.deadline_at_ms === null || timer.snapshot.paused_at_ms !== null) return;
+    const id = setInterval(() => {
+      const now = sampleStopTimerClock();
+      if (!clockIsContinuous(timer.received, now)) {
+        setTimerSample(null);
+        void refreshTimer();
+        return;
+      }
+      setTimerSeconds(remainingStopSeconds(timer, now.monoMs));
+    }, 1000);
+    return () => clearInterval(id);
+  }, [timer, isTerminal, isRevoked, refreshTimer]);
 
   // Transmit GPS coordinate over active WebSocket only
   const transmitLocation = useCallback(
@@ -893,6 +966,12 @@ export default function JoinBarathonPage() {
           }, jitterMs);
           break;
         }
+        case "BARATHON_STOP_TIMER_UPDATED": {
+          stateVersionRef.current += 1;
+          setTimerSample(null);
+          void refreshTimer();
+          break;
+        }
         case "BARATHON_NEXT_STEP": {
           const completedId = msg.payload?.completed_stop_id;
           const consistentLocally =
@@ -913,7 +992,7 @@ export default function JoinBarathonPage() {
           showToast("Nouvelle étape en cours ! 🚀");
           // Catch up missed events whenever reconnect sync wasn't completed yet or local state has a gap
           // (even if completed_stop_id already exists locally); steady-state contiguous steps stay 0-REST.
-          if (!consistentLocally) {
+          if (!consistentLocally || supportsTimerRef.current) {
             needsCatchupReconcileRef.current = true;
             void reconcileBarathonState(
               "event",
@@ -941,7 +1020,7 @@ export default function JoinBarathonPage() {
             setLastSyncAt(Date.now());
           }
           showToast("Étape validée ! Direction la suivante 🚀");
-          if (!consistentLocally) {
+          if (!consistentLocally || supportsTimerRef.current) {
             needsCatchupReconcileRef.current = true;
             void reconcileBarathonState(
               "event",
@@ -960,7 +1039,7 @@ export default function JoinBarathonPage() {
             stopsRef.current = nextStops;
             setStops(nextStops);
             setLastSyncAt(Date.now());
-            if (hadPendingCatchup) {
+            if (hadPendingCatchup || supportsTimerRef.current) {
               void reconcileBarathonState(
                 "event",
                 wsClientRef.current?.getConnectionGeneration()
@@ -993,7 +1072,7 @@ export default function JoinBarathonPage() {
               prev ? { ...prev, stops_count: nextStops.length } : prev
             );
             setLastSyncAt(Date.now());
-            if (hadPendingCatchup) {
+            if (hadPendingCatchup || supportsTimerRef.current) {
               void reconcileBarathonState(
                 "event",
                 wsClientRef.current?.getConnectionGeneration()
@@ -1096,6 +1175,7 @@ export default function JoinBarathonPage() {
       clearPendingLocations,
       lockTerminalState,
       reconcileBarathonState,
+      refreshTimer,
       showToast,
     ]
   );
@@ -2045,6 +2125,18 @@ export default function JoinBarathonPage() {
                     <h1 className="text-2xl font-black text-white tracking-tight text-balance mb-1">
                       {currentStop.name}
                     </h1>
+
+                    {preview.status === "started" && (
+                      <StopTimer
+                        key={`${code}:${session.user_id}:${currentStop.id}`}
+                        endpoint={`${API_BASE_URL}/barathons/${preview.id}/stops/${currentStop.id}/timer`}
+                        token={session.token}
+                        snapshot={timer?.snapshot.stop_id === currentStop.id ? timer.snapshot : null}
+                        seconds={timerSeconds}
+                        canManage={/^(ma[iî]tre du trajet|capitaine)$/i.test(session.assigned_role ?? "")}
+                        refresh={refreshTimer}
+                      />
+                    )}
 
                     {currentStop.address && (
                       <p className="text-xs text-slate-400 flex items-center gap-1.5 mb-4">

@@ -1,4 +1,5 @@
 export type WSMessage =
+  | { type: 'BARATHON_STOP_TIMER_UPDATED'; barathon_id: number }
   | { type: 'PING' }
   | { type: 'PONG' }
   | { type: 'BARATHON_LIST_REFRESH'; barathon_id?: number }

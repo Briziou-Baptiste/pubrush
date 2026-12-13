@@ -1,17 +1,25 @@
 import type { NavigationProp, ParamListBase } from '@react-navigation/native';
 import { navigationControlStyles } from '../../../lib/navigation.styles';
 import RoutingAttribution from '../../create_barathon/components/RoutingAttribution';
-import { useEffect, useMemo, useRef, useState } from 'react';
-import { ActivityIndicator, Alert, View, TouchableOpacity, Text, Modal, ScrollView, useWindowDimensions } from 'react-native';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { ActivityIndicator, Alert, AppState, TextInput, View, TouchableOpacity, Text, Modal, ScrollView, useWindowDimensions } from 'react-native';
 import { SafeAreaView, useSafeAreaInsets } from 'react-native-safe-area-context';
 import { getMapControlsLayout } from '../../create_barathon/services/mapLayout.service';
 import { useLocalSearchParams, router, useNavigation } from 'expo-router';
 import { Region } from 'react-native-maps';
 
-import { getBarathonById, getMyActiveBarathon, stopBarathon, markBarathonFinished, completeBarathonStop, advanceBarathonNextStep } from '../services/activeBarathon.service';
+import { getBarathonById, getMyActiveBarathon, stopBarathon, markBarathonFinished, completeBarathonStop, advanceBarathonNextStep, updateStopTimer } from '../services/activeBarathon.service';
 import { ActiveBarathonData } from '../types/activeBarathon.types';
 import { ParticipantLocation } from '../types/webSocker.types';
 import { useActiveBarathonTracking } from '../hooks/useActiveBarathonTracking';
+import {
+  anchorStopTimer,
+  clockIsContinuous,
+  remainingStopSeconds,
+  sampleStopTimerClock,
+  type StopTimerAction,
+  type StopTimerSample,
+} from '../utils/activeBarathon.timer';
 import { styles } from '../styles/activeBarathon.styles';
 import ActiveBarathonHeader from '../components/ActiveBarathonHeader';
 import ActiveBarathonMap from '../components/ActiveBarathonMap';
@@ -51,6 +59,19 @@ export default function ActiveBarathonScreen() {
     insets.top + 12 + headerHeight);
   const params = useLocalSearchParams<{ barathonId?: string }>();
   const [barathon, setBarathon] = useState<ActiveBarathonData | null>(null);
+  const [timerSample, setTimerSample] = useState<{ barathonId: number; value: StopTimerSample } | null>(null);
+  const [timerSeconds, setTimerSeconds] = useState<number | null>(null);
+  const [timerPending, setTimerPending] = useState(false);
+  const [timerSuspended, setTimerSuspended] = useState(false);
+  const [durationEditor, setDurationEditor] = useState<{ stopId: number; version: number; minutes: string } | null>(null);
+  const timerCommandPending = useRef(false);
+  const routeAdvancePending = useRef(false);
+  const reconciliationSequence = useRef(0);
+  const reconciliationAbort = useRef<AbortController | null>(null);
+  const sessionEnded = useRef(false);
+  const stopTrackingRef = useRef<() => void>(() => {});
+  const currentBarathonId = useRef(barathon?.id);
+  currentBarathonId.current = barathon?.id;
   const [loading, setLoading] = useState(true);
   const [endingMode, setEndingMode] = useState<'stop' | 'finish'>('stop');
   const endingInFlight = useRef(false);
@@ -104,22 +125,34 @@ export default function ActiveBarathonScreen() {
   }, [barathon?.id]);
     
   useEffect(() => {
-    void loadBarathon();
+    let cancelled = false;
+    sessionEnded.current = false;
+    setTimerSample(null);
+    setDurationEditor(null);
+    void loadBarathon(() => !cancelled);
+    return () => {
+      cancelled = true;
+      reconciliationSequence.current += 1;
+      reconciliationAbort.current?.abort();
+    };
   }, [params.barathonId]);
 
-  // Loads the active barathon details, participant roles and the user's role from the backend
-  async function loadBarathon() {
+  // Loads active itinerary and timer together, with the same clock sampling as reconciliation.
+  async function loadBarathon(isCurrent: () => boolean) {
     try {
       setLoading(true);
 
+      const sent = sampleStopTimerClock();
       const data =
         typeof params.barathonId === 'string' && params.barathonId
           ? await getBarathonById(Number(params.barathonId))
           : await getMyActiveBarathon();
 
+      if (!isCurrent()) return;
       if (!data) {
         const cached = await getCachedBarathon();
-        if (cached) {
+        if (!isCurrent()) return;
+        if (cached && (!params.barathonId || String(cached.id) === params.barathonId)) {
           setBarathon(cached);
           setIsSousSolMode(true);
           return;
@@ -129,6 +162,7 @@ export default function ActiveBarathonScreen() {
       }
 
       setBarathon(data);
+      applyTimerSample(data, sent);
       void saveCachedBarathon(data);
 
       if (data?.id) {
@@ -141,6 +175,7 @@ export default function ActiveBarathonScreen() {
             getCurrentUserId(),
           ]);
 
+          if (!isCurrent()) return;
           setUserRole(roleRes?.role ?? null);
           setRoles(rolesRes);
           if (uid) {
@@ -150,7 +185,8 @@ export default function ActiveBarathonScreen() {
       }
     } catch (error) {
       const cached = await getCachedBarathon();
-      if (cached) {
+      if (!isCurrent()) return;
+      if (cached && (!params.barathonId || String(cached.id) === params.barathonId)) {
         setBarathon(cached);
         setIsSousSolMode(true);
         Alert.alert(
@@ -164,34 +200,124 @@ export default function ActiveBarathonScreen() {
         error instanceof Error ? error.message : 'Impossible de charger le barathon actif.'
       );
     } finally {
-      setLoading(false);
+      if (isCurrent()) setLoading(false);
     }
   }
 
-  // Custom hook that handles GPS tracking, geofencing, and timers for the active barathon
+  function applyTimerSample(data: ActiveBarathonData, sent: ReturnType<typeof sampleStopTimerClock>) {
+    const received = sampleStopTimerClock();
+    const value = anchorStopTimer(data.stop_timer, sent, received);
+    setTimerSample(value ? { barathonId: data.id, value } : null);
+    setTimerSeconds(value ? remainingStopSeconds(value, received.monoMs) : null);
+    if (AppState.currentState === 'active') setTimerSuspended(false);
+  }
+
+  const reconcileBarathon = useCallback(async () => {
+    const id = barathon?.id;
+    if (!id || sessionEnded.current || AppState.currentState === 'background') return;
+    reconciliationAbort.current?.abort();
+    const controller = new AbortController();
+    reconciliationAbort.current = controller;
+    const seq = ++reconciliationSequence.current;
+    const timeout = setTimeout(() => controller.abort(), 8000);
+    try {
+      const token = await getAccessToken();
+      if (!token || controller.signal.aborted) return;
+      const sent = sampleStopTimerClock();
+      const data = await fetchBarathon(id, token, controller.signal);
+      if (controller.signal.aborted || sessionEnded.current ||
+          seq !== reconciliationSequence.current || currentBarathonId.current !== id) return;
+
+      if (data.status === 'stopped' || data.status === 'completed') {
+        sessionEnded.current = true;
+        stopTrackingRef.current();
+        setBarathonWsConnected(false);
+        setTimerSample(null);
+        setFriendLocations({});
+        router.replace({
+          pathname: '/barathon-stop-summary',
+          params: {
+            barathonId: String(id),
+            barathonName: data.name,
+            totalStops: String(data.stops.length),
+            completedStops: String(data.stops.filter((stop: { is_completed: boolean }) => stop.is_completed).length),
+            startDateTimeIso: data.start_datetime,
+            endDateTimeIso: data.ended_at || data.end_datetime || new Date().toISOString(),
+            stopsJson: JSON.stringify(data.stops),
+            source: 'active',
+          },
+        });
+        return;
+      }
+      setBarathon(data);
+      applyTimerSample(data, sent);
+    } catch {
+      // The next reconnect, foreground entry or fallback poll will reconcile again.
+    } finally {
+      clearTimeout(timeout);
+    }
+  }, [barathon?.id]);
+
+  useEffect(() => {
+    const sub = AppState.addEventListener('change', (state) => {
+      if (state === 'active') {
+        void reconcileBarathon();
+      } else {
+        reconciliationSequence.current += 1;
+        reconciliationAbort.current?.abort();
+        setTimerSuspended(true);
+      }
+    });
+    return () => sub.remove();
+  }, [reconcileBarathon]);
+
+  const timer = timerSample?.barathonId === barathon?.id ? timerSample?.value ?? null : null;
+  useEffect(() => {
+    if (!timer || timerSuspended || timer.snapshot.deadline_at_ms === null ||
+        timer.snapshot.paused_at_ms !== null) return;
+    const interval = setInterval(() => {
+      const now = sampleStopTimerClock();
+      if (!clockIsContinuous(timer.received, now)) {
+        setTimerSuspended(true);
+        void reconcileBarathon();
+        return;
+      }
+      setTimerSeconds(remainingStopSeconds(timer, now.monoMs));
+    }, 1000);
+    return () => clearInterval(interval);
+  }, [timer, timerSuspended, reconcileBarathon]);
+
+  const activeStopId = barathon?.stops.find(stop => !stop.is_completed)?.id;
+  const timerForActiveStop = !timerSuspended && timer?.snapshot.stop_id === activeStopId
+    ? timer?.snapshot ?? null : null;
+
+  async function commandTimer(action: StopTimerAction, duration?: number, automatic = false) {
+    if (!barathon || !timerForActiveStop || sessionEnded.current || timerCommandPending.current) return;
+    const { stop_id, version } = timerForActiveStop;
+    timerCommandPending.current = true;
+    setTimerPending(true);
+    try {
+      await updateStopTimer(barathon.id, stop_id, version, action, duration);
+    } catch (error) {
+      if (!automatic && currentBarathonId.current === barathon.id) {
+        Alert.alert('Chronomètre', error instanceof Error ? error.message : 'Action indisponible.');
+      }
+    } finally {
+      await reconcileBarathon();
+      timerCommandPending.current = false;
+      setTimerPending(false);
+    }
+  }
+
   const tracking = useActiveBarathonTracking({
-    barathon: barathon ?? {
-      id: 0,
-      name: '',
-      status: 'started',
-      start_datetime: '',
-      end_datetime: null,
-      max_time_in_bar_minutes: 0,
-      travel_time_between_bars_minutes: 0,
-      stops: [],
-    },
-    onStopCompleted: (stopId) => {
-      setBarathon((prev) => {
-        if (!prev) return null;
-        return {
-          ...prev,
-          stops: prev.stops.map((s) =>
-            s.id === stopId ? { ...s, is_completed: true } : s
-          ),
-        };
-      });
-    },
+    barathon,
+    timer,
+    remainingSeconds: timerForActiveStop ? timerSeconds : null,
+    canAutoStart: !timerSuspended,
+    roomConnected: barathonWsConnected,
+    onAutoStart: () => void commandTimer('start', undefined, true),
   });
+  stopTrackingRef.current = tracking.stopTracking;
 
   // Connect to Barathon WebSocket room for real-time synchronization across participants
   useEffect(() => {
@@ -214,51 +340,9 @@ export default function ActiveBarathonScreen() {
           console.log('[WS][BARATHON] Connected to barathon room:', currentBarathon.id);
           setBarathonWsConnected(true);
           setIsSousSolMode(false);
-          void flushOfflineActionsQueue();
-
-          // Resynchronisation métier complète via REST après connexion ou reconnexion
-          if (token && currentBarathon.id) {
-            fetchBarathon(currentBarathon.id, token)
-              .then((freshData) => {
-                if (!isMounted || !freshData) return;
-
-                if (freshData.status === 'stopped' || freshData.status === 'completed') {
-                  void tracking.stopTracking();
-                  setFriendLocations({});
-                  const totalStops = freshData.stops?.length ?? currentBarathon.stops.length;
-                  const completedStopsCount = freshData.stops
-                    ? freshData.stops.filter((s: any) => s.is_completed).length
-                    : currentBarathon.stops.filter((s) => s.is_completed).length;
-
-                  router.replace({
-                    pathname: '/barathon-stop-summary',
-                    params: {
-                      barathonId: String(freshData.id),
-                      barathonName: freshData.name,
-                      totalStops: String(totalStops),
-                      completedStops: String(completedStopsCount),
-                      startDateTimeIso: freshData.start_datetime,
-                      endDateTimeIso: freshData.ended_at || freshData.end_datetime || new Date().toISOString(),
-                      stopsJson: JSON.stringify(freshData.stops || currentBarathon.stops),
-                      source: 'active',
-                    },
-                  });
-                  return;
-                }
-
-                if (freshData.stops && Array.isArray(freshData.stops)) {
-                  setBarathon((prev) => (prev ? { ...prev, ...freshData } : null));
-                  const firstIncompleteIdx = freshData.stops.findIndex((s: any) => !s.is_completed);
-                  const targetIndex = firstIncompleteIdx === -1 ? 0 : firstIncompleteIdx;
-                  if (targetIndex !== tracking.state.activeStopIndex) {
-                    void tracking.advanceToStop(targetIndex);
-                  }
-                }
-              })
-              .catch((err) => {
-                console.warn('[WS][BARATHON] Failed to resync barathon on reconnect:', err);
-              });
-          }
+          void flushOfflineActionsQueue().finally(() => {
+            if (isMounted) void reconcileBarathon();
+          });
         },
         onClose: () => {
           console.log('[WS][BARATHON] Closed barathon room:', currentBarathon.id);
@@ -269,48 +353,10 @@ export default function ActiveBarathonScreen() {
         onMessage: (message: WSMessage) => {
           console.log('[WS][BARATHON] Event received:', message.type);
 
-          if (message.type === 'BARATHON_NEXT_STEP') {
-            const completedStopId = message.payload?.completed_stop_id;
-            const nextStopIndex = message.payload?.next_stop_index;
-
-            if (completedStopId) {
-              setBarathon((prev) => {
-                if (!prev) return null;
-                return {
-                  ...prev,
-                  stops: prev.stops.map((s) =>
-                    s.id === completedStopId ? { ...s, is_completed: true } : s
-                  ),
-                };
-              });
-            }
-
-            if (typeof nextStopIndex === 'number') {
-              void tracking.advanceToStop(nextStopIndex);
-            } else {
-              void tracking.goToNextStop();
-            }
-          } else if (message.type === 'BARATHON_STOP_COMPLETED') {
-            const completedStopId = message.payload?.stop_id;
-            const nextStopIndex = message.payload?.next_stop_index;
-
-            if (completedStopId) {
-              setBarathon((prev) => {
-                if (!prev) return null;
-                return {
-                  ...prev,
-                  stops: prev.stops.map((s) =>
-                    s.id === completedStopId ? { ...s, is_completed: true } : s
-                  ),
-                };
-              });
-            }
-
-            if (typeof nextStopIndex === 'number') {
-              void tracking.advanceToStop(nextStopIndex);
-            } else {
-              void tracking.goToNextStop();
-            }
+          if (message.type === 'BARATHON_STOP_TIMER_UPDATED' ||
+              message.type === 'BARATHON_NEXT_STEP' || message.type === 'BARATHON_STOP_COMPLETED') {
+            setTimerSample(null);
+            void reconcileBarathon();
           } else if (message.type === 'BARATHON_STOP_REPLACED') {
             const { stops, old_name, new_name, reason, user_id, username } = message.payload || {};
             if (stops && Array.isArray(stops)) {
@@ -322,6 +368,7 @@ export default function ActiveBarathonScreen() {
                 `${username || 'Le maître du trajet'} a remplacé "${old_name}" par "${new_name}" (Raison: ${reason}).`
               );
             }
+            void reconcileBarathon();
           } else if (message.type === 'BARATHON_STOP_ADDED') {
             const { stops, added_stop, user_id, username } = message.payload || {};
             if (stops && Array.isArray(stops)) {
@@ -333,6 +380,7 @@ export default function ActiveBarathonScreen() {
                 `${username || 'Le maître du trajet'} a ajouté "${added_stop?.name ?? 'un nouveau bar'}" au parcours.`
               );
             }
+            void reconcileBarathon();
           } else if (message.type === 'BARATHON_PARTICIPANT_JOINED') {
             const newUser = message.payload?.user;
             if (newUser && newUser.id !== currentUserId) {
@@ -386,6 +434,10 @@ export default function ActiveBarathonScreen() {
                 .catch(() => {});
             }
           } else if (message.type === 'BARATHON_STOPPED' || message.type === 'BARATHON_FINISHED') {
+            sessionEnded.current = true;
+            reconciliationSequence.current += 1;
+            reconciliationAbort.current?.abort();
+            setTimerSample(null);
             void tracking.stopTracking();
             setFriendLocations({});
             const totalStops = currentBarathon.stops.length;
@@ -417,7 +469,7 @@ export default function ActiveBarathonScreen() {
       lastLocationSentRef.current = null;
       disconnectBarathonSocket();
     };
-  }, [barathon?.id, barathon?.name]);
+  }, [barathon?.id, barathon?.name, reconcileBarathon]);
 
   // Broadcast own GPS location over WebSocket (throttled to preserve battery and bandwidth)
   useEffect(() => {
@@ -440,45 +492,12 @@ export default function ActiveBarathonScreen() {
     }
   }, [tracking.state.currentLocation, barathon?.id, isSousSolMode, barathonWsConnected]);
 
-  // Quiet fallback check every 30 seconds in case WebSocket dropped
+  // The existing fallback also recovers timer changes missed across backend workers.
   useEffect(() => {
     if (!barathon?.id) return;
-
-    const interval = setInterval(async () => {
-      try {
-        const token = await getAccessToken();
-        if (!token) return;
-
-        const data = await fetchBarathon(barathon.id, token);
-        if (data && (data.status === 'stopped' || data.status === 'completed')) {
-          await tracking.stopTracking();
-
-          const totalStops = barathon.stops.length;
-          const completedStopsCount = data.stops
-            ? data.stops.filter((s: any) => s.is_completed).length
-            : barathon.stops.filter((s) => s.is_completed).length;
-
-          router.replace({
-            pathname: '/barathon-stop-summary',
-            params: {
-              barathonId: String(barathon.id),
-              barathonName: barathon.name,
-              totalStops: String(totalStops),
-              completedStops: String(completedStopsCount),
-              startDateTimeIso: barathon.start_datetime,
-              endDateTimeIso: data.ended_at || data.end_datetime || new Date().toISOString(),
-              stopsJson: JSON.stringify(data.stops || barathon.stops),
-              source: 'active',
-            },
-          });
-        }
-      } catch {
-        // Silently ignore transient network errors during fallback polling
-      }
-    }, 30000);
-
+    const interval = setInterval(() => void reconcileBarathon(), 30000);
     return () => clearInterval(interval);
-  }, [barathon?.id]);
+  }, [barathon?.id, reconcileBarathon]);
 
   const initialRegion: Region = useMemo(() => {
     if (!barathon || barathon.stops.length === 0) {
@@ -502,6 +521,8 @@ export default function ActiveBarathonScreen() {
     switch (tracking.state.phase) {
       case 'in_stop':
         return 'Dans le bar';
+      case 'paused':
+        return 'Chrono en pause';
       case 'overtime':
         return 'Temps dépassé';
       case 'finished':
@@ -562,24 +583,28 @@ export default function ActiveBarathonScreen() {
       return;
     }
 
-    if (!barathon) {
-      return;
-    }
-
+    if (!barathon || !tracking.activeStop || routeAdvancePending.current) return;
+    const stopId = tracking.activeStop.id;
+    routeAdvancePending.current = true;
     try {
-      // 1. Notify the backend which broadcasts via WebSocket to all other participants
-      await advanceBarathonNextStep(barathon.id);
+      await advanceBarathonNextStep(barathon.id, stopId);
     } catch (error) {
-      console.warn('[handleNextStep] Network error, queuing action for offline sync:', error);
+      if (!(error instanceof TypeError)) {
+        Alert.alert('Étape indisponible', error instanceof Error ? error.message : 'Réessaie plus tard.');
+        await reconcileBarathon();
+        return;
+      }
       setIsSousSolMode(true);
-      void queueOfflineAction({
-        type: 'ADVANCE_STEP',
-        barathonId: barathon.id,
-      });
+      await queueOfflineAction({ type: 'COMPLETE_STOP', barathonId: barathon.id, stopId });
+    } finally {
+      routeAdvancePending.current = false;
     }
-
-    // 2. Avancer également immédiatement en local
-    await tracking.goToNextStop();
+    setTimerSample(null);
+    setBarathon((prev) => prev?.id === barathon.id ? {
+      ...prev,
+      stops: prev.stops.map(stop => stop.id === stopId ? { ...stop, is_completed: true } : stop),
+    } : prev);
+    void reconcileBarathon();
   }
     
   if (loading || !barathon) {
@@ -603,6 +628,7 @@ export default function ActiveBarathonScreen() {
         const shouldCompleteCurrent =
           endingMode === 'finish' ||
           tracking.state.phase === 'in_stop' ||
+          tracking.state.phase === 'paused' ||
           tracking.state.phase === 'overtime';
 
         if (currentStop && !currentStop.is_completed && shouldCompleteCurrent) {
@@ -670,12 +696,26 @@ export default function ActiveBarathonScreen() {
             stepLabel={`Étape ${tracking.state.activeStopIndex + 1} / ${barathon.stops.length}`}
             phaseLabel={phaseLabel}
             remainingSeconds={tracking.state.remainingSeconds}
-            totalBarSeconds={barathon.max_time_in_bar_minutes * 60}
+            totalBarSeconds={timerForActiveStop?.duration_seconds}
             onRolesPress={() => setRolesModalVisible(true)}
             onInvitePress={handleInvite}
             onPhotoPress={() => setPhotoModalVisible(true)}
             photoPendingCount={photoMysteryState?.pending_count ?? 0}
-            onTimerPress={tracking.state.phase === 'en_route' ? tracking.startStopTimer : undefined}
+            timerPaused={timerForActiveStop?.paused_at_ms != null}
+            onTimerPress={timerForActiveStop?.deadline_at_ms === null && !timerPending
+              ? () => void commandTimer('start') : undefined}
+            onToggleTimerPause={isMaitreDuTrajet && timerForActiveStop && !timerPending &&
+              (timerForActiveStop.paused_at_ms !== null ||
+                (timerForActiveStop.deadline_at_ms !== null && (timerSeconds ?? 0) > 0))
+              ? () => void commandTimer(timerForActiveStop.paused_at_ms !== null ? 'resume' : 'pause')
+              : undefined}
+            onEditTimer={isMaitreDuTrajet && timerForActiveStop && !timerPending
+              ? () => setDurationEditor({
+                  stopId: timerForActiveStop.stop_id,
+                  version: timerForActiveStop.version,
+                  minutes: String(timerForActiveStop.duration_seconds / 60),
+                })
+              : undefined}
             onStopPress={() => { setEndingMode('stop'); setStopModalVisible(true); }}
             isSousSolMode={isSousSolMode}
             pendingOfflineActionsCount={pendingOfflineCount}
@@ -708,7 +748,8 @@ export default function ActiveBarathonScreen() {
             }
             estimatedMinutes={tracking.estimatedWalkMinutes}
             onOpenGoogleMaps={tracking.openInGoogleMaps}
-            onArrivedAtBar={tracking.startStopTimer}
+            onArrivedAtBar={timerForActiveStop?.deadline_at_ms === null && !timerPending
+              ? () => void commandTimer('start') : undefined}
             onNextStep={handleNextStep}
             onReplacePress={() => {
               setModifyMode('replace');
@@ -727,6 +768,46 @@ export default function ActiveBarathonScreen() {
         </View>
       </View>
 
+      <Modal visible={durationEditor !== null} transparent animationType="fade" onRequestClose={() => setDurationEditor(null)}>
+        <View style={styles.stopModalOverlay}>
+          <View style={styles.stopModalCard}>
+            <Text style={styles.stopModalTitle}>Durée de l’étape</Text>
+            <TextInput
+              accessibilityLabel="Durée en minutes"
+              keyboardType="number-pad"
+              autoFocus
+              placeholder="Minutes"
+              style={{ borderColor: '#CBD5E1', borderWidth: 1, borderRadius: 8, padding: 12, marginTop: 12, color: '#111827' }}
+              value={durationEditor?.minutes ?? ''}
+              onChangeText={(minutes) => setDurationEditor(editor => editor ? { ...editor, minutes } : null)}
+            />
+            <View style={styles.stopModalButtonsRow}>
+            <TouchableOpacity style={styles.stopModalCancelButton} onPress={() => setDurationEditor(null)}>
+              <Text style={styles.stopModalCancelButtonText}>Annuler</Text>
+            </TouchableOpacity>
+            <TouchableOpacity style={[styles.stopModalConfirmButton, { backgroundColor: '#1D4ED8' }]} onPress={() => {
+              if (!durationEditor) return;
+              const minutes = Number(durationEditor.minutes);
+              if (!Number.isInteger(minutes) || minutes < 1 || minutes > 1440) {
+                Alert.alert('Durée invalide', 'Saisis un nombre entier de minutes entre 1 et 1 440.');
+                return;
+              }
+              if (timerForActiveStop?.stop_id !== durationEditor.stopId ||
+                  timerForActiveStop?.version !== durationEditor.version) {
+                setDurationEditor(null);
+                Alert.alert('Chronomètre', 'Le chrono a changé. Ouvre à nouveau le réglage.');
+                return;
+              }
+              setDurationEditor(null);
+              void commandTimer('set_duration', minutes * 60);
+            }}>
+              <Text style={styles.stopModalConfirmButtonText}>Enregistrer</Text>
+            </TouchableOpacity>
+            </View>
+          </View>
+        </View>
+      </Modal>
+
       <BarathonRolesModal
         visible={rolesModalVisible}
         onClose={() => setRolesModalVisible(false)}
@@ -743,7 +824,9 @@ export default function ActiveBarathonScreen() {
         userLocation={tracking.state.currentLocation}
         onClose={() => setModifyModalVisible(false)}
         onSuccess={(updated) => {
+          setTimerSample(null);
           setBarathon(updated);
+          void reconcileBarathon();
         }}
       />
 

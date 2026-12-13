@@ -1,6 +1,6 @@
 import secrets
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Optional
 
 
@@ -8,7 +8,7 @@ def utc_now() -> datetime:
     return datetime.now(timezone.utc).replace(tzinfo=None)
 
 from fastapi import APIRouter, Depends, HTTPException, Response, status
-from sqlalchemy import delete, select, func
+from sqlalchemy import delete, select, func, update
 from sqlalchemy.orm import Session, selectinload
 
 from app.db import get_db
@@ -41,6 +41,7 @@ from app.schemas import (
     BarathonPreviewByCode,
     JoinGuestPayload,
     JoinGuestResponse,
+    StopTimerAction,
 )
 
 
@@ -239,9 +240,11 @@ def get_my_past_barathons(
 
 @router.get("/my/active", response_model=Optional[ActiveBarathonRead])
 def get_my_active_barathon(
+    response: Response,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
+    response.headers["Cache-Control"] = "no-store"
     barathon = db.scalar(
         select(Barathon)
         .options(selectinload(Barathon.stops))
@@ -311,9 +314,11 @@ def get_my_barathon_balances(
 
 @router.get("/{barathon_id}", response_model=BarathonRead)
 def get_barathon(
+    response: Response,
     barathon: Barathon = Depends(get_barathon_with_access),
     db: Session = Depends(get_db),
 ):
+    response.headers["Cache-Control"] = "no-store"
     if barathon.join_code is None:
         barathon.join_code = generate_unique_join_code(db)
         db.commit()
@@ -585,9 +590,11 @@ async def start_barathon(
 
 @router.get("/{barathon_id}/active-view", response_model=ActiveBarathonRead)
 def get_active_barathon_by_id(
+    response: Response,
     barathon: Barathon = Depends(get_barathon_with_access),
     db: Session = Depends(get_db),
 ):
+    response.headers["Cache-Control"] = "no-store"
     if barathon.status != "started":
         raise HTTPException(
             status_code=400,
@@ -608,17 +615,7 @@ async def finish_barathon(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    barathon = db.scalar(
-        select(Barathon)
-        .options(
-            selectinload(Barathon.stops),
-            selectinload(Barathon.participants).selectinload(BarathonParticipant.user),
-        )
-        .where(Barathon.id == barathon_id)
-    )
-
-    if not barathon:
-        raise HTTPException(status_code=404, detail="Barathon introuvable.")
+    barathon = lock_barathon_for_stop_update(db, barathon_id)
 
     if not current_user.is_admin and not check_is_maitre_du_trajet(barathon, current_user, db):
         raise HTTPException(status_code=403, detail="Seul le créateur ou le Maître du trajet peut terminer le barathon.")
@@ -807,6 +804,7 @@ async def stop_barathon(
     barathon: Barathon = Depends(get_barathon_with_access),
     db: Session = Depends(get_db),
 ):
+    barathon = lock_barathon_for_stop_update(db, barathon.id)
     if barathon.status != "started":
         raise HTTPException(
             status_code=400,
@@ -891,6 +889,83 @@ def check_is_maitre_du_trajet(barathon: Barathon, current_user: User, db: Sessio
     return has_role is not None
 
 
+def lock_barathon_for_stop_update(db: Session, barathon_id: int) -> Barathon:
+    # Serialize timer and itinerary changes on the parent row, even across workers.
+    barathon = db.scalar(
+        select(Barathon)
+        .where(Barathon.id == barathon_id)
+        .with_for_update()
+        .options(selectinload(Barathon.stops))
+        .execution_options(populate_existing=True)
+    )
+    if barathon is None:
+        raise HTTPException(status_code=404, detail="Barathon introuvable.")
+    return barathon
+
+
+@router.post("/{barathon_id}/stops/{stop_id}/timer", status_code=204)
+async def update_stop_timer(
+    stop_id: int,
+    payload: StopTimerAction,
+    barathon: Barathon = Depends(get_barathon_with_access),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    barathon = lock_barathon_for_stop_update(db, barathon.id)
+    if not (
+        current_user.is_admin
+        or barathon.created_by_user_id == current_user.id
+        or any(p.user_id == current_user.id for p in barathon.participants)
+    ):
+        raise HTTPException(status_code=403, detail="Accès interdit")
+    if payload.action != "start" and not (
+        current_user.is_admin or check_is_maitre_du_trajet(barathon, current_user, db)
+    ):
+        raise HTTPException(status_code=403, detail="Seul le responsable du trajet peut régler le chrono.")
+
+    stop = barathon.current_stop
+    if stop is None or stop.id != stop_id or stop.timer_version != payload.version:
+        raise HTTPException(status_code=409, detail="Le chronomètre ou l’étape a changé.")
+
+    now = utc_now()
+    duration = stop.timer_duration_seconds or barathon.max_time_in_bar_minutes * 60
+    changes = {}
+    if payload.action == "start":
+        if stop.timer_deadline_at is not None:
+            return
+        changes["entered_at"] = now
+        changes["timer_deadline_at"] = now + timedelta(seconds=duration)
+    elif payload.action == "pause":
+        if stop.timer_deadline_at is None or stop.timer_deadline_at <= now or stop.timer_paused_at:
+            raise HTTPException(status_code=409, detail="Le chronomètre ne peut pas être mis en pause.")
+        changes["timer_paused_at"] = now
+    elif payload.action == "resume":
+        if stop.timer_paused_at is None or stop.timer_deadline_at is None:
+            raise HTTPException(status_code=409, detail="Le chronomètre n’est pas en pause.")
+        changes["timer_deadline_at"] = stop.timer_deadline_at + max(timedelta(), now - stop.timer_paused_at)
+        changes["timer_paused_at"] = None
+    else:
+        if payload.duration_seconds is None:
+            raise HTTPException(status_code=422, detail="Durée du chronomètre requise.")
+        if payload.duration_seconds == duration:
+            return
+        changes["timer_duration_seconds"] = payload.duration_seconds
+        if stop.timer_deadline_at is not None:
+            changes["timer_deadline_at"] = stop.timer_deadline_at + timedelta(seconds=payload.duration_seconds - duration)
+
+    updated = db.execute(
+        update(BarathonStop)
+        .where(BarathonStop.id == stop_id, BarathonStop.timer_version == payload.version)
+        .values(**changes, timer_version=payload.version + 1)
+    )
+    if updated.rowcount != 1:
+        raise HTTPException(status_code=409, detail="Le chronomètre a changé.")
+    db.commit()
+    await ws_manager.broadcast_to_barathon(
+        barathon.id, {"type": "BARATHON_STOP_TIMER_UPDATED", "barathon_id": barathon.id}
+    )
+
+
 @router.post("/{barathon_id}/stops/{stop_id}/complete")
 async def complete_barathon_stop(
     stop_id: int,
@@ -898,6 +973,7 @@ async def complete_barathon_stop(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
+    barathon = lock_barathon_for_stop_update(db, barathon.id)
     if barathon.status != "started":
         raise HTTPException(status_code=400, detail="Le barathon n'est pas en cours.")
 
@@ -947,10 +1023,12 @@ async def complete_barathon_stop(
 @router.post("/{barathon_id}/next-step")
 async def advance_barathon_next_step(
     barathon_id: int,
+    expected_stop_id: Optional[int] = None,
     barathon: Barathon = Depends(get_barathon_with_access),
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
+    barathon = lock_barathon_for_stop_update(db, barathon.id)
     if barathon.status != "started":
         raise HTTPException(status_code=400, detail="Le barathon n'est pas en cours.")
 
@@ -962,6 +1040,8 @@ async def advance_barathon_next_step(
 
     stops_sorted = sorted(barathon.stops, key=lambda s: s.stop_order)
     current_stop = next((s for s in stops_sorted if not s.is_completed), None)
+    if expected_stop_id is not None and (current_stop is None or current_stop.id != expected_stop_id):
+        raise HTTPException(status_code=409, detail="L’étape en cours a changé.")
     if not current_stop and stops_sorted:
         current_stop = stops_sorted[-1]
 
@@ -1010,22 +1090,7 @@ async def replace_barathon_stop(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    barathon = db.scalar(
-        select(Barathon)
-        .options(
-            selectinload(Barathon.stops),
-            selectinload(Barathon.participants).selectinload(BarathonParticipant.user),
-        )
-        .where(Barathon.id == barathon_id)
-    )
-    if not barathon:
-        raise HTTPException(status_code=404, detail="Barathon introuvable.")
-
-    if barathon.status not in ("started", "planned"):
-        raise HTTPException(
-            status_code=400,
-            detail="Seuls les barathons en cours ou planifiés peuvent avoir leurs étapes modifiées.",
-        )
+    barathon = lock_barathon_for_stop_update(db, barathon_id)
 
     if not check_is_maitre_du_trajet(barathon, current_user, db):
         raise HTTPException(
@@ -1048,6 +1113,7 @@ async def replace_barathon_stop(
     stop.latitude = payload.latitude
     stop.longitude = payload.longitude
     stop.stop_type = payload.stop_type
+    stop.timer_version += 1
     stop.updated_at = utc_now()
 
     log = AppUsageLog(
@@ -1102,22 +1168,7 @@ async def add_barathon_stop(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    barathon = db.scalar(
-        select(Barathon)
-        .options(
-            selectinload(Barathon.stops),
-            selectinload(Barathon.participants).selectinload(BarathonParticipant.user),
-        )
-        .where(Barathon.id == barathon_id)
-    )
-    if not barathon:
-        raise HTTPException(status_code=404, detail="Barathon introuvable.")
-
-    if barathon.status not in ("started", "planned"):
-        raise HTTPException(
-            status_code=400,
-            detail="Impossible d'ajouter une étape à un barathon terminé ou arrêté.",
-        )
+    barathon = lock_barathon_for_stop_update(db, barathon_id)
 
     if not check_is_maitre_du_trajet(barathon, current_user, db):
         raise HTTPException(
@@ -1167,6 +1218,9 @@ async def add_barathon_stop(
         stop_order=target_order,
         is_completed=False,
     )
+    current_stop = barathon.current_stop
+    if current_stop is not None and target_order < current_stop.stop_order:
+        current_stop.timer_version += 1
     db.add(new_stop)
 
     log = AppUsageLog(

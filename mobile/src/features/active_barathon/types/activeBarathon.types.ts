@@ -1,3 +1,5 @@
+import type { StopTimerSnapshot } from '../utils/activeBarathon.timer';
+
 export type ActiveBarathonStop = {
   id: number;
   name: string;
@@ -19,22 +21,12 @@ export type ActiveBarathonData = {
   created_by_user_id?: number;
   join_code?: string;
   stops: ActiveBarathonStop[];
+  stop_timer?: StopTimerSnapshot | null;
 };
 
-export type TrackingPhase = 'en_route' | 'in_stop' | 'overtime' | 'finished';
+export type TrackingPhase = 'en_route' | 'in_stop' | 'paused' | 'overtime' | 'finished';
 
 export type LatLng = {
   latitude: number;
   longitude: number;
-};
-
-export type ActiveBarathonState = {
-  activeStopIndex: number;
-  phase: TrackingPhase;
-  currentLocation: LatLng | null;
-  visitedPath: LatLng[];
-  remainingSeconds: number;
-  isInsideStopRadius: boolean;
-  fiveMinNotificationId: string | null;
-  overtimeNotificationId: string | null;
 };
