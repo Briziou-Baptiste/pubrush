@@ -218,8 +218,9 @@ test('successful login and registration clear the auth stack instead of returnin
     const Screen = load(`features/auth/screens/${screen}Screen.tsx`, {
       react: h.hooks, 'react-native': { ...h.RN, SafeAreaView: 'SafeAreaView', Image: 'Image' },
       'react-native-safe-area-context': { SafeAreaView: 'SafeAreaView' },
+      '@expo/vector-icons': { Ionicons: 'Icon' },
       '@react-navigation/native': {}, '@react-navigation/elements': { useHeaderHeight: () => 96 },
-      'expo-router': { Link: 'Link', useNavigation: () => nav }, 'expo-web-browser': {}, 'expo-secure-store': {},
+      'expo-router': { Link: 'Link', useNavigation: () => nav, router: { replace: target => nav.reset({ index: 0, routes: [{ name: String(target).replace(/^\//, '') }] }) } }, 'expo-web-browser': {}, 'expo-secure-store': {},
       '../../../hooks/useUnsavedNavigation': { useUnsavedNavigation() {} },
       '../../../lib/api': { loginUser: async () => ({ access_token: 'fake-session' }), registerUser: async () => {}, checkUsernameAvailability: async () => true },
       '../../../lib/authStorage': { saveSession: async () => { stored = true; } },
