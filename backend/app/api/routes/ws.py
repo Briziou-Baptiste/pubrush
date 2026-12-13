@@ -22,26 +22,26 @@ async def ws_me(websocket: WebSocket):
 
     logger.debug("[WS][ROUTE] authenticated user_id=%s", user.id)
 
-    await ws_manager.connect_user(user.id, websocket)
-    logger.debug("[WS][ROUTE] connected user_id=%s", user.id)
-
     try:
+        await ws_manager.connect_user(user.id, websocket)
         while True:
-            data = await websocket.receive_json()
-
+            data = await ws_manager.receive(websocket)
             if data.get("type") == "PING":
-                ping_id = data.get("ping_id")
-                if ping_id is not None:
-                    await websocket.send_json({
-                        "type": "PONG",
-                        "ping_id": ping_id,
-                        "server_time": datetime.now(timezone.utc).isoformat(),
-                    })
-                else:
-                    await websocket.send_json({"type": "PONG"})
+                _pong(websocket, data, room=False)
     except WebSocketDisconnect:
-        logger.debug("[WS][ROUTE] disconnected user_id=%s", user.id)
-        ws_manager.disconnect_user(user.id, websocket)
+        pass
+    finally:
+        await ws_manager.disconnected(websocket)
+
+
+def _pong(websocket, data, room):
+    payload = {"type": "PONG"}
+    if data.get("ping_id") is not None:
+        payload.update(ping_id=data["ping_id"], server_time=datetime.now(timezone.utc).isoformat())
+        if room:
+            payload["server_mono_ms"] = location_clock_ms()
+    ws_manager.enqueue(websocket, payload)
+
 
 @router.websocket("/ws/barathons/{barathon_id}")
 async def ws_barathon(websocket: WebSocket, barathon_id: int):
@@ -58,42 +58,28 @@ async def ws_barathon(websocket: WebSocket, barathon_id: int):
         await websocket.close(code=1008)
         return
 
-    await ws_manager.connect_barathon(barathon_id, user.id, websocket)
-
-    # Send current snapshot of friends locations ONLY if barathon is started
-    if b_status == "started":
-        existing_locations = ws_manager.get_barathon_locations(barathon_id)
-        if existing_locations:
-            try:
-                await websocket.send_json({
+    try:
+        await ws_manager.connect_barathon(barathon_id, user.id, websocket)
+        if b_status == "started":
+            locations = ws_manager.get_barathon_locations(barathon_id)
+            if locations:
+                ws_manager.enqueue(websocket, {
                     "type": "FRIENDS_LOCATIONS_SNAPSHOT",
                     "barathon_id": barathon_id,
                     "server_time": datetime.now(timezone.utc).isoformat(),
-                    "payload": {
-                        "locations": existing_locations,
-                    },
+                    "payload": {"locations": locations},
                 })
-            except Exception:
-                pass
 
-    try:
         while True:
-            data = await websocket.receive_json()
+            data = await ws_manager.receive(websocket)
             msg_type = data.get("type")
             if msg_type == "PING":
-                ping_id = data.get("ping_id")
-                if ping_id is not None:
-                    await websocket.send_json({
-                        "type": "PONG",
-                        "ping_id": ping_id,
-                        "server_time": datetime.now(timezone.utc).isoformat(),
-                        "server_mono_ms": location_clock_ms(),
-                    })
-                else:
-                    await websocket.send_json({"type": "PONG"})
+                _pong(websocket, data, room=True)
             elif msg_type == "UPDATE_LOCATION":
                 # Strict privacy check: only accept and broadcast location if barathon is active ('started')
                 curr_status, still_allowed = await get_barathon_participant_info(barathon_id=barathon_id, user_id=user.id)
+                if not ws_manager.active(websocket):
+                    return
                 if not still_allowed or curr_status != "started":
                     continue
 
@@ -132,4 +118,6 @@ async def ws_barathon(websocket: WebSocket, barathon_id: int):
                     }
                     await ws_manager.broadcast_to_barathon(barathon_id, event)
     except WebSocketDisconnect:
-        ws_manager.disconnect_barathon(barathon_id, websocket)
+        pass
+    finally:
+        await ws_manager.disconnected(websocket)

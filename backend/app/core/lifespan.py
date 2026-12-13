@@ -62,6 +62,7 @@ async def lifespan(app: FastAPI):
     try:
         yield
     finally:
+        await ws_manager.shutdown()
         status_task.cancel()
         expiry_task.cancel()
         photo_purge_task.cancel()
