@@ -109,6 +109,18 @@ export async function addBarathonStop(
   );
 }
 
+export async function removeActiveBarathonParticipant(
+  barathonId: number,
+  userId: number
+) {
+  return authenticatedJsonRequest<ActiveBarathonData>(
+    `/barathons/${barathonId}/participants/${userId}`,
+    {
+      method: 'DELETE',
+    }
+  );
+}
+
 export async function updateStopTimer(
   barathonId: number,
   stopId: number,

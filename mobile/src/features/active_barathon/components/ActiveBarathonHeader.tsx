@@ -14,6 +14,8 @@ type Props = {
   onStopPress?: () => void;
   onExpensesPress?: () => void;
   onRolesPress?: () => void;
+  onParticipantsPress?: () => void;
+  participantsCount?: number;
   onInvitePress?: () => void;
   onPhotoPress?: () => void;
   photoPendingCount?: number;
@@ -35,6 +37,8 @@ function ActiveBarathonHeader({
   onStopPress,
   onExpensesPress,
   onRolesPress,
+  onParticipantsPress,
+  participantsCount,
   onInvitePress,
   onPhotoPress,
   photoPendingCount = 0,
@@ -178,6 +182,23 @@ function ActiveBarathonHeader({
               >
                 <Ionicons name="ribbon-outline" size={13} color="#FFFFFF" />
                 <Text style={[styles.rolesButtonText, { fontSize: 12 }]}>Rôles</Text>
+              </TouchableOpacity>
+            )}
+
+            {onParticipantsPress && (
+              <TouchableOpacity
+                accessibilityRole="button"
+                accessibilityLabel="Participants"
+                style={[styles.rolesButton, { flexDirection: 'row', alignItems: 'center', gap: 4, paddingHorizontal: 10, paddingVertical: 7, backgroundColor: '#2563EB' }]}
+                activeOpacity={0.85}
+                onPress={onParticipantsPress}
+              >
+                <Ionicons name="people-outline" size={13} color="#FFFFFF" />
+                <Text style={[styles.rolesButtonText, { fontSize: 12 }]}>
+                  {typeof participantsCount === 'number' && participantsCount > 0
+                    ? `Participants (${participantsCount})`
+                    : 'Participants'}
+                </Text>
               </TouchableOpacity>
             )}
 

@@ -25,6 +25,7 @@ import ActiveBarathonHeader from '../components/ActiveBarathonHeader';
 import ActiveBarathonMap from '../components/ActiveBarathonMap';
 import ActiveBarathonBottomPanel from '../components/ActiveBarathonBottomPanel';
 import BarathonRolesModal from '../components/BarathonRolesModal';
+import ActiveParticipantsModal from '../components/ActiveParticipantsModal';
 import ReplaceOrAddStopModal from '../components/ReplaceOrAddStopModal';
 import InviteFriendsModal from '../components/InviteFriendsModal';
 import PhotoMysteryModal from '../components/PhotoMysteryModal';
@@ -82,6 +83,8 @@ export default function ActiveBarathonScreen() {
   const [userRole, setUserRole] = useState<string | null>(null);
   const [roles, setRoles] = useState<AssignedBarathonRole[]>([]);
   const [rolesModalVisible, setRolesModalVisible] = useState(false);
+  const [participantsModalVisible, setParticipantsModalVisible] = useState(false);
+  const [participantsLoading, setParticipantsLoading] = useState(false);
   const [inviteModalVisible, setInviteModalVisible] = useState(false);
   const [photoSnapshot, setPhotoSnapshot] = useState<PhotoMysterySnapshot | null>(null);
   const photoMysteryState = photoSnapshot && photoSnapshot.barathonId === barathon?.id ? photoSnapshot.state : null;
@@ -184,6 +187,16 @@ export default function ActiveBarathonScreen() {
         }
       }
     } catch (error) {
+      const status = (error as { status?: number } | null)?.status;
+      if (status === 403 || status === 404) {
+        if (!isCurrent()) return;
+        handleRevokedAccess(
+          status === 404
+            ? "Ce barathon n'existe plus."
+            : "Tu n'as plus accès à ce barathon."
+        );
+        return;
+      }
       const cached = await getCachedBarathon();
       if (!isCurrent()) return;
       if (cached && (!params.barathonId || String(cached.id) === params.barathonId)) {
@@ -211,6 +224,21 @@ export default function ActiveBarathonScreen() {
     setTimerSeconds(value ? remainingStopSeconds(value, received.monoMs) : null);
     if (AppState.currentState === 'active') setTimerSuspended(false);
   }
+
+  const handleRevokedAccess = useCallback((message: string) => {
+    if (sessionEnded.current) return;
+    sessionEnded.current = true;
+    reconciliationSequence.current += 1;
+    reconciliationAbort.current?.abort();
+    stopTrackingRef.current();
+    disconnectBarathonSocket();
+    setBarathonWsConnected(false);
+    setTimerSample(null);
+    setFriendLocations({});
+    setParticipantsModalVisible(false);
+    Alert.alert('Accès interrompu', message);
+    router.replace('/home');
+  }, []);
 
   const reconcileBarathon = useCallback(async () => {
     const id = barathon?.id;
@@ -251,12 +279,20 @@ export default function ActiveBarathonScreen() {
       }
       setBarathon(data);
       applyTimerSample(data, sent);
-    } catch {
+    } catch (error) {
+      const status = (error as { status?: number } | null)?.status;
+      if (status === 403 || status === 404) {
+        handleRevokedAccess(
+          status === 404
+            ? "Ce barathon n'existe plus."
+            : "Tu as été retiré de ce barathon par l'organisateur."
+        );
+      }
       // The next reconnect, foreground entry or fallback poll will reconcile again.
     } finally {
       clearTimeout(timeout);
     }
-  }, [barathon?.id]);
+  }, [barathon?.id, handleRevokedAccess]);
 
   useEffect(() => {
     const sub = AppState.addEventListener('change', (state) => {
@@ -344,8 +380,12 @@ export default function ActiveBarathonScreen() {
             if (isMounted) void reconcileBarathon();
           });
         },
-        onClose: () => {
-          console.log('[WS][BARATHON] Closed barathon room:', currentBarathon.id);
+        onClose: (closeCode?: number) => {
+          console.log('[WS][BARATHON] Closed barathon room:', currentBarathon.id, closeCode);
+          if (closeCode === 1008) {
+            handleRevokedAccess("Ta session n'est plus autorisée pour ce barathon.");
+            return;
+          }
           setBarathonWsConnected(false);
           lastLocationSentRef.current = null;
           setIsSousSolMode(true);
@@ -393,6 +433,7 @@ export default function ActiveBarathonScreen() {
                   .then((updatedRoles) => setRoles(updatedRoles))
                   .catch(() => {});
               }
+              void reconcileBarathon();
             }
           } else if (message.type === 'FRIEND_LOCATION_UPDATE') {
             const loc = message.payload;
@@ -469,7 +510,7 @@ export default function ActiveBarathonScreen() {
       lastLocationSentRef.current = null;
       disconnectBarathonSocket();
     };
-  }, [barathon?.id, barathon?.name, reconcileBarathon]);
+  }, [barathon?.id, barathon?.name, reconcileBarathon, handleRevokedAccess]);
 
   // Broadcast own GPS location over WebSocket (throttled to preserve battery and bandwidth)
   useEffect(() => {
@@ -573,6 +614,14 @@ export default function ActiveBarathonScreen() {
     } catch (error) {
       Alert.alert('Invitation indisponible', error instanceof Error ? error.message : 'Réessaie plus tard.');
     }
+  }
+
+  function handleOpenParticipants() {
+    setParticipantsModalVisible(true);
+    setParticipantsLoading(true);
+    void reconcileBarathon().finally(() => {
+      setParticipantsLoading(false);
+    });
   }
 
   // Handles the "Next Step" button press. Either completes the barathon or advances to the next stop
@@ -698,6 +747,8 @@ export default function ActiveBarathonScreen() {
             remainingSeconds={tracking.state.remainingSeconds}
             totalBarSeconds={timerForActiveStop?.duration_seconds}
             onRolesPress={() => setRolesModalVisible(true)}
+            onParticipantsPress={handleOpenParticipants}
+            participantsCount={barathon.participants?.length}
             onInvitePress={handleInvite}
             onPhotoPress={() => setPhotoModalVisible(true)}
             photoPendingCount={photoMysteryState?.pending_count ?? 0}
@@ -815,6 +866,27 @@ export default function ActiveBarathonScreen() {
         currentUserId={currentUserId}
       />
 
+      <ActiveParticipantsModal
+        visible={participantsModalVisible}
+        onClose={() => setParticipantsModalVisible(false)}
+        barathonId={barathon.id}
+        participants={barathon.participants ?? []}
+        createdByUserId={barathon.created_by_user_id}
+        currentUserId={currentUserId}
+        loading={participantsLoading}
+        onParticipantRemoved={(updated, removedUserId) => {
+          setBarathon((prev) => (prev && prev.id === updated.id ? { ...prev, ...updated } : updated));
+          setRoles((prev) => prev.filter((r) => r.user_id !== removedUserId));
+          setFriendLocations((prev) => {
+            if (!prev[removedUserId]) return prev;
+            const next = { ...prev };
+            delete next[removedUserId];
+            return next;
+          });
+          void reconcileBarathon();
+        }}
+      />
+
       <ReplaceOrAddStopModal
         visible={modifyModalVisible}
         mode={modifyMode}
@@ -835,7 +907,7 @@ export default function ActiveBarathonScreen() {
         onClose={() => setInviteModalVisible(false)}
         joinCode={barathon.join_code || ''}
         barathonName={barathon.name}
-        participantsCount={roles.length || 1}
+        participantsCount={barathon.participants?.length ?? (roles.length || 1)}
       />
 
       <PhotoMysteryModal

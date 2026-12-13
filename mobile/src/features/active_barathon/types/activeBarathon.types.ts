@@ -10,6 +10,16 @@ export type ActiveBarathonStop = {
   is_completed?: boolean;
 };
 
+export type ActiveBarathonParticipant = {
+  id: number;
+  role: string;
+  user: {
+    id: number;
+    username: string;
+    is_guest?: boolean;
+  };
+};
+
 export type ActiveBarathonData = {
   id: number;
   name: string;
@@ -20,6 +30,7 @@ export type ActiveBarathonData = {
   travel_time_between_bars_minutes: number;
   created_by_user_id?: number;
   join_code?: string;
+  participants?: ActiveBarathonParticipant[];
   stops: ActiveBarathonStop[];
   stop_timer?: StopTimerSnapshot | null;
 };

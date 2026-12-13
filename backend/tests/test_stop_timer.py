@@ -126,6 +126,15 @@ print(json.dumps(result.json()["stop_timer"]))
         assert expired["deadline_at_ms"] < expired["server_now_ms"]
         assert timer_action(client, path_timer, guest_headers, "start", 4).status_code == 204
         assert client.get(path, headers=guest_headers).json()["stop_timer"] == expired
+
+        # Reaching 0 keeps barathon started and permits advancing to the next stop
+        next_step = client.post(f"{path}/next-step?expected_stop_id={stop_id}", headers=user_auth_headers)
+        assert next_step.status_code == 200, next_step.text
+        after_next = client.get(path, headers=guest_headers).json()
+        assert after_next["status"] == "started"
+        assert after_next["stop_timer"]["stop_id"] == barathon.stops[2].id
+        assert after_next["stop_timer"]["started_at_ms"] is None
+        assert after_next["stop_timer"]["deadline_at_ms"] is None
     finally:
         engine.dispose()
 

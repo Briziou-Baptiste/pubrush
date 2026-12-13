@@ -82,7 +82,7 @@ test('the mobile screen resumes the server timer after lock and rejects a late r
     'react-native-safe-area-context': {
       SafeAreaView: 'div', useSafeAreaInsets: () => ({ top: 0, bottom: 0, right: 0 }),
     },
-    'expo-router': { useLocalSearchParams: () => ({ barathonId: '30' }), useNavigation: () => navigation },
+    'expo-router': { useLocalSearchParams: () => ({ barathonId: '30' }), useNavigation: () => navigation, router: { replace() {} } },
     '../../../lib/navigation.styles': { navigationControlStyles: {} },
     '../../create_barathon/components/RoutingAttribution': nil,
     '../../create_barathon/services/mapLayout.service': { getMapControlsLayout: () => ({}) },
@@ -97,6 +97,7 @@ test('the mobile screen resumes the server timer after lock and rejects a late r
     '../components/ActiveBarathonMap': nil,
     '../components/ActiveBarathonBottomPanel': nil,
     '../components/BarathonRolesModal': nil,
+    '../components/ActiveParticipantsModal': nil,
     '../components/ReplaceOrAddStopModal': nil,
     '../components/InviteFriendsModal': nil,
     '../components/PhotoMysteryModal': nil,

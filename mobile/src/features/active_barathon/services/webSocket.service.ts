@@ -34,7 +34,7 @@ export function connectUserSocket({
   token: string;
   onMessage: (message: WSMessage) => void;
   onOpen?: () => void;
-  onClose?: () => void;
+  onClose?: (code?: number) => void;
 }) {
   disconnectUserSocket();
   userExplicitClose = false;
@@ -131,7 +131,7 @@ export function connectBarathonSocket({
   barathonId: number;
   onMessage: (message: WSMessage) => void;
   onOpen?: () => void;
-  onClose?: () => void;
+  onClose?: (code?: number) => void;
 }) {
   disconnectBarathonSocket();
   barathonExplicitClose = false;
@@ -177,12 +177,16 @@ export function connectBarathonSocket({
       console.error('Barathon websocket error', error);
     };
 
-    activeBarathonSocket.onclose = () => {
+    activeBarathonSocket.onclose = (event) => {
       if (barathonPingInterval) {
         clearInterval(barathonPingInterval);
         barathonPingInterval = null;
       }
-      onClose?.();
+      const closeCode = typeof event?.code === 'number' ? event.code : 1006;
+      if (closeCode === 1008 || closeCode === 1000) {
+        barathonExplicitClose = true;
+      }
+      onClose?.(closeCode);
 
       if (!barathonExplicitClose) {
         const delay = Math.min(1000 * Math.pow(1.5, barathonRetryCount), 15000);
