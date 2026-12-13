@@ -1,6 +1,11 @@
 # PubRush - État Réel du Projet & Limitations Connues
 
-Ce document reflète l'état exact et vérifié du dépôt et de l'infrastructure au **24 octobre 2026** suite aux corrections issues de la contre-expertise Codex.
+Ce document reflète l'état vérifié du dépôt et de l'infrastructure au **24 octobre 2026** (socle P0 initial), complété par l'état consolidé au **13 décembre 2026** (`origin/main` `4d2c62c`, `WEB-QUALIFICATION-001` et `WEB-PILOT-001`).
+
+> **Mise à jour consolidée (13 décembre 2026) :**
+> - **Référence `origin/main` (`4d2c62c`) :** Mobile sous **Expo SDK 58** (Build #89 EAS `preview`, `149/150` tests Node 24 — échec connu `ux-nav-001.test.cjs` / `RegisterScreen`), Backend **196 passed, 1 skipped** (`pytest`), `PHOTO-001` codé mais **OFF en prod** (`PHOTO_MYSTERY_ENABLED=false`).
+> - **Production K3s vérifiée (`WEB-QUALIFICATION-001`) :** `pubrush-backend` tourne déjà en **monopod `1/1`** (`Recreate`, HPA `1/1`), alors que `pubrush-k8s/backend-deployment.yaml` et `hpa.yaml` déclarent encore `replicas: 2` (dérive Git/prod à réconcilier). CI GitHub Actions exécute `pytest` sous Python 3.9 vs Python 3.11 en prod et ne déploie pas backend/web.
+> - **Travaux en cours :** PR #6 (`feature/web-pilot-001`, `WEB-PILOT-001`, statut `READY_FOR_REVIEW`, recette physique `G0` + `P1–P7` en attente) ; branche locale `fix/chrono-stable` ; feuille de route complète dans [docs/product-roadmap-001/REPORT.md](docs/product-roadmap-001/REPORT.md).
 
 ---
 
