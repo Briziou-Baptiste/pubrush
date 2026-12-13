@@ -56,8 +56,17 @@ def create_sample_barathon(db_session, creator, participant=None):
     return b
 
 
-def test_replace_stop_success(client, db_session, test_user, test_user_2, user_auth_headers):
+@pytest.mark.parametrize("barathon_status", ["started", "planned"])
+def test_replace_stop_success(
+    client, db_session, test_user, test_user_2, user_auth_headers, barathon_status
+):
     barathon = create_sample_barathon(db_session, test_user, test_user_2)
+    barathon.status = barathon_status
+    barathon.has_started = barathon_status == "started"
+    if barathon_status == "planned":
+        for stop in barathon.stops:
+            stop.is_completed = False
+    db_session.commit()
     stop_to_replace = barathon.stops[1]  # Stop B (stop_order=2, is_completed=False)
 
     payload = {
@@ -122,8 +131,17 @@ def test_replace_stop_forbidden_for_non_creator(client, db_session, test_user, t
     assert "Maître du trajet" in res.json()["detail"]
 
 
-def test_add_stop_at_end(client, db_session, test_user, user_auth_headers):
+@pytest.mark.parametrize("barathon_status", ["started", "planned"])
+def test_add_stop_at_end(
+    client, db_session, test_user, user_auth_headers, barathon_status
+):
     barathon = create_sample_barathon(db_session, test_user)
+    barathon.status = barathon_status
+    barathon.has_started = barathon_status == "started"
+    if barathon_status == "planned":
+        for stop in barathon.stops:
+            stop.is_completed = False
+    db_session.commit()
 
     payload = {
         "name": "Bar Extra Final",
@@ -196,3 +214,42 @@ def test_add_stop_before_and_after_current(client, db_session, test_user, user_a
     assert stops_order_map2["Bar Inséré Après"] == 3
     assert stops_order_map2["Bar Initial B"] == 4
     assert stops_order_map2["Bar Initial C"] == 5
+
+
+@pytest.mark.parametrize("barathon_status", ["stopped", "completed"])
+@pytest.mark.parametrize(
+    ("route", "fields", "detail"),
+    [
+        (
+            "{stop_id}/replace",
+            {"reason": "fermé"},
+            "Seuls les barathons en cours ou planifiés peuvent avoir leurs étapes modifiées.",
+        ),
+        (
+            "add",
+            {"position": "at_end"},
+            "Impossible d'ajouter une étape à un barathon terminé ou arrêté.",
+        ),
+    ],
+)
+def test_terminal_barathon_rejects_stop_changes(
+    client, db_session, test_user, user_auth_headers, barathon_status, route, fields, detail
+):
+    barathon = create_sample_barathon(db_session, test_user)
+    barathon.status = barathon_status
+    db_session.commit()
+    stop_id = barathon.stops[1].id
+    original_stops = [(stop.id, stop.name, stop.stop_order, stop.timer_version) for stop in barathon.stops]
+
+    res = client.post(
+        f"/barathons/{barathon.id}/stops/{route.format(stop_id=stop_id)}",
+        json={"name": "Bar Nouveau", "latitude": 43.601, "longitude": 1.441, **fields},
+        headers=user_auth_headers,
+    )
+
+    assert res.status_code == 400, res.text
+    assert res.json() == {"detail": detail}
+    db_session.expire_all()
+    assert [
+        (stop.id, stop.name, stop.stop_order, stop.timer_version) for stop in barathon.stops
+    ] == original_stops

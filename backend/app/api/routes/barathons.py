@@ -1092,6 +1092,12 @@ async def replace_barathon_stop(
 ):
     barathon = lock_barathon_for_stop_update(db, barathon_id)
 
+    if barathon.status not in ("started", "planned"):
+        raise HTTPException(
+            status_code=400,
+            detail="Seuls les barathons en cours ou planifiés peuvent avoir leurs étapes modifiées.",
+        )
+
     if not check_is_maitre_du_trajet(barathon, current_user, db):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
@@ -1169,6 +1175,12 @@ async def add_barathon_stop(
     current_user: User = Depends(get_current_user),
 ):
     barathon = lock_barathon_for_stop_update(db, barathon_id)
+
+    if barathon.status not in ("started", "planned"):
+        raise HTTPException(
+            status_code=400,
+            detail="Impossible d'ajouter une étape à un barathon terminé ou arrêté.",
+        )
 
     if not check_is_maitre_du_trajet(barathon, current_user, db):
         raise HTTPException(
