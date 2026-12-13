@@ -43,3 +43,21 @@ Ce document consigne les choix structurants pris sur le projet, leur contexte et
 ### ADR-07 : Stratégie de Transition WebSockets & Rate Limiting (In-Memory -> Redis)
 - **Décision** : Conserver pour la phase actuelle une gestion en mémoire vive (`InMemoryRateLimiter` et `ConnectionManager`), puis basculer vers Redis lors de l'activation du multi-pod intensif.
 - **Raison** : Réduit les coûts et la complexité d'exploitation initiale. La transition vers Redis Pub/Sub est déjà anticipée dans l'architecture modulaire du backend.
+
+---
+
+### ADR-08 : Extension Next.js pour le Web Invité et Organisateur (vs Expo Web)
+- **Décision** : Étendre l'application `web/` Next.js 16 existante pour le parcours invité (`/join/[code]`, `WEB-PILOT-001`) et le futur portail organisateur web, plutôt que d'exporter `mobile/` via Expo Web.
+- **Raison** : Validé par `WEB-FEASIBILITY-001` (échec d'export Expo Web sur les modules natifs, Leaflet/MapLibre déjà disponibles côté Next.js, livraison indépendante sur `pubrush.com`).
+
+---
+
+### ADR-09 : Contrôle des Invitations à 3 Modes (`manual_approval` par défaut) & Délégation `co_host`
+- **Décision** : Introduire trois modes d'invitation configurables (`manual_approval` par défaut, `open_code`, `closed`) et exploiter `BarathonParticipant.role = 'co_host'` pour déléguer l'approbation et le pilotage courant.
+- **Raison** : Protège par défaut les soirées privées contre les fuites de code (aucune donnée d'étape ou GPS exposée tant que `status != 'approved'`), tout en évitant le goulot d'étranglement sur un seul créateur grâce à la délégation `co_host`.
+
+---
+
+### ADR-10 : Mesure Avant Optimisation & Report de `PMTiles`
+- **Décision** : Découper le socle OPS en tâches indépendantes, mesurer les performances réelles (`OPS-PERF-MEASURE-001`) avant d'optimiser `ws.py`/Traefik/Valkey, et reporter l'auto-hébergement de tuiles `PMTiles` après validation physique du fond cartographique actuel de la PR #6.
+- **Raison** : Évite la sur-ingénierie prématurée et concentre l'effort initial sur la recette web, le chronomètre persistant, le contrôle des invitations et la sécurisation pré-ouverture.

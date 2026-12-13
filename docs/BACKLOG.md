@@ -64,3 +64,36 @@ Ce backlog recense les chantiers en cours, les priorités opérationnelles et le
 ### 🟡 Priorité 2 : Évolutivité Long Terme
 - [ ] **Redis Pub/Sub & Limiteur distribué** : Déployer Redis pour le multi-pod scalable à grande échelle (> 1 000 utilisateurs simultanés).
 - [ ] **Observabilité** : Configurer Sentry DSN et Prometheus metrics sur l'API FastAPI.
+
+---
+
+## 4. Roadmap Produit & Arbitrages Propriétaire (13 décembre 2026)
+
+Synthèse réconciliée avec [docs/product-roadmap-001/REPORT.md](docs/product-roadmap-001/REPORT.md) :
+
+### 🟢 Validé (Référence `origin/main` `4d2c62c`)
+- `P0-1` à `P0-4`, `BUGFIX-018`, `UX-019`, `WEB-FEASIBILITY-001`, `WEB-QUALIFICATION-001`.
+
+### 🟡 En cours
+- **`P0-5` & `WEB-PILOT-001` (PR #6 `feature/web-pilot-001`) :** recette physique `G0` (Expo Go à froid) + `P1–P7` (pilote web invité) avant merge sur `main`.
+- **`fix/chrono-stable` :** travaux locaux en cours sur le test de reconnexion chrono.
+- **`PHOTO-001` :** implémenté mais `OFF` en production (`PHOTO_MYSTERY_ENABLED=false`).
+
+### 🔴 Proposé — Pré-ouverture publique (Priorité immédiate)
+- **`CHRONO-SYNC-001` :** chronomètre serveur persistant et synchronisé Mobile/Web (`BarathonStop.entered_at`/`left_at`, `+15 min`, `server_time`).
+- **`INVITE-CONTROL-001` :** contrôle des invitations à **3 modes configurables** (`manual_approval` **par défaut**, `open_code`, `closed`) + délégation sécurisée via `BarathonParticipant.role='co_host'`.
+- **Tâches OPS indépendantes (découpées, mesurer avant d'optimiser) :**
+  - `OPS-K8S-CI-001` : alignement manifestes K8s monopod + CI Python 3.11 + déploiement manuel contrôlé + staging.
+  - `OPS-PERF-MEASURE-001` : instrumentation et mesure réelle (`ws.py`, `WSManager`, Traefik `100 req/min/IP`) + Sentry filtré sans GPS.
+  - `SEC-WEB-AUTH-001` : migration Auth Web vers cookie `HttpOnly` + ticket WSS court + `Idempotency-Key` sur `offlineSync.service.ts`.
+  - `MOB-NAV-FIX-001` : route mobile `join/[code]`, correctif pile `RegisterScreen` et mock `ux-nav-001.test.cjs`.
+
+### 🟠 Proposé — Vagues suivantes (Post-sécurisation)
+1. Mode Soirée/Nuit OLED, accessibilité WCAG AA et navigation piétonne multi-apps (`UX-NIGHT-NAV-001`, sans `PMTiles` dans un premier temps).
+2. Interface Organisateur Web (`IMP-11`) et PWA installable (`IMP-10`).
+3. Rattrapage Express & statuts participants (`IMP-06`), Dépenses Web 2.0 (`IMP-05`), Photo Mystère Web (`IMP-13`), Pings/Micro-votes WS (`IMP-08`) et Souvenirs J+1 (`IMP-12`).
+
+### 🔵 Backlog Long Terme
+- **`IMP-04b` (`PMTiles`) :** reporté après validation physique du fond cartographique actuel (PR #6).
+- **`IMP-18` (BDE/Festival & Monétisation) :** Passeport d'étapes, broadcast staff, offres B2B2C/Pass ponctuels conservés en backlog long terme.
+- **`P0 bis` (Stores) & `P2` (Valkey multi-pod / Push VAPID)** : selon calendrier d'ouverture et seuils de charge mesurés.
