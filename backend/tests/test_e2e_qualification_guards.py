@@ -752,6 +752,8 @@ def test_chromium_context_enforces_origin_and_disables_service_workers(e2e_mod):
     browser = Mock()
     ctx = e2e_mod._browser_context(browser, permissions=["geolocation"])
     browser.new_context.assert_called_once_with(service_workers="block", permissions=["geolocation"])
+    ctx.add_init_script.assert_called_once()
+    assert "onLine" in ctx.add_init_script.call_args.args[0]
     ctx.route.assert_called_once_with("**/*", e2e_mod._guard_browser)
     route = Mock()
     route.request.url = e2e_mod.BASE_WEB + "/join/RUSH-ABCD"
@@ -759,3 +761,61 @@ def test_chromium_context_enforces_origin_and_disables_service_workers(e2e_mod):
     route.fetch.return_value.headers = {}
     e2e_mod._guard_browser(route)
     assert "ws://127.0.0.1:18445" in route.fulfill.call_args.kwargs["headers"]["content-security-policy"]
+
+
+def test_network_isolated_accepts_inactive_kernel_tunnels_and_rejects_active_or_external_ifaces(
+    e2e_mod, monkeypatch, tmp_path
+):
+    monkeypatch.setattr(e2e_mod, "_SYS_NET_DIR", tmp_path)
+
+    # 1. Pure loopback-only namespace passes
+    monkeypatch.setattr(e2e_mod.socket, "if_nameindex", lambda: [(1, "lo")])
+    assert e2e_mod._network_isolated() is True
+
+    # 2. Missing lo fails closed
+    monkeypatch.setattr(e2e_mod.socket, "if_nameindex", lambda: [(2, "tunl0")])
+    assert e2e_mod._network_isolated() is False
+
+    # 3. Inactive kernel fallback tunnels (IFF_UP=0, IFF_RUNNING=0, operstate=down) pass
+    tunnels = ["tunl0", "gre0", "gretap0", "erspan0", "ip_vti0", "ip6_vti0", "sit0", "ip6tnl0", "ip6gre0"]
+    for name in tunnels:
+        d = tmp_path / name
+        d.mkdir()
+        (d / "flags").write_text("0x80\n", encoding="ascii")
+        (d / "operstate").write_text("down\n", encoding="ascii")
+    monkeypatch.setattr(
+        e2e_mod.socket,
+        "if_nameindex",
+        lambda: [(1, "lo")] + [(idx + 2, n) for idx, n in enumerate(tunnels)],
+    )
+    assert e2e_mod._network_isolated() is True
+
+    # 4. Any non-tunnel interface (even if down!) is rejected
+    eth0 = tmp_path / "eth0"
+    eth0.mkdir()
+    (eth0 / "flags").write_text("0x1002\n", encoding="ascii")
+    (eth0 / "operstate").write_text("down\n", encoding="ascii")
+    monkeypatch.setattr(e2e_mod.socket, "if_nameindex", lambda: [(1, "lo"), (2, "eth0")])
+    assert e2e_mod._network_isolated() is False
+
+    # 5. Kernel tunnel marked UP or RUNNING or non-down operstate is rejected
+    (tmp_path / "tunl0" / "flags").write_text("0x81\n", encoding="ascii")
+    monkeypatch.setattr(e2e_mod.socket, "if_nameindex", lambda: [(1, "lo"), (2, "tunl0")])
+    assert e2e_mod._network_isolated() is False
+
+    (tmp_path / "tunl0" / "flags").write_text("0x80\n", encoding="ascii")
+    (tmp_path / "tunl0" / "operstate").write_text("unknown\n", encoding="ascii")
+    assert e2e_mod._network_isolated() is False
+
+    # 6. Missing sysfs metadata fails closed
+    (tmp_path / "tunl0" / "flags").unlink()
+    assert e2e_mod._network_isolated() is False
+
+
+def test_en_direct_selector_uses_exact_match_and_lna_flag_is_scoped_to_disposable_browser():
+    source = E2E_SCRIPT_PATH.read_text(encoding="utf-8")
+    assert 'get_by_text("En direct")' not in source
+    assert source.count('get_by_text("En direct", exact=True)') == 2
+    assert "--disable-features=LocalNetworkAccessChecks" in source
+    run_sh = (E2E_SCRIPT_PATH.parent / "run-e2e.sh").read_text(encoding="utf-8")
+    assert "--network none" in run_sh

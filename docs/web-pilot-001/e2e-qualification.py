@@ -188,8 +188,38 @@ def _guard_browser(route):
 
 def _browser_context(browser, **kwargs):
     context = browser.new_context(service_workers="block", **kwargs)
+    # Under --network none (loopback-only netns), Chromium reports navigator.onLine=false.
+    context.add_init_script(
+        "Object.defineProperty(navigator, 'onLine', { get: () => true, configurable: true });"
+    )
     context.route("**/*", _guard_browser)
     return context
+
+
+_SYS_NET_DIR = Path("/sys/class/net")
+_INACTIVE_KERNEL_TUNNELS = frozenset({
+    "tunl0", "gre0", "gretap0", "erspan0",
+    "ip_vti0", "ip6_vti0", "sit0", "ip6tnl0", "ip6gre0",
+})
+
+
+def _network_isolated() -> bool:
+    """Verify --network none: lo present, and any other interface is an inactive kernel tunnel."""
+    names = {name for _, name in socket.if_nameindex()}
+    if "lo" not in names:
+        return False
+    for name in names - {"lo"}:
+        if name not in _INACTIVE_KERNEL_TUNNELS:
+            return False
+        iface = _SYS_NET_DIR / name
+        try:
+            flags = int((iface / "flags").read_text(encoding="ascii").strip(), 16)
+            state = (iface / "operstate").read_text(encoding="ascii").strip().lower()
+        except (OSError, ValueError):
+            return False
+        if (flags & 0x41) or state != "down":  # IFF_UP (0x1) | IFF_RUNNING (0x40)
+            return False
+    return True
 
 
 def _stop(process):
@@ -208,7 +238,7 @@ def disposable_stack():
     validate_targets()
     if (sys.argv[1:] or not __debug__ or os.getuid() != 10000
             or Path.cwd() != Path("/suite/backend")
-            or {name for _, name in socket.if_nameindex()} != {"lo"}):
+            or not _network_isolated()):
         raise RuntimeError("Use run-e2e.sh in its isolated container")
     with tempfile.TemporaryDirectory(dir="/tmp") as work, ExitStack() as cleanup:
         data = Path(work) / "data"
@@ -660,7 +690,12 @@ def run_e2e() -> int:
     orga_ws.send_json({"type": "PING"})
     orga_ws.wait_for_message(lambda m: m.get("type") == "PONG", timeout_s=4.0)
 
-    launch_kwargs = {"headless": True, "args": ["--no-sandbox"]}
+    # Disable Chromium Local Network Access checks only for this disposable
+    # --network none browser; external access stays blocked by netns + _guard_browser.
+    launch_kwargs = {
+        "headless": True,
+        "args": ["--no-sandbox", "--disable-features=LocalNetworkAccessChecks"],
+    }
 
     with sync_playwright() as p:
         browser = p.chromium.launch(**launch_kwargs)
@@ -714,7 +749,7 @@ def run_e2e() -> int:
         guest_page.goto(f"{effective_web}/join/{join_code}", wait_until="domcontentloaded")
         guest_page.get_by_placeholder("Ex : Sophie, Thomas, Alex…").fill("SophieChrome")
         guest_page.locator("button[type='submit']").click()
-        guest_page.get_by_text("En direct").first.wait_for(timeout=15000)
+        guest_page.get_by_text("En direct", exact=True).first.wait_for(timeout=15000)
 
         storage_raw = guest_page.evaluate(
             "(code) => window.localStorage.getItem('pubrush_guest_' + code)", join_code
@@ -943,7 +978,7 @@ def run_e2e() -> int:
         timer_page.get_by_text("00:00").first.wait_for(timeout=10000)
         time.sleep(1.5)
         timer_page.get_by_text("00:00").first.wait_for(timeout=2000)
-        timer_page.get_by_text("En direct").first.wait_for(timeout=2000)
+        timer_page.get_by_text("En direct", exact=True).first.wait_for(timeout=2000)
 
         c, active_state = http_json("GET", f"{effective_api}/barathons/{barathon_id}", token=orga_token)
         assert c == 200 and active_state["status"] == "started", redact_sensitive(
