@@ -7,6 +7,13 @@ name: CI Pubrush Validation & Mobile Test Delivery
   push:
     branches:
       - main
+  workflow_dispatch:
+    inputs:
+      publish_mobile_preview:
+        description: "Publier manuellement une mise à jour EAS Preview (uniquement depuis main)"
+        type: boolean
+        required: false
+        default: false
 
 permissions:
   contents: read
@@ -16,6 +23,29 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  # --- PHASE 0 : DÉTECTION DES MODIFICATIONS MOBILES & ÉLIGIBILITÉ ---
+  detect-mobile-changes:
+    name: Detect Mobile Delivery Eligibility
+    runs-on: ubuntu-latest
+    outputs:
+      should_deploy_mobile: ${{ steps.detect.outputs.should_deploy_mobile }}
+      decision: ${{ steps.detect.outputs.decision }}
+    steps:
+      - name: Checkout du code
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Évaluer l'éligibilité à la publication mobile
+        id: detect
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF: ${{ github.ref }}
+          BEFORE_SHA: ${{ github.event.before }}
+          AFTER_SHA: ${{ github.sha }}
+          MANUAL_PUBLISH: ${{ inputs.publish_mobile_preview }}
+        run: python3 .github/scripts/check_mobile_deploy.py
+
   # --- PHASE 1 : VALIDATION TESTS BACKEND & INVARIANTS MONOPOD ---
   run-backend-tests:
     name: Backend Tests & Deployment Invariants
@@ -102,8 +132,11 @@ jobs:
   deploy-mobile-test:
     name: Expo Preview Test Publication
     runs-on: ubuntu-latest
-    needs: [run-backend-tests, run-mobile-typecheck, run-web-typecheck]
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: [detect-mobile-changes, run-backend-tests, run-mobile-typecheck, run-web-typecheck]
+    if: >-
+      (github.event_name == 'push' || github.event_name == 'workflow_dispatch') &&
+      github.ref == 'refs/heads/main' &&
+      needs.detect-mobile-changes.outputs.should_deploy_mobile == 'true'
     steps:
       - name: Checkout du code
         uses: actions/checkout@v4
