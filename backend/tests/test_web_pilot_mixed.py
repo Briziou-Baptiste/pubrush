@@ -205,16 +205,36 @@ def test_guest_session_isolation_rbac_and_revocation_broadcast(
         assert expired_msg["payload"]["user_id"] == guest_a_id
         assert ws_manager.get_barathon_locations(barathon_a.id) == []
 
-        # Revoked guest's socket is closed by server
-        with pytest.raises(WebSocketDisconnect):
+        # Revoked guest's socket is closed by server with 1008
+        with pytest.raises(WebSocketDisconnect) as exc:
             ws_guest.receive_json()
+        assert exc.value.code == 1008
 
-    # Revoked guest's subsequent REST reconciliation receives 403
-    after_revoke = client.get(
+    # Revoked guest's subsequent REST and WS access is strictly denied
+    for path in (
         f"/barathons/{barathon_a.id}",
-        headers={"Authorization": f"Bearer {guest_a_token}"},
+        f"/barathons/{barathon_a.id}/active-view",
+        f"/barathons/{barathon_a.id}/my-role",
+        f"/barathons/{barathon_a.id}/roles",
+        f"/barathons/{barathon_a.id}/expenses",
+        f"/barathons/{barathon_a.id}/photo-mystery",
+    ):
+        res = client.get(path, headers={"Authorization": f"Bearer {guest_a_token}"})
+        assert res.status_code == 403, f"Expected 403 on {path}, got {res.status_code}"
+
+    assert (
+        db_session.query(PhotoSecureGuest)
+        .filter_by(user_id=guest_a_id, barathon_id=barathon_a.id)
+        .first()
+        is None
     )
-    assert after_revoke.status_code == 403
+
+    with pytest.raises(WebSocketDisconnect) as exc_reconnect:
+        with client.websocket_connect(
+            f"/ws/barathons/{barathon_a.id}?token={guest_a_token}"
+        ):
+            pass
+    assert exc_reconnect.value.code == 1008
 
 
 def test_snapshot_preserves_real_age_and_mobile_compatible_fields(
@@ -455,5 +475,61 @@ def test_ws_manager_monotonic_ttl_ignores_backward_wall_clock_step(monkeypatch):
     mono_clock += 60.0
     expired = mgr.purge_expired_locations(max_age_seconds=60.0)
     assert 10 in expired.get(77, [])
+
+
+def test_delete_account_notifies_active_barathon_peers_and_invalidates_session(
+    client, db_session, test_user, test_user_2
+):
+    barathon = _create_barathon(db_session, test_user, "PILOT-DEL1", status="started")
+    db_session.add(
+        BarathonParticipant(barathon_id=barathon.id, user_id=test_user_2.id, role="participant")
+    )
+    db_session.commit()
+
+    orga_token = create_access_token({"sub": str(test_user.id)})
+    disposable_token = create_access_token({"sub": str(test_user_2.id)})
+
+    with client.websocket_connect(
+        f"/ws/barathons/{barathon.id}?token={orga_token}"
+    ) as ws_orga, client.websocket_connect(
+        f"/ws/barathons/{barathon.id}?token={disposable_token}"
+    ) as ws_disposable, client.websocket_connect(
+        f"/ws/me?token={disposable_token}"
+    ) as ws_disposable_me:
+        ws_disposable.send_json(
+            {"type": "UPDATE_LOCATION", "latitude": 43.6041, "longitude": 1.4441}
+        )
+        assert ws_disposable.receive_json()["type"] == "FRIEND_LOCATION_UPDATE"
+        assert ws_orga.receive_json()["type"] == "FRIEND_LOCATION_UPDATE"
+
+        del_res = client.delete(
+            "/me",
+            headers={"Authorization": f"Bearer {disposable_token}"},
+        )
+        assert del_res.status_code == 200
+
+        expired_msg = ws_orga.receive_json()
+        assert expired_msg["type"] == "FRIEND_LOCATION_EXPIRED"
+        assert expired_msg["payload"]["user_id"] == test_user_2.id
+        assert ws_manager.get_barathon_locations(barathon.id) == []
+
+        with pytest.raises(WebSocketDisconnect) as exc_room:
+            ws_disposable.receive_json()
+        assert exc_room.value.code == 1008
+
+        with pytest.raises(WebSocketDisconnect) as exc_me:
+            ws_disposable_me.receive_json()
+        assert exc_me.value.code == 1008
+
+    assert (
+        client.get("/me", headers={"Authorization": f"Bearer {disposable_token}"}).status_code
+        == 401
+    )
+    with pytest.raises(WebSocketDisconnect) as exc_ws_after:
+        with client.websocket_connect(
+            f"/ws/barathons/{barathon.id}?token={disposable_token}"
+        ):
+            pass
+    assert exc_ws_after.value.code == 1008
 
 
