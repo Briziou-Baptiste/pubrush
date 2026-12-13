@@ -281,6 +281,8 @@ class PhotoService:
         """
         Calcule l'état personnalisé Photo Mystère pour l'utilisateur courant.
         """
+        check_active_participant(db, barathon.id, current_user.id)
+
         enabled = is_photo_enabled(barathon.id)
         if not enabled:
             return PhotoMysteryStateResponse(
@@ -291,8 +293,6 @@ class PhotoService:
                 unseen_results_count=0,
                 items=[],
             )
-
-        check_active_participant(db, barathon.id, current_user.id)
 
         if not check_eligibility(db, current_user, barathon.id):
             return PhotoMysteryStateResponse(
