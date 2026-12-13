@@ -1,10 +1,43 @@
+import asyncio
+from datetime import datetime, timezone
+import math
 import time
-from collections import defaultdict
+from collections import defaultdict, deque
+from asyncio import sleep as yield_loop
+from starlette.websockets import WebSocketState, WebSocketDisconnect
 from typing import Optional, Union
 from fastapi import WebSocket
 
 
+def location_clock_ms() -> float:
+    # Linux CLOCK_BOOTTIME keeps counting through host suspend and ignores wall-clock steps.
+    if hasattr(time, "CLOCK_BOOTTIME"):
+        return time.clock_gettime(time.CLOCK_BOOTTIME) * 1000
+    return time.monotonic() * 1000
+
+
+class _Peer:
+    """One event-loop owner, from admission through the end of the close handshake."""
+
+    def __init__(self, ws, user_id, room):
+        self.ws = ws
+        self.user_id = user_id
+        self.room = room
+        self.pending = deque()
+        self.ready = asyncio.Event()
+        self.active = True
+        self.writer = None
+        self.reader = None
+        self.sending = None
+        self.close = None
+
+
 class WSManager:
+    MAX_PEERS = 1024
+    MAX_PENDING = 64
+    CLOSE_TIMEOUT_SECONDS = 0.5
+    DEFAULT_SEND_TIMEOUT_SECONDS = 2.0
+
     def __init__(self):
         self.user_connections: dict[int, set[WebSocket]] = defaultdict(set)
         self.barathon_connections: dict[int, set[WebSocket]] = defaultdict(set)
@@ -12,13 +45,33 @@ class WSManager:
         self.socket_barathon_user: dict[WebSocket, tuple[int, int]] = {}
         self.barathon_locations: dict[int, dict[int, dict]] = defaultdict(dict)
         self.barathon_location_timestamps: dict[int, dict[int, float]] = defaultdict(dict)
+        self._peers: dict[WebSocket, _Peer] = {}
 
-    def set_user_location(self, barathon_id: int, user_id: int, location_data: dict):
-        self.barathon_locations[barathon_id][user_id] = location_data
-        self.barathon_location_timestamps[barathon_id][user_id] = time.time()
+    def set_user_location(
+        self,
+        barathon_id: int,
+        user_id: int,
+        location_data: dict,
+        recorded_at: Optional[float] = None,
+    ) -> dict:
+        wall_ts = recorded_at if recorded_at is not None else time.time()
+        mono_ts = location_clock_ms()
+        location = {**location_data, "recorded_at_server_mono_ms": mono_ts}
+        self.barathon_locations[barathon_id][user_id] = location
+        self.barathon_location_timestamps[barathon_id][user_id] = wall_ts
+        return location
+
+    @staticmethod
+    def _effective_age_seconds(loc: dict, wall_ts: float, wall_now: float, mono_now_ms: float) -> float:
+        wall_age = max(0.0, wall_now - wall_ts)
+        mono_ts = loc.get("recorded_at_server_mono_ms")
+        if mono_ts is None:
+            return wall_age
+        return max(wall_age, (mono_now_ms - mono_ts) / 1000)
 
     def get_barathon_locations(self, barathon_id: int, max_age_seconds: float = 60.0) -> list[dict]:
-        now = time.time()
+        wall_now = time.time()
+        mono_now_ms = location_clock_ms()
         locations = self.barathon_locations.get(barathon_id, {})
         timestamps = self.barathon_location_timestamps.get(barathon_id, {})
         valid_locations = []
@@ -26,8 +79,13 @@ class WSManager:
 
         for uid, loc in list(locations.items()):
             ts = timestamps.get(uid, 0.0)
-            if now - ts <= max_age_seconds:
-                valid_locations.append(loc)
+            age_seconds = self._effective_age_seconds(loc, ts, wall_now, mono_now_ms)
+            if age_seconds < max_age_seconds:
+                enriched = dict(loc)
+                # Conservative ceiling to 0.1s so reported age never under-estimates elapsed TTL
+                enriched["age_seconds"] = math.ceil(age_seconds * 10.0) / 10.0
+                enriched["updated_at"] = datetime.fromtimestamp(ts, tz=timezone.utc).isoformat()
+                valid_locations.append(enriched)
             else:
                 expired_users.append(uid)
 
@@ -42,7 +100,8 @@ class WSManager:
         Proactively purges expired locations across all barathons and returns
         a mapping of barathon_id -> list of expired user_ids.
         """
-        now = time.time()
+        wall_now = time.time()
+        mono_now_ms = location_clock_ms()
         expired_by_barathon: dict[int, list[int]] = defaultdict(list)
 
         for barathon_id in list(self.barathon_locations.keys()):
@@ -50,9 +109,9 @@ class WSManager:
             timestamps = self.barathon_location_timestamps.get(barathon_id, {})
             expired_users = []
 
-            for uid in list(locations.keys()):
+            for uid, loc in locations.items():
                 ts = timestamps.get(uid, 0.0)
-                if now - ts > max_age_seconds:
+                if self._effective_age_seconds(loc, ts, wall_now, mono_now_ms) >= max_age_seconds:
                     expired_users.append(uid)
 
             for uid in expired_users:
@@ -81,112 +140,218 @@ class WSManager:
         self.barathon_location_timestamps.pop(barathon_id, None)
 
     async def connect_user(self, user_id: int, websocket: WebSocket):
-        try:
-            await websocket.accept()
-        except Exception:
-            pass
-        self.user_connections[user_id].add(websocket)
+        await self._connect(websocket, user_id, None)
 
     async def connect_barathon(
-        self,
-        barathon_id: int,
-        websocket_or_user_id: Union[WebSocket, int],
+        self, barathon_id: int, websocket_or_user_id: Union[WebSocket, int],
         maybe_websocket: Optional[WebSocket] = None,
     ):
         if maybe_websocket is None:
-            websocket: WebSocket = websocket_or_user_id  # type: ignore
-            user_id: Optional[int] = None
+            await self._connect(websocket_or_user_id, None, barathon_id)
         else:
-            user_id = int(websocket_or_user_id)  # type: ignore
-            websocket = maybe_websocket
+            await self._connect(maybe_websocket, int(websocket_or_user_id), barathon_id)
 
+    async def _connect(self, ws, user_id, room):
+        # Reserve before accept yields. Revocation also sees handshakes in progress.
+        if ws in self._peers:
+            raise RuntimeError("Socket already registered")
+        if len(self._peers) >= self.MAX_PEERS:
+            await ws.close(code=1013)
+            raise WebSocketDisconnect(code=1013)
+        peer = self._peers[ws] = _Peer(ws, user_id, room)
+        if room is None:
+            self.user_connections[user_id].add(ws)
+        else:
+            self.barathon_connections[room].add(ws)
+            if user_id is not None:
+                self.barathon_user_sockets[room][user_id].add(ws)
+                self.socket_barathon_user[ws] = (room, user_id)
         try:
-            await websocket.accept()
-        except Exception:
-            pass
+            if getattr(ws, "application_state", None) != WebSocketState.CONNECTED:
+                await ws.accept()
+        except BaseException:
+            self._invalidate(peer)
+            self._peers.pop(ws, None)
+            raise
+        peer.writer = asyncio.create_task(self._write(peer), name="pubrush-ws-writer")
 
-        self.barathon_connections[barathon_id].add(websocket)
-        if user_id is not None:
-            self.barathon_user_sockets[barathon_id][user_id].add(websocket)
-            self.socket_barathon_user[websocket] = (barathon_id, user_id)
+    def active(self, ws):
+        peer = self._peers.get(ws)
+        return peer is not None and peer.active
 
-    def disconnect_user(self, user_id: int, websocket: WebSocket):
-        self.user_connections[user_id].discard(websocket)
-        if not self.user_connections[user_id]:
-            self.user_connections.pop(user_id, None)
+    async def receive(self, ws):
+        peer = self._peers.get(ws)
+        if not peer or not peer.active:
+            raise WebSocketDisconnect()
+        peer.reader = asyncio.current_task()
+        try:
+            data = await ws.receive_json()
+        except asyncio.CancelledError:
+            if peer.active:
+                raise
+            raise WebSocketDisconnect() from None
+        finally:
+            peer.reader = None
+        if not peer.active:
+            raise WebSocketDisconnect()
+        return data
 
-    def disconnect_barathon(self, barathon_id: int, websocket: WebSocket):
-        self.barathon_connections[barathon_id].discard(websocket)
-        if not self.barathon_connections[barathon_id]:
-            self.barathon_connections.pop(barathon_id, None)
+    @staticmethod
+    def _discard(index, key, ws):
+        sockets = index.get(key)
+        if sockets:
+            sockets.discard(ws)
+            if not sockets:
+                index.pop(key)
 
-        entry = self.socket_barathon_user.pop(websocket, None)
-        if entry:
-            b_id, u_id = entry
-            if b_id in self.barathon_user_sockets:
-                self.barathon_user_sockets[b_id][u_id].discard(websocket)
-                if not self.barathon_user_sockets[b_id][u_id]:
-                    self.barathon_user_sockets[b_id].pop(u_id, None)
-                if not self.barathon_user_sockets[b_id]:
-                    self.barathon_user_sockets.pop(b_id, None)
+    def _invalidate(self, peer, code=None, reason=""):
+        if not peer.active:
+            return
+        peer.active = False
+        ws, room, uid = peer.ws, peer.room, peer.user_id
+        if room is None:
+            self._discard(self.user_connections, uid, ws)
+        else:
+            self._discard(self.barathon_connections, room, ws)
+            self.socket_barathon_user.pop(ws, None)
+            users = self.barathon_user_sockets.get(room)
+            if users:
+                self._discard(users, uid, ws)
+                if not users:
+                    self.barathon_user_sockets.pop(room)
+
+        peer.close = (code, reason) if code is not None else None
+        if code == 1000:
+            # Finish normal lifecycle notifications before closing a healthy room.
+            peer.pending = deque(
+                item for item in peer.pending
+                if item[1].get("type") not in ("PONG", "FRIEND_LOCATION_UPDATE", "FRIENDS_LOCATIONS_SNAPSHOT")
+            )
+        else:
+            peer.pending.clear()
+        if peer.sending is not None and peer.writer is not asyncio.current_task():
+            if code != 1000 or peer.sending in ("PONG", "FRIEND_LOCATION_UPDATE", "FRIENDS_LOCATIONS_SNAPSHOT"):
+                peer.writer.cancel()
+        peer.ready.set()
+
+    async def disconnected(self, ws):
+        peer = self._peers.get(ws)
+        if peer:
+            self._invalidate(peer)
+            await asyncio.shield(peer.writer)
+
+    async def _write(self, peer):
+        # No per-message tasks. A send deadline revokes the peer, including its
+        # receive path, before interrupting transport backpressure.
+        loop = asyncio.get_running_loop()
+        try:
+            try:
+                while peer.active or peer.pending:
+                    if not peer.pending:
+                        peer.ready.clear()
+                        await peer.ready.wait()
+                        continue
+                    expires, message = peer.pending.popleft()
+                    if loop.time() >= expires:
+                        self._invalidate(peer, 1013, "Reconnect and resync")
+                        break
+                    peer.sending = message.get("type", "")
+                    deadline = loop.call_at(expires, self._stalled, peer)
+                    try:
+                        await peer.ws.send_json(message)
+                    except asyncio.CancelledError:
+                        if not peer.close or peer.close[0] != 1000:
+                            raise
+                    finally:
+                        del message
+                        peer.sending = None
+                        deadline.cancel()
+            except asyncio.CancelledError:
+                if peer.active:
+                    raise
+            except Exception:
+                self._invalidate(peer, 1013, "Reconnect and resync")
+            if peer.close:
+                code, reason = peer.close
+                deadline = loop.call_later(self.CLOSE_TIMEOUT_SECONDS, peer.writer.cancel)
+                try:
+                    await peer.ws.close(code=code, reason=reason)
+                except (Exception, asyncio.CancelledError):
+                    pass
+                finally:
+                    deadline.cancel()
+        finally:
+            self._invalidate(peer)
+            self._peers.pop(peer.ws, None)
+            if peer.reader:
+                peer.reader.cancel()
+
+    def _stalled(self, peer):
+        if peer.active:
+            self._invalidate(peer, 1013, "Reconnect and resync")
+        else:
+            peer.writer.cancel()
+
+    def enqueue(self, ws, message):
+        peer = self._peers.get(ws)
+        if not peer or not peer.active:
+            return
+        # Coalesce only unsent positions. Append at the tail so a fresh update
+        # cannot jump ahead of an earlier expiry or a lifecycle notification.
+        if message.get("type") in ("FRIEND_LOCATION_UPDATE", "FRIEND_LOCATION_EXPIRED"):
+            uid = message.get("payload", {}).get("user_id")
+            if uid is not None:
+                for item in peer.pending:
+                    old = item[1]
+                    if (old.get("type") == "FRIEND_LOCATION_UPDATE"
+                            and old.get("payload", {}).get("user_id") == uid):
+                        peer.pending.remove(item)
+                        break
+        if len(peer.pending) >= self.MAX_PENDING:
+            # Never silently drop a control event while pretending to be in sync.
+            self._invalidate(peer, 1013, "Reconnect and resync")
+            return
+        expires = asyncio.get_running_loop().time() + self.DEFAULT_SEND_TIMEOUT_SECONDS
+        peer.pending.append((expires, message))
+        peer.ready.set()
+
+    async def disconnect_and_close_barathon_user(
+        self, barathon_id: int, user_id: int, code: int = 1008, reason: str = "Removed from barathon",
+    ):
+        self.clear_user_location(barathon_id, user_id)
+        for ws in list(self.barathon_user_sockets.get(barathon_id, {}).get(user_id, ())):
+            self._invalidate(self._peers[ws], code, reason)
+        await yield_loop(0)
 
     async def disconnect_and_close_user(self, user_id: int, code: int = 1008, reason: str = "User deleted"):
-        # 1. Purge all location data in memory
         self.clear_user_all_locations(user_id)
-
-        # 2. Close and remove all /ws/me connections for this user
-        user_ws_set = list(self.user_connections.pop(user_id, set()))
-        for ws in user_ws_set:
-            try:
-                await ws.close(code=code, reason=reason)
-            except Exception:
-                pass
-
-        # 3. Close and remove all barathon connections belonging to this user
-        for barathon_id in list(self.barathon_user_sockets.keys()):
-            barathon_user_ws_set = list(self.barathon_user_sockets[barathon_id].pop(user_id, set()))
-            for ws in barathon_user_ws_set:
-                self.socket_barathon_user.pop(ws, None)
-                self.barathon_connections.get(barathon_id, set()).discard(ws)
-                try:
-                    await ws.close(code=code, reason=reason)
-                except Exception:
-                    pass
-            if not self.barathon_user_sockets[barathon_id]:
-                self.barathon_user_sockets.pop(barathon_id, None)
-            if not self.barathon_connections.get(barathon_id):
-                self.barathon_connections.pop(barathon_id, None)
+        for peer in list(self._peers.values()):
+            if peer.user_id == user_id:
+                self._invalidate(peer, code, reason)
+        await yield_loop(0)
 
     async def close_barathon_connections(self, barathon_id: int, code: int = 1000, reason: str = ""):
-        # Purge locations
         self.clear_barathon_locations(barathon_id)
+        for ws in list(self.barathon_connections.get(barathon_id, ())):
+            self._invalidate(self._peers[ws], code, reason)
+        await yield_loop(0)
 
-        # Close all active sockets in this barathon room
-        barathon_ws_set = list(self.barathon_connections.pop(barathon_id, set()))
-        self.barathon_user_sockets.pop(barathon_id, None)
-        for ws in barathon_ws_set:
-            self.socket_barathon_user.pop(ws, None)
-            try:
-                await ws.close(code=code, reason=reason)
-            except Exception:
-                pass
+    async def shutdown(self):
+        peers = list(self._peers.values())
+        for peer in peers:
+            self._invalidate(peer, 1001, "Shutdown")
+        await asyncio.gather(*(p.writer for p in peers if p.writer), return_exceptions=True)
 
     async def send_to_user(self, user_id: int, payload: dict):
-        dead = []
-        for ws in list(self.user_connections.get(user_id, set())):
-            try:
-                await ws.send_json(payload)
-            except Exception:
-                dead.append(ws)
-        for ws in dead:
-            self.disconnect_user(user_id, ws)
+        for ws in list(self.user_connections.get(user_id, ())):
+            self.enqueue(ws, payload)
+        await yield_loop(0)
+
+    async def broadcast_many_to_barathons(self, broadcasts: list[tuple[int, dict]]):
+        for barathon_id, payload in broadcasts:
+            for ws in list(self.barathon_connections.get(barathon_id, ())):
+                self.enqueue(ws, payload)
+        await yield_loop(0)
 
     async def broadcast_to_barathon(self, barathon_id: int, payload: dict):
-        dead = []
-        for ws in list(self.barathon_connections.get(barathon_id, set())):
-            try:
-                await ws.send_json(payload)
-            except Exception:
-                dead.append(ws)
-        for ws in dead:
-            self.disconnect_barathon(barathon_id, ws)
+        await self.broadcast_many_to_barathons([(barathon_id, payload)])

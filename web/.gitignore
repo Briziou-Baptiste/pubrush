@@ -39,3 +39,6 @@ yarn-error.log*
 # typescript
 *.tsbuildinfo
 next-env.d.ts
+
+# generated maplibre worker synced from node_modules
+/public/maplibre-gl-worker.js

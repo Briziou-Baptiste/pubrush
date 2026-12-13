@@ -482,6 +482,12 @@ async def remove_participant_from_barathon(
             BarathonParticipantRole.user_id == user_id,
         )
     )
+    db.execute(
+        delete(PhotoSecureGuest).where(
+            PhotoSecureGuest.barathon_id == barathon_id,
+            PhotoSecureGuest.user_id == user_id,
+        )
+    )
 
     db.delete(participant)
     db.commit()
@@ -492,16 +498,19 @@ async def remove_participant_from_barathon(
     except Exception:
         pass
 
-    # Purge participant location and close their barathon socket
-    ws_manager.clear_user_location(barathon_id, user_id)
-    user_ws_set = list(ws_manager.barathon_user_sockets.get(barathon_id, {}).pop(user_id, set()))
-    for ws in user_ws_set:
-        ws_manager.socket_barathon_user.pop(ws, None)
-        ws_manager.barathon_connections.get(barathon_id, set()).discard(ws)
-        try:
-            await ws.close(code=1008, reason="Removed from barathon")
-        except Exception:
-            pass
+    # Purge participant location, close their barathon socket, and notify remaining clients
+    await ws_manager.disconnect_and_close_barathon_user(
+        barathon_id, user_id, code=1008, reason="Removed from barathon"
+    )
+
+    await ws_manager.broadcast_to_barathon(
+        barathon_id,
+        {
+            "type": "FRIEND_LOCATION_EXPIRED",
+            "barathon_id": barathon_id,
+            "payload": {"user_id": user_id},
+        },
+    )
 
     updated_barathon = db.scalar(
         select(Barathon)

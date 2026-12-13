@@ -20,16 +20,20 @@ async def location_expiry_watcher(interval_seconds: int = 15, max_age_seconds: f
     while True:
         try:
             expired_by_barathon = ws_manager.purge_expired_locations(max_age_seconds=max_age_seconds)
-            for barathon_id, expired_user_ids in expired_by_barathon.items():
-                for uid in expired_user_ids:
-                    await ws_manager.broadcast_to_barathon(
-                        barathon_id,
-                        {
-                            "type": "FRIEND_LOCATION_EXPIRED",
-                            "barathon_id": barathon_id,
-                            "payload": {"user_id": uid},
-                        },
-                    )
+            expired_broadcasts = [
+                (
+                    barathon_id,
+                    {
+                        "type": "FRIEND_LOCATION_EXPIRED",
+                        "barathon_id": barathon_id,
+                        "payload": {"user_id": uid},
+                    },
+                )
+                for barathon_id, expired_user_ids in expired_by_barathon.items()
+                for uid in expired_user_ids
+            ]
+            if expired_broadcasts:
+                await ws_manager.broadcast_many_to_barathons(expired_broadcasts)
         except asyncio.CancelledError:
             break
         except Exception as exc:
@@ -58,6 +62,7 @@ async def lifespan(app: FastAPI):
     try:
         yield
     finally:
+        await ws_manager.shutdown()
         status_task.cancel()
         expiry_task.cancel()
         photo_purge_task.cancel()

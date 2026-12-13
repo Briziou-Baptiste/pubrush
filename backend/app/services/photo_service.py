@@ -238,7 +238,7 @@ class PhotoService:
         db.commit()
 
     @staticmethod
-    def revoke_user_all_photos(db: Session, user_id: int) -> None:
+    def revoke_user_all_photos(db: Session, user_id: int, commit: bool = True) -> None:
         """Appelé lors de la suppression d'un compte utilisateur (RGPD /me)."""
         now = utc_now()
         audiences = db.scalars(
@@ -269,7 +269,8 @@ class PhotoService:
                 purge_media_file(m.storage_key)
                 m.state = "deleted"
                 m.deleted_at = now
-        db.commit()
+        if commit:
+            db.commit()
 
     @staticmethod
     def get_state(
@@ -280,6 +281,8 @@ class PhotoService:
         """
         Calcule l'état personnalisé Photo Mystère pour l'utilisateur courant.
         """
+        check_active_participant(db, barathon.id, current_user.id)
+
         enabled = is_photo_enabled(barathon.id)
         if not enabled:
             return PhotoMysteryStateResponse(
@@ -290,8 +293,6 @@ class PhotoService:
                 unseen_results_count=0,
                 items=[],
             )
-
-        check_active_participant(db, barathon.id, current_user.id)
 
         if not check_eligibility(db, current_user, barathon.id):
             return PhotoMysteryStateResponse(

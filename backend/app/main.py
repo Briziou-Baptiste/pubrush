@@ -36,6 +36,7 @@ from app.api.routes.photo_mystery import router as photo_mystery_router
 from app.core.lifespan import lifespan
 from app.core.rate_limiter import InMemoryRateLimiter
 from app.api.deps.auth import get_current_user
+from app.api.deps.barathons import get_barathon_with_access
 from app.db import get_db
 from app.models import Role, User, PasswordResetToken, BarathonParticipantRole, Barathon, BarathonParticipant, BarathonStop, PartnerEvent, MapFilter, EventTicket, PartnerEventUser, PartnerEventSpot, AppUsageLog
 from app.schemas import MeResponse, RoleRead, TokenResponse, UserCreate, UserLogin, UserRead, UserPublicRead, PasswordResetRequest, PasswordResetConfirm, PasswordChangeRequest, UserUpdatePayload, UserStatsResponse, PartnerEventRead, MapFilterRead, PartnerEventSpotRead, PartnerEventSpotCreate
@@ -371,6 +372,7 @@ def confirm_password_reset(payload: PasswordResetConfirm, db: Session = Depends(
 @app.get("/barathons/{barathon_id}/my-role")
 def get_my_role_in_barathon(
     barathon_id: int,
+    barathon: Barathon = Depends(get_barathon_with_access),
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
@@ -514,7 +516,7 @@ def _delete_user_data(user_to_delete: User, db: Session):
     # 4. Révocation RGPD et purge des données Photo Mystère
     try:
         from app.services.photo_service import PhotoService
-        PhotoService.revoke_user_all_photos(db, user_to_delete.id)
+        PhotoService.revoke_user_all_photos(db, user_to_delete.id, commit=False)
     except Exception:
         pass
 
@@ -528,11 +530,35 @@ async def delete_my_account(
     current_user: User = Depends(get_current_user),
 ):
     target_user_id = current_user.id
+    affected_barathon_ids = {
+        b_id
+        for b_id, locs in ws_manager.barathon_locations.items()
+        if target_user_id in locs
+    } | {
+        b_id
+        for b_id, user_sockets in ws_manager.barathon_user_sockets.items()
+        if target_user_id in user_sockets
+    }
+
     _delete_user_data(current_user, db)
     db.commit()
 
-    # Disconnect, close active WebSockets and purge in-memory locations
+    # Disconnect, close active WebSockets, purge RAM locations, and expire markers for peers
     await ws_manager.disconnect_and_close_user(target_user_id, code=1008, reason="User deleted")
+    if affected_barathon_ids:
+        await ws_manager.broadcast_many_to_barathons(
+            [
+                (
+                    b_id,
+                    {
+                        "type": "FRIEND_LOCATION_EXPIRED",
+                        "barathon_id": b_id,
+                        "payload": {"user_id": target_user_id},
+                    },
+                )
+                for b_id in sorted(affected_barathon_ids)
+            ]
+        )
 
     return {"message": "Votre compte et toutes vos données associées ont été supprimés conformément au RGPD."}
 

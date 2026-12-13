@@ -23,10 +23,10 @@ class SensitiveDataFilter(logging.Filter):
             ),
             r"\1[REDACTED]",
         ),
-        # token=<secret>
+        # token=<secret> (also handles URL-encoded token%3D<secret>)
         (
             re.compile(
-                r"(\btoken=)(?:\"[^\"]*\"|'[^']*'|[^&\s\"',]+)",
+                r"(\btoken(?:=|%3D))(?:\"[^\"]*\"|'[^']*'|[^&\s\"',\]]+)",
                 re.IGNORECASE,
             ),
             r"\1[REDACTED]",
@@ -73,13 +73,22 @@ class SensitiveDataFilter(logging.Filter):
     def filter(self, record: logging.LogRecord) -> bool:
         if isinstance(record.msg, str):
             if record.args:
-                try:
-                    formatted = record.msg % record.args
-                    record.msg = self.redact(formatted)
-                    record.args = ()
-                except Exception:
+                # Preserve uvicorn.access 5-tuple args required by uvicorn.logging.AccessFormatter
+                if (
+                    record.name == "uvicorn.access"
+                    and isinstance(record.args, tuple)
+                    and len(record.args) == 5
+                ):
                     record.msg = self.redact(record.msg)
                     record.args = self._redact_value(record.args)
+                else:
+                    try:
+                        formatted = record.msg % record.args
+                        record.msg = self.redact(formatted)
+                        record.args = ()
+                    except Exception:
+                        record.msg = self.redact(record.msg)
+                        record.args = self._redact_value(record.args)
             else:
                 record.msg = self.redact(record.msg)
         if getattr(record, "exc_text", None) and isinstance(record.exc_text, str):
