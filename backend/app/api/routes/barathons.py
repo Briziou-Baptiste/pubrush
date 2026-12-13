@@ -482,6 +482,12 @@ async def remove_participant_from_barathon(
             BarathonParticipantRole.user_id == user_id,
         )
     )
+    db.execute(
+        delete(PhotoSecureGuest).where(
+            PhotoSecureGuest.barathon_id == barathon_id,
+            PhotoSecureGuest.user_id == user_id,
+        )
+    )
 
     db.delete(participant)
     db.commit()
