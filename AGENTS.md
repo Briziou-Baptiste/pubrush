@@ -16,6 +16,7 @@ Source commune Codex / Antigravity. Utiliser uniquement des chemins relatifs au 
 
 ## Validation proportionnée
 - Doc seule : vérifier liens relatifs et cohérence factuelle.
+- Pour tout test Docker local, utiliser `docker run --rm` quand le cycle de vie le permet. Nommer ou étiqueter les ressources temporaires par exécution. Après collecte du résultat et des journaux, nettoyer même en cas d’échec les conteneurs, réseaux, volumes de test et images construites exclusivement pour cette exécution. Pour Compose, utiliser un projet dédié et réserver `down --volumes` aux volumes jetables de ce projet. Vérifier la disparition des ressources et signaler tout reste. Préserver les images de base partagées, les bases persistantes, les ressources préexistantes et les images de livraison. Proscrire les purges Docker globales dans les tâches de test.
 - `backend/` : `cd backend && PYTHONPATH=. .venv/bin/pytest` *(cibler d'abord, suite complète pré-PR)*.
 - `mobile/` : `cd mobile && npx tsc --noEmit` *(en worktree neuf, créer `expo-env.d.ts` si absent)* + `node --test mobile/tests/<cible>.test.cjs`.
 - `web/` : `cd web && npx tsc --noEmit` + `node --test web/tests/join-page.test.cjs` *(+ `npm run build` si routes/SSR/headers modifiés)*.
