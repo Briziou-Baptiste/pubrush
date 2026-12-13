@@ -1,3 +1,4 @@
+import asyncio
 from datetime import datetime, timezone
 import math
 import time
@@ -21,6 +22,7 @@ class WSManager:
         self.socket_barathon_user: dict[WebSocket, tuple[int, int]] = {}
         self.barathon_locations: dict[int, dict[int, dict]] = defaultdict(dict)
         self.barathon_location_timestamps: dict[int, dict[int, float]] = defaultdict(dict)
+        self._closing_tasks: set[asyncio.Task] = set()
 
     def set_user_location(
         self,
@@ -164,46 +166,81 @@ class WSManager:
                 if not self.barathon_user_sockets[b_id]:
                     self.barathon_user_sockets.pop(b_id, None)
 
+    @staticmethod
+    async def _safe_close_socket(ws: WebSocket, code: int, reason: str) -> None:
+        try:
+            await ws.close(code=code, reason=reason)
+        except Exception:
+            pass
+
+    async def _close_sockets(
+        self,
+        sockets: list[WebSocket],
+        code: int,
+        reason: str,
+        handshake_wait_seconds: float = 0.2,
+    ) -> None:
+        if not sockets:
+            return
+        tasks: set[asyncio.Task] = set()
+        for ws in sockets:
+            task = asyncio.create_task(self._safe_close_socket(ws, code=code, reason=reason))
+            self._closing_tasks.add(task)
+            task.add_done_callback(self._closing_tasks.discard)
+            tasks.add(task)
+        # Wait briefly for responsive clients/TestClient without letting dead/half-open
+        # sockets stall HTTP deletion or revocation endpoints for Uvicorn's 10s close_timeout.
+        await asyncio.wait(tasks, timeout=handshake_wait_seconds)
+
+    def _pop_barathon_user_sockets(self, barathon_id: int, user_id: int) -> list[WebSocket]:
+        user_map = self.barathon_user_sockets.get(barathon_id)
+        if not user_map:
+            return []
+        sockets = list(user_map.pop(user_id, set()))
+        room = self.barathon_connections.get(barathon_id)
+        for ws in sockets:
+            self.socket_barathon_user.pop(ws, None)
+            if room is not None:
+                room.discard(ws)
+        if not user_map:
+            self.barathon_user_sockets.pop(barathon_id, None)
+        if room is not None and not room:
+            self.barathon_connections.pop(barathon_id, None)
+        return sockets
+
+    async def disconnect_and_close_barathon_user(
+        self,
+        barathon_id: int,
+        user_id: int,
+        code: int = 1008,
+        reason: str = "Removed from barathon",
+    ) -> None:
+        self.clear_user_location(barathon_id, user_id)
+        sockets = self._pop_barathon_user_sockets(barathon_id, user_id)
+        await self._close_sockets(sockets, code=code, reason=reason)
+
     async def disconnect_and_close_user(self, user_id: int, code: int = 1008, reason: str = "User deleted"):
         # 1. Purge all location data in memory
         self.clear_user_all_locations(user_id)
 
-        # 2. Close and remove all /ws/me connections for this user
-        user_ws_set = list(self.user_connections.pop(user_id, set()))
-        for ws in user_ws_set:
-            try:
-                await ws.close(code=code, reason=reason)
-            except Exception:
-                pass
-
-        # 3. Close and remove all barathon connections belonging to this user
+        # 2. Gather and detach all /ws/me and /ws/barathons/{id} sockets for this user
+        sockets_to_close = list(self.user_connections.pop(user_id, set()))
         for barathon_id in list(self.barathon_user_sockets.keys()):
-            barathon_user_ws_set = list(self.barathon_user_sockets[barathon_id].pop(user_id, set()))
-            for ws in barathon_user_ws_set:
-                self.socket_barathon_user.pop(ws, None)
-                self.barathon_connections.get(barathon_id, set()).discard(ws)
-                try:
-                    await ws.close(code=code, reason=reason)
-                except Exception:
-                    pass
-            if not self.barathon_user_sockets[barathon_id]:
-                self.barathon_user_sockets.pop(barathon_id, None)
-            if not self.barathon_connections.get(barathon_id):
-                self.barathon_connections.pop(barathon_id, None)
+            sockets_to_close.extend(self._pop_barathon_user_sockets(barathon_id, user_id))
+
+        # 3. Close all detached sockets concurrently with bounded handshake wait
+        await self._close_sockets(sockets_to_close, code=code, reason=reason)
 
     async def close_barathon_connections(self, barathon_id: int, code: int = 1000, reason: str = ""):
         # Purge locations
         self.clear_barathon_locations(barathon_id)
 
-        # Close all active sockets in this barathon room
+        # Detach and close all active sockets in this barathon room
         barathon_ws_set = list(self.barathon_connections.pop(barathon_id, set()))
         self.barathon_user_sockets.pop(barathon_id, None)
         for ws in barathon_ws_set:
             self.socket_barathon_user.pop(ws, None)
-            try:
-                await ws.close(code=code, reason=reason)
-            except Exception:
-                pass
+        await self._close_sockets(barathon_ws_set, code=code, reason=reason)
 
     async def send_to_user(self, user_id: int, payload: dict):
         dead = []

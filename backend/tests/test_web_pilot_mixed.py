@@ -533,3 +533,60 @@ def test_delete_account_notifies_active_barathon_peers_and_invalidates_session(
     assert exc_ws_after.value.code == 1008
 
 
+def test_disconnect_and_close_does_not_block_on_slow_websocket_close():
+    import asyncio
+    import time
+    from app.websocket.manager import WSManager
+
+    class SlowHalfOpenWebSocket:
+        def __init__(self):
+            self.close_started = asyncio.Event()
+            self.close_calls = []
+
+        async def accept(self):
+            return None
+
+        async def close(self, code: int = 1000, reason: str = ""):
+            self.close_calls.append((code, reason))
+            self.close_started.set()
+            await asyncio.sleep(5.0)
+
+    async def scenario():
+        mgr = WSManager()
+        ws_me = SlowHalfOpenWebSocket()
+        ws_room = SlowHalfOpenWebSocket()
+        ws_revoked = SlowHalfOpenWebSocket()
+        await mgr.connect_user(77, ws_me)
+        await mgr.connect_barathon(99, 77, ws_room)
+        await mgr.connect_barathon(101, 88, ws_revoked)
+        mgr.set_user_location(99, 77, {"user_id": 77, "latitude": 48.8, "longitude": 2.3})
+        mgr.set_user_location(101, 88, {"user_id": 88, "latitude": 48.81, "longitude": 2.31})
+
+        start = time.monotonic()
+        await mgr.disconnect_and_close_user(77, code=1008, reason="User deleted")
+        await mgr.disconnect_and_close_barathon_user(101, 88, code=1008, reason="Removed from barathon")
+        elapsed = time.monotonic() - start
+
+        assert elapsed < 1.2, f"WS close stalled for {elapsed:.2f}s"
+        assert ws_me.close_started.is_set()
+        assert ws_room.close_started.is_set()
+        assert ws_revoked.close_started.is_set()
+        assert ws_me.close_calls == [(1008, "User deleted")]
+        assert ws_room.close_calls == [(1008, "User deleted")]
+        assert ws_revoked.close_calls == [(1008, "Removed from barathon")]
+        assert mgr.get_barathon_locations(99) == []
+        assert mgr.get_barathon_locations(101) == []
+        assert 77 not in mgr.user_connections
+        assert 99 not in mgr.barathon_user_sockets
+        assert 101 not in mgr.barathon_user_sockets
+
+        for task in list(mgr._closing_tasks):
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+
+    asyncio.run(scenario())
+
+
