@@ -1,21 +1,27 @@
 # PubRush — Backlog Priorisé & Roadmap Produit
 
-**Mis à jour :** 13 décembre 2026 *(réconcilié avec [docs/product-roadmap-001/REPORT.md](product-roadmap-001/REPORT.md) et arbitrages propriétaire)*.
+**Mis à jour :** 13 décembre 2026 *(post-fusion PR #13, PR #6 et PR #8 sur `main`, pause EAS active)*.
 
-## 1. Validé (`4d2c62c`) & En Cours
-- **Validé :** `P0-1` à `P0-4`, `BUGFIX-018`, `UX-019`, `WEB-FEASIBILITY-001`, `WEB-QUALIFICATION-001`.
-- **En cours :**
-  - [ ] **`P0-5` & `WEB-PILOT-001` (PR #6 `feature/web-pilot-001`)** : finaliser recette physique (`G0` Expo Go + 4/10 scénarios restants) avant merge.
-  - [ ] **`CHRONO-SYNC-001` (PR #8 `feat/web-timer-sync-001`)** : chronomètre serveur persistant Mobile/Web (`PARTIAL` — valider PostgreSQL réel + recette physique après PR #6).
-  - [ ] **`fix/chrono-stable`** : préserver et intégrer le test de reconnexion chrono local.
-  - **Code en prod OFF :** `PHOTO-001` (`PHOTO_MYSTERY_ENABLED=false`) — décider activation contrôlée après recette physique.
+## 1. Validé & Fusionné sur `main`
+- **Validé & en prod (`4d2c62c`) :** `P0-1` à `P0-4`, `BUGFIX-018`, `UX-019`, `WEB-FEASIBILITY-001`, `WEB-QUALIFICATION-001`.
+- **Fusionné sur `main` (`690e5d9`, en attente de livraison Backend-First) :**
+  - `OPS-K8S-CI-001` (socle CI/CD : Python `3.11` + gating EAS Preview PR #10, pause réversible `PAUSE_AUTO_EAS_PREVIEW` PR #13, rollback non destructif `--keep-migration`).
+  - Mise à jour sécurité Next.js `16.4.6` (PR #11).
+  - `WEB-PILOT-001` (PR #6) : pilote invité web (`/join`, `/join/[code]`, MapLibre OpenFreeMap Dark, GPS monotone C4, WSS sérialisé/borné, correctif pile `RegisterScreen` / `ux-nav-001`).
+  - `CHRONO-SYNC-001` / `WEB-TIMER-SYNC-001` (PR #8) : chronomètre serveur persistant Mobile/Web (`d5a4a8f4e671`), `ActiveParticipantsModal` et harnais E2E Docker isolé (`docs/web-pilot-001/run-e2e.sh`).
+- **Code en prod OFF :** `PHOTO-001` (`PHOTO_MYSTERY_ENABLED=false`) — décider activation contrôlée après recette physique.
 
-## 2. Pré-ouverture Publique (Priorité Immédiate — Vague 0)
+## 2. Livraison Immédiate & Pré-ouverture Publique (Vague 0)
+- [ ] **Livraison Backend-First (`main` -> K3s + EAS Preview)** :
+  1. Vérifier l'état K3s en direct, déployer l'image backend `main` par digest immuable `@sha256:...` via `pubrush-k8s/monopod` et appliquer `alembic upgrade head` (`d5a4a8f4e671`).
+  2. Maintenir le pilote web confiné (non exposé publiquement).
+  3. Après validation `api.pubrush.com`, repasser `PAUSE_AUTO_EAS_PREVIEW=false` et déclencher `workflow_dispatch` (`publish_mobile_preview=true`).
+- [ ] **`fix/chrono-stable` (local)** : réconcilier/nettoyer le travail local résiduel sur `mobile/tests/timer-reconnect.test.cjs` après bascule sur `main`.
 - [ ] **`INVITE-CONTROL-001`** : contrôle des invitations à **3 modes configurables** (`manual_approval` **par défaut**, `open_code`, `closed`) + délégation via `BarathonParticipant.role='co_host'`.
-- [ ] **`OPS-K8S-CI-001`** : aligner manifestes K8s monopod `1/1`, CI Python `3.11` (gating EAS Preview pour éviter publications sur docs), job build/deploy `pubrush-web` et staging.
+- [ ] **`SEC-WEB-AUTH-001`** : auth web cookie `HttpOnly` + ticket WSS court et `Idempotency-Key` sur `offlineSync.service.ts` *(Next.js `16.4.6` déjà livré par PR #11)*.
 - [ ] **`OPS-PERF-MEASURE-001`** : instrumenter et mesurer (`ws.py`, `WSManager`, Traefik `100 req/min/IP`) + Sentry filtré sans GPS avant toute optimisation.
-- [ ] **`SEC-WEB-AUTH-001`** : auth web cookie `HttpOnly` + ticket WSS court, mise à jour `next@16.4.2` et `Idempotency-Key` sur `offlineSync.service.ts`.
-- [ ] **`MOB-NAV-FIX-001`** : route mobile `join/[code]`, correctif pile `RegisterScreen.tsx:38` et mock `mobile/tests/ux-nav-001.test.cjs`.
+- [ ] **`OPS-K8S-CI-001` (reliquat)** : aligner manifestes K8s Git vs monopod `1/1`, job build/deploy `pubrush-web` et staging.
+- [ ] **`MOB-NAV-FIX-001` (reliquat)** : route mobile `join/[code]` *(correctif pile `RegisterScreen` et `ux-nav-001` déjà fusionnés via PR #6)*.
 
 ## 3. Vagues Suivantes (Post-sécurisation)
 1. **Vague 1 — Soirée & Accessibilité :** Mode Soirée/Nuit OLED, WCAG AA et navigation piétonne multi-apps (`UX-NIGHT-NAV-001` / `IMP-03` + `IMP-04a`, sans `PMTiles`).
@@ -23,7 +29,7 @@
 3. **Qualité continue :** nettoyage ESLint (`react-hooks/set-state-in-effect` mobile ; `&apos;` / `any` admin web).
 
 ## 4. Backlog Long Terme
-- [ ] **`IMP-04b` (`PMTiles`)** : reporté après validation physique du fond cartographique actuel de la PR #6.
+- [ ] **`IMP-04b` (`PMTiles`)** : reporté après retours terrain du fond cartographique MapLibre OpenFreeMap.
 - [ ] **`P0 bis` (Stores) & `IMP-19`** : Apple Team `pubrush-tester`, UDID, `eas build --profile production`, Universal Links et `docs/store/RELEASE_CHECKLIST.md`.
 - [ ] **`IMP-18` (BDE/Festival & Monétisation)** : Passeport d'étapes, broadcast staff, offres B2B2C/Pass ponctuels conformes Loi Évin.
 - [ ] **`IMP-22b` / `IMP-16`** : Valkey multi-pod K3s (> 500–800 WS mesurés) et Push VAPID/Expo.
