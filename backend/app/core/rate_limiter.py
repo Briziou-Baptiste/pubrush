@@ -1,6 +1,7 @@
 import os
 import time
-from collections import defaultdict, deque
+from collections import OrderedDict, deque
+from typing import Optional
 from fastapi import HTTPException, Request, status
 
 
@@ -11,10 +12,11 @@ class InMemoryRateLimiter:
     Automatically handles X-Forwarded-For headers when behind reverse proxies / K8s ingress.
     """
 
-    def __init__(self, requests_limit: int, window_seconds: int):
+    def __init__(self, requests_limit: int, window_seconds: int, max_identifiers: Optional[int] = None):
         self.requests_limit = requests_limit
         self.window_seconds = window_seconds
-        self.requests: dict[str, deque[float]] = defaultdict(deque)
+        self.max_identifiers = max_identifiers
+        self.requests: OrderedDict[str, deque[float]] = OrderedDict()
 
     def _get_client_identifier(self, request: Request) -> str:
         client_host = request.client.host if request.client else "127.0.0.1"
@@ -32,34 +34,36 @@ class InMemoryRateLimiter:
         return client_host
 
     async def __call__(self, request: Request):
-        # Skip rate limiting in test environments if requested
+        self.check_key(self._get_client_identifier(request))
+
+    def check_key(self, identifier: str) -> None:
         if os.getenv("TESTING", "").lower() == "true":
             return
 
-        client_ip = self._get_client_identifier(request)
-        now = time.time()
-        client_history = self.requests[client_ip]
+        now = time.monotonic()
+        cutoff = now - self.window_seconds
+        # The map is ordered by the last accepted request. Evict expired keys from the head.
+        while self.requests and next(iter(self.requests.values()))[-1] <= cutoff:
+            self.requests.popitem(last=False)
 
-        # Evict timestamps older than the sliding window
-        while client_history and client_history[0] <= now - self.window_seconds:
-            client_history.popleft()
+        history = self.requests.get(identifier)
+        if history is None:
+            if self.max_identifiers is not None and len(self.requests) >= self.max_identifiers:
+                self._reject(self.window_seconds)
+            history = self.requests[identifier] = deque()
 
-        if len(client_history) >= self.requests_limit:
-            retry_after = int(self.window_seconds - (now - client_history[0])) + 1
-            raise HTTPException(
-                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-                detail="Trop de requêtes. Veuillez patienter avant de réessayer.",
-                headers={"Retry-After": str(max(1, retry_after))},
-            )
+        while history and history[0] <= cutoff:
+            history.popleft()
+        if len(history) >= self.requests_limit:
+            self._reject(int(history[0] + self.window_seconds - now) + 1)
 
-        client_history.append(now)
+        history.append(now)
+        self.requests.move_to_end(identifier)
 
-        # Periodically clean up stale IPs to prevent unbounded memory growth
-        if len(self.requests) > 5000:
-            stale_ips = [
-                ip
-                for ip, history in self.requests.items()
-                if not history or history[-1] <= now - self.window_seconds
-            ]
-            for ip in stale_ips:
-                self.requests.pop(ip, None)
+    @staticmethod
+    def _reject(retry_after: int) -> None:
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail="Trop de requêtes. Veuillez patienter avant de réessayer.",
+            headers={"Retry-After": str(retry_after), "Cache-Control": "no-store"},
+        )

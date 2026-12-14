@@ -26,7 +26,7 @@ class SensitiveDataFilter(logging.Filter):
         # token=<secret> (also handles URL-encoded token%3D<secret>)
         (
             re.compile(
-                r"(\btoken(?:=|%3D))(?:\"[^\"]*\"|'[^']*'|[^&\s\"',\]]+)",
+                r"(\b(?:token|ticket)(?:=|%3D))(?:\"[^\"]*\"|'[^']*'|[^&\s\"',\]]+)",
                 re.IGNORECASE,
             ),
             r"\1[REDACTED]",
@@ -39,10 +39,12 @@ class SensitiveDataFilter(logging.Filter):
             ),
             r"\1[REDACTED]",
         ),
+        (re.compile(r"(/(?:barathons/by-code|join)/)[A-Za-z0-9_-]+", re.IGNORECASE), r"\1[REDACTED]"),
+        (re.compile(r"(\bX-Admission-Key\s*:\s*)[A-Za-z0-9_-]+", re.IGNORECASE), r"\1[REDACTED]"),
         # JSON fields: "code": "...", "token": "...", "upload_token": "...", "access_token": "..."
         (
             re.compile(
-                r'("(?:code|upload_token|token|access_token)"\s*:\s*)"[^"]+"',
+                r'("(?:code|join_code|ticket|upload_token|token|access_token)"\s*:\s*)"[^"]+"',
                 re.IGNORECASE,
             ),
             r'\1"[REDACTED]"',

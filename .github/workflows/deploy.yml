@@ -78,6 +78,37 @@ jobs:
         run: |
           python3 -m unittest discover -s pubrush-k8s/monopod/tests -v
 
+  invite-postgresql:
+    name: Invite Control PostgreSQL 15
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    container: python:3.11-slim
+    services:
+      postgres:
+        image: postgres:15-alpine
+        env:
+          POSTGRES_DB: pubrush_invite_control_ci
+          POSTGRES_USER: invite_control_ci
+          POSTGRES_HOST_AUTH_METHOD: trust
+        options: >-
+          --health-cmd "pg_isready -U invite_control_ci -d pubrush_invite_control_ci"
+          --health-interval 2s
+          --health-timeout 2s
+          --health-retries 15
+    defaults:
+      run:
+        working-directory: backend
+    env:
+      PYTHONPATH: '.'
+      PYTHON_DOTENV_DISABLED: '1'
+      DATABASE_URL: 'sqlite:///:memory:'
+      INVITE_PG_TEST_URL: postgresql+psycopg://invite_control_ci@postgres:5432/pubrush_invite_control_ci
+    steps:
+      - uses: actions/checkout@v4
+      - run: python -m pip install -r requirements.txt
+      - run: python -m pytest -q -ra tests/test_invite_control_postgres.py tests/test_invite_control.py
+
   # --- PHASE 2 : VALIDATION TYPESCRIPT MOBILE ---
   run-mobile-typecheck:
     name: Mobile TypeScript Check

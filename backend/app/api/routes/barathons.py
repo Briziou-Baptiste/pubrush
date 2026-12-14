@@ -1,5 +1,3 @@
-import secrets
-import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Optional
 
@@ -7,7 +5,7 @@ from typing import Optional
 def utc_now() -> datetime:
     return datetime.now(timezone.utc).replace(tzinfo=None)
 
-from fastapi import APIRouter, Depends, HTTPException, Response, status
+from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 from sqlalchemy import delete, select, func, update
 from sqlalchemy.orm import Session, selectinload
 
@@ -23,7 +21,7 @@ from app.models import (
     AppUsageLog,
     PhotoSecureGuest,
 )
-from app.security import hash_password, create_access_token
+from app.services import admission_service as admissions
 from app.services.websocket_service import websocket_service
 from app.websocket.registry import ws_manager
 from app.api.deps.auth import get_current_user
@@ -48,15 +46,14 @@ from app.schemas import (
 router = APIRouter(prefix="/barathons", tags=["barathons"])
 
 
-def generate_unique_join_code(db: Session) -> str:
-    alphabet = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ"
-    for _ in range(15):
-        random_part = "".join(secrets.choice(alphabet) for _ in range(4))
-        code = f"RUSH-{random_part}"
-        exists = db.scalar(select(Barathon.id).where(Barathon.join_code == code))
-        if not exists:
-            return code
-    return f"RUSH-{uuid.uuid4().hex[:6].upper()}"
+def ensure_legacy_join_code(db: Session, barathon: Barathon) -> bool:
+    if barathon.join_code is not None or barathon.invitation_mode != "open_code":
+        return False
+    current = admissions.lock_barathon(db, barathon.id)
+    if current.join_code is not None or current.invitation_mode != "open_code":
+        return False
+    current.join_code = admissions.allocate_join_code(db)
+    return True
 
 
 def serialize_barathon_summary(barathon: Barathon, current_user_id: int) -> dict:
@@ -77,6 +74,12 @@ def serialize_barathon_summary(barathon: Barathon, current_user_id: int) -> dict
             if barathon.created_by_user_id == current_user_id
             else "participant"
         ),
+        "membership_role": (
+            "creator" if barathon.created_by_user_id == current_user_id
+            else next((p.role for p in barathon.participants if p.user_id == current_user_id), "participant")
+        ),
+        "invitation_mode": barathon.invitation_mode,
+        "invitation_revision": barathon.invitation_revision,
         "join_code": barathon.join_code,
         "participants_count": len(barathon.participants),
         "stops": [
@@ -114,7 +117,10 @@ def create_barathon(
             detail="La date de fin doit être strictement après la date de début.",
         )
 
+    mode = payload.invitation_mode or admissions.default_invitation_mode()
     participant_ids = set(payload.participant_user_ids)
+    if mode == "closed" and participant_ids - {current_user.id}:
+        raise admissions.error(409, "Une invitation fermée interdit les ajouts directs.", "INVITATION_CLOSED")
     participant_ids.add(current_user.id)
 
     users = db.scalars(select(User).where(User.id.in_(participant_ids))).all()
@@ -137,7 +143,8 @@ def create_barathon(
         max_time_in_bar_minutes=payload.max_time_in_bar_minutes,
         created_by_user_id=current_user.id,
         partner_event_id=payload.partner_event_id,
-        join_code=generate_unique_join_code(db),
+        join_code=admissions.allocate_join_code(db),
+        invitation_mode=mode,
     )
 
     db.add(barathon)
@@ -202,9 +209,8 @@ def get_my_upcoming_barathons(
     barathons = list(db.scalars(query).unique().all())
 
     has_new_code = False
-    for b in barathons:
-        if b.join_code is None:
-            b.join_code = generate_unique_join_code(db)
+    for barathon in sorted(barathons, key=lambda item: item.id):
+        if ensure_legacy_join_code(db, barathon):
             has_new_code = True
     if has_new_code:
         db.commit()
@@ -259,8 +265,7 @@ def get_my_active_barathon(
     if not barathon:
         return None
 
-    if barathon.join_code is None:
-        barathon.join_code = generate_unique_join_code(db)
+    if ensure_legacy_join_code(db, barathon):
         db.commit()
         db.refresh(barathon)
 
@@ -319,8 +324,7 @@ def get_barathon(
     db: Session = Depends(get_db),
 ):
     response.headers["Cache-Control"] = "no-store"
-    if barathon.join_code is None:
-        barathon.join_code = generate_unique_join_code(db)
+    if ensure_legacy_join_code(db, barathon):
         db.commit()
         db.refresh(barathon)
     return barathon
@@ -332,23 +336,23 @@ async def delete_barathon(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    barathon = db.get(Barathon, barathon_id)
-
-    if not barathon:
-        raise HTTPException(status_code=404, detail="Barathon introuvable")
+    barathon = admissions.lock_barathon(db, barathon_id)
 
     if barathon.created_by_user_id != current_user.id and not current_user.is_admin:
         raise HTTPException(status_code=403, detail="Seul le créateur peut supprimer ce barathon")
 
     try:
         from app.services.photo_service import PhotoService
-        PhotoService.revoke_all_barathon_photos(db, barathon_id)
+        with db.begin_nested():
+            PhotoService.revoke_all_barathon_photos(db, barathon_id, commit=False)
     except Exception:
         pass
 
-    await ws_manager.close_barathon_connections(barathon_id, code=1000, reason="Barathon deleted")
+    cancelled = admissions.cancel_pending(db, barathon_id)
     db.delete(barathon)
     db.commit()
+    await ws_manager.close_barathon_connections(barathon_id, code=1000, reason="Barathon deleted")
+    await websocket_service.notify_admissions_changed(db, barathon_id, cancelled)
 
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 
@@ -385,23 +389,13 @@ def update_barathon_start_datetime(
 
 
 @router.post("/{barathon_id}/participants", response_model=BarathonRead)
-def add_participants_to_barathon(
+async def add_participants_to_barathon(
     barathon_id: int,
     payload: BarathonParticipantsUpdate,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    barathon = db.scalar(
-        select(Barathon)
-        .options(
-            selectinload(Barathon.participants).selectinload(BarathonParticipant.user),
-            selectinload(Barathon.stops),
-        )
-        .where(Barathon.id == barathon_id)
-    )
-
-    if not barathon:
-        raise HTTPException(status_code=404, detail="Barathon introuvable.")
+    barathon = admissions.lock_barathon(db, barathon_id)
 
     if barathon.created_by_user_id != current_user.id and not current_user.is_admin:
         raise HTTPException(status_code=403, detail="Accès interdit.")
@@ -413,22 +407,28 @@ def add_participants_to_barathon(
     if not missing_to_add:
         return barathon
 
+    if barathon.invitation_mode == "closed":
+        raise admissions.error(409, "Les invitations sont fermées.", "INVITATION_CLOSED")
+    admissions.require_joinable(barathon)
     users = db.scalars(select(User).where(User.id.in_(missing_to_add))).all()
 
     found_ids = {user.id for user in users}
     if found_ids != missing_to_add:
         raise HTTPException(status_code=400, detail="Certains utilisateurs sont introuvables.")
 
-    for user_id in missing_to_add:
-        db.add(
-            BarathonParticipant(
-                barathon_id=barathon.id,
-                user_id=user_id,
-                role="participant",
-            )
-        )
+    changes = []
+    for user_id in sorted(missing_to_add):
+        member = admissions.add_member(db, barathon.id, user_id)
+        request_id = admissions.accept_direct_request(db, member, current_user.id)
+        if request_id is not None:
+            changes.append((request_id, user_id, None))
 
     db.commit()
+    if changes:
+        await websocket_service.notify_admissions_changed(db, barathon_id, changes)
+    refresh = {"type": "BARATHON_LIST_REFRESH", "barathon_id": barathon_id}
+    for user_id in missing_to_add:
+        ws_manager.enqueue_to_user(user_id, refresh)
 
     updated_barathon = db.scalar(
         select(Barathon)
@@ -449,17 +449,7 @@ async def remove_participant_from_barathon(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    barathon = db.scalar(
-        select(Barathon)
-        .options(
-            selectinload(Barathon.participants).selectinload(BarathonParticipant.user),
-            selectinload(Barathon.stops),
-        )
-        .where(Barathon.id == barathon_id)
-    )
-
-    if not barathon:
-        raise HTTPException(status_code=404, detail="Barathon introuvable.")
+    barathon = admissions.lock_barathon(db, barathon_id)
 
     if barathon.created_by_user_id != current_user.id and not current_user.is_admin:
         raise HTTPException(status_code=403, detail="Accès interdit.")
@@ -469,17 +459,9 @@ async def remove_participant_from_barathon(
             status_code=400, detail="Impossible de retirer le créateur du barathon."
         )
 
-    participant = db.scalar(
-        select(BarathonParticipant).where(
-            BarathonParticipant.barathon_id == barathon_id,
-            BarathonParticipant.user_id == user_id,
-        )
-    )
-
-    if not participant:
-        raise HTTPException(
-            status_code=404, detail="Participant non trouvé dans ce barathon."
-        )
+    participant = admissions.find_member(db, barathon_id, user_id)
+    if participant is None:
+        return barathon
 
     db.execute(
         delete(BarathonParticipantRole).where(
@@ -494,28 +476,24 @@ async def remove_participant_from_barathon(
         )
     )
 
-    db.delete(participant)
-    db.commit()
-
     try:
         from app.services.photo_service import PhotoService
-        PhotoService.revoke_participant_photo_access(db, barathon_id, user_id)
+        with db.begin_nested():
+            PhotoService.revoke_participant_photo_access(db, barathon_id, user_id, commit=False)
     except Exception:
         pass
 
-    # Purge participant location, close their barathon socket, and notify remaining clients
-    await ws_manager.disconnect_and_close_barathon_user(
-        barathon_id, user_id, code=1008, reason="Removed from barathon"
-    )
+    db.delete(participant)
+    db.commit()
 
-    await ws_manager.broadcast_to_barathon(
+    ws_manager.invalidate_barathon_user(barathon_id, user_id)
+    ws_manager.enqueue_to_barathon(
         barathon_id,
-        {
-            "type": "FRIEND_LOCATION_EXPIRED",
-            "barathon_id": barathon_id,
-            "payload": {"user_id": user_id},
-        },
+        {"type": "FRIEND_LOCATION_EXPIRED", "barathon_id": barathon_id, "payload": {"user_id": user_id}},
     )
+    ws_manager.enqueue_to_user(user_id, {"type": "BARATHON_ACCESS_CHANGED", "barathon_id": barathon_id})
+    ws_manager.enqueue_to_user(user_id, {"type": "BARATHON_LIST_REFRESH", "barathon_id": barathon_id})
+    await websocket_service.notify_admissions_changed(db, barathon_id, [])
 
     updated_barathon = db.scalar(
         select(Barathon)
@@ -535,17 +513,7 @@ async def start_barathon(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    barathon = db.scalar(
-        select(Barathon)
-        .options(
-            selectinload(Barathon.stops),
-            selectinload(Barathon.participants).selectinload(BarathonParticipant.user),
-        )
-        .where(Barathon.id == barathon_id)
-    )
-
-    if not barathon:
-        raise HTTPException(status_code=404, detail="Barathon introuvable.")
+    barathon = admissions.lock_barathon(db, barathon_id)
 
     is_creator = barathon.created_by_user_id == current_user.id
     if not is_creator and not current_user.is_admin:
@@ -601,8 +569,7 @@ def get_active_barathon_by_id(
             detail="Ce barathon n'est pas en cours.",
         )
 
-    if barathon.join_code is None:
-        barathon.join_code = generate_unique_join_code(db)
+    if ensure_legacy_join_code(db, barathon):
         db.commit()
         db.refresh(barathon)
 
@@ -616,6 +583,7 @@ async def finish_barathon(
     current_user: User = Depends(get_current_user),
 ):
     barathon = lock_barathon_for_stop_update(db, barathon_id)
+    require_member_or_admin(db, barathon, current_user)
 
     if not current_user.is_admin and not check_is_maitre_du_trajet(barathon, current_user, db):
         raise HTTPException(status_code=403, detail="Seul le créateur ou le Maître du trajet peut terminer le barathon.")
@@ -631,9 +599,11 @@ async def finish_barathon(
     barathon.ended_at = now
     barathon.updated_at = now
 
+    cancelled = admissions.cancel_pending(db, barathon.id)
     try:
         from app.services.photo_service import PhotoService
-        PhotoService.revoke_all_barathon_photos(db, barathon_id)
+        with db.begin_nested():
+            PhotoService.revoke_all_barathon_photos(db, barathon.id, commit=False)
     except Exception:
         pass
 
@@ -656,6 +626,7 @@ async def finish_barathon(
         stopped_at=barathon.ended_at.isoformat() if barathon.ended_at else now.isoformat(),
     )
     await ws_manager.close_barathon_connections(barathon.id, code=1000, reason="Barathon completed")
+    await websocket_service.notify_admissions_changed(db, barathon.id, cancelled)
 
     return finished_barathon
 
@@ -681,8 +652,7 @@ def get_barathon_start_config(
     if not is_creator and not current_user.is_admin:
         raise HTTPException(status_code=403, detail="Seul le créateur peut lancer le barathon.")
 
-    if barathon.join_code is None:
-        barathon.join_code = generate_unique_join_code(db)
+    if ensure_legacy_join_code(db, barathon):
         db.commit()
         db.refresh(barathon)
 
@@ -718,14 +688,7 @@ async def assign_roles_and_start_barathon(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    barathon = db.scalar(
-        select(Barathon)
-        .options(selectinload(Barathon.participants))
-        .where(Barathon.id == barathon_id)
-    )
-
-    if not barathon:
-        raise HTTPException(status_code=404, detail="Barathon introuvable.")
+    barathon = admissions.lock_barathon(db, barathon_id)
 
     is_creator = barathon.created_by_user_id == current_user.id
     if not is_creator and not current_user.is_admin:
@@ -805,6 +768,7 @@ async def stop_barathon(
     db: Session = Depends(get_db),
 ):
     barathon = lock_barathon_for_stop_update(db, barathon.id)
+    require_member_or_admin(db, barathon, current_user)
     if barathon.status != "started":
         raise HTTPException(
             status_code=400,
@@ -816,9 +780,11 @@ async def stop_barathon(
     barathon.ended_at = now
     barathon.updated_at = now
 
+    cancelled = admissions.cancel_pending(db, barathon.id)
     try:
         from app.services.photo_service import PhotoService
-        PhotoService.revoke_all_barathon_photos(db, barathon.id)
+        with db.begin_nested():
+            PhotoService.revoke_all_barathon_photos(db, barathon.id, commit=False)
     except Exception:
         pass
 
@@ -838,6 +804,7 @@ async def stop_barathon(
     )
 
     await ws_manager.close_barathon_connections(barathon.id, code=1000, reason="Barathon stopped")
+    await websocket_service.notify_admissions_changed(db, barathon.id, cancelled)
 
     return {
         "id": barathon.id,
@@ -890,17 +857,16 @@ def check_is_maitre_du_trajet(barathon: Barathon, current_user: User, db: Sessio
 
 
 def lock_barathon_for_stop_update(db: Session, barathon_id: int) -> Barathon:
-    # Serialize timer and itinerary changes on the parent row, even across workers.
-    barathon = db.scalar(
-        select(Barathon)
-        .where(Barathon.id == barathon_id)
-        .with_for_update()
-        .options(selectinload(Barathon.stops))
-        .execution_options(populate_existing=True)
-    )
-    if barathon is None:
-        raise HTTPException(status_code=404, detail="Barathon introuvable.")
-    return barathon
+    return admissions.lock_barathon(db, barathon_id)
+
+
+def require_member_or_admin(db: Session, barathon: Barathon, user: User) -> None:
+    if not user.is_admin and not admissions.is_member(db, barathon, user.id):
+        raise admissions.error(403, "Accès interdit.")
+
+
+def can_pilot_stops(db: Session, barathon: Barathon, user: User) -> bool:
+    return admissions.is_co_host(db, barathon, user) or check_is_maitre_du_trajet(barathon, user, db)
 
 
 @router.post("/{barathon_id}/stops/{stop_id}/timer", status_code=204)
@@ -912,14 +878,9 @@ async def update_stop_timer(
     current_user: User = Depends(get_current_user),
 ):
     barathon = lock_barathon_for_stop_update(db, barathon.id)
-    if not (
-        current_user.is_admin
-        or barathon.created_by_user_id == current_user.id
-        or any(p.user_id == current_user.id for p in barathon.participants)
-    ):
-        raise HTTPException(status_code=403, detail="Accès interdit")
+    require_member_or_admin(db, barathon, current_user)
     if payload.action != "start" and not (
-        current_user.is_admin or check_is_maitre_du_trajet(barathon, current_user, db)
+        current_user.is_admin or can_pilot_stops(db, barathon, current_user)
     ):
         raise HTTPException(status_code=403, detail="Seul le responsable du trajet peut régler le chrono.")
 
@@ -970,10 +931,11 @@ async def update_stop_timer(
 async def complete_barathon_stop(
     stop_id: int,
     barathon: Barathon = Depends(get_barathon_with_access),
-    db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
 ):
     barathon = lock_barathon_for_stop_update(db, barathon.id)
+    require_member_or_admin(db, barathon, current_user)
     if barathon.status != "started":
         raise HTTPException(status_code=400, detail="Le barathon n'est pas en cours.")
 
@@ -1029,10 +991,11 @@ async def advance_barathon_next_step(
     current_user: User = Depends(get_current_user),
 ):
     barathon = lock_barathon_for_stop_update(db, barathon.id)
+    require_member_or_admin(db, barathon, current_user)
     if barathon.status != "started":
         raise HTTPException(status_code=400, detail="Le barathon n'est pas en cours.")
 
-    if not check_is_maitre_du_trajet(barathon, current_user, db):
+    if not can_pilot_stops(db, barathon, current_user):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Seul le créateur ou le Maître du trajet peut faire avancer l'étape.",
@@ -1091,6 +1054,8 @@ async def replace_barathon_stop(
     current_user: User = Depends(get_current_user),
 ):
     barathon = lock_barathon_for_stop_update(db, barathon_id)
+    if not admissions.is_member(db, barathon, current_user.id):
+        raise admissions.error(403, "Accès interdit.")
 
     if barathon.status not in ("started", "planned"):
         raise HTTPException(
@@ -1175,6 +1140,8 @@ async def add_barathon_stop(
     current_user: User = Depends(get_current_user),
 ):
     barathon = lock_barathon_for_stop_update(db, barathon_id)
+    if not admissions.is_member(db, barathon, current_user.id):
+        raise admissions.error(403, "Accès interdit.")
 
     if barathon.status not in ("started", "planned"):
         raise HTTPException(
@@ -1288,150 +1255,52 @@ async def add_barathon_stop(
 
 
 @router.get("/by-code/{code}", response_model=BarathonPreviewByCode)
-def get_barathon_preview_by_code(code: str, db: Session = Depends(get_db)):
-    clean_code = code.strip().upper()
-    barathon = db.scalar(
-        select(Barathon)
-        .options(
-            selectinload(Barathon.creator),
-            selectinload(Barathon.stops),
-            selectinload(Barathon.participants),
-        )
-        .where(func.upper(Barathon.join_code) == clean_code)
+async def get_barathon_preview_by_code(code: str, request: Request, response: Response, db: Session = Depends(get_db)):
+    response.headers.update(admissions.NO_STORE)
+    await admissions.invite_lookup_limit(request)
+    barathon = admissions.find_by_code(db, code)
+    admissions.require_legacy_open(barathon)
+    stops_count = select(func.count(BarathonStop.id)).where(BarathonStop.barathon_id == barathon.id)
+    participants_count = select(func.count(BarathonParticipant.id)).where(
+        BarathonParticipant.barathon_id == barathon.id,
     )
-    if not barathon:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Barathon introuvable avec ce code d'invitation.",
-        )
-
+    counts = db.execute(select(stops_count.scalar_subquery(), participants_count.scalar_subquery())).one()
     return BarathonPreviewByCode(
         id=barathon.id,
         name=barathon.name,
-        join_code=barathon.join_code or clean_code,
+        join_code=barathon.join_code,
         status=barathon.status,
         start_datetime=barathon.start_datetime,
         creator_username=barathon.creator.username if barathon.creator else "Organisateur",
-        stops_count=len(barathon.stops),
-        participants_count=len(barathon.participants),
+        stops_count=counts[0],
+        participants_count=counts[1],
     )
 
 
 @router.post("/join-guest", response_model=JoinGuestResponse, status_code=status.HTTP_201_CREATED)
 async def join_barathon_as_guest(
-    payload: JoinGuestPayload,
-    db: Session = Depends(get_db),
+    payload: JoinGuestPayload, request: Request, response: Response, db: Session = Depends(get_db),
 ):
-    clean_code = payload.join_code.strip().upper()
-    barathon = db.scalar(
-        select(Barathon)
-        .options(
-            selectinload(Barathon.stops),
-            selectinload(Barathon.participants).selectinload(BarathonParticipant.user),
-            selectinload(Barathon.creator),
-        )
-        .where(func.upper(Barathon.join_code) == clean_code)
-    )
-    if not barathon:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Code de barathon invalide ou inexistant.",
-        )
+    response.headers.update(admissions.NO_STORE)
+    await admissions.admission_submit_limit(request)
+    barathon = admissions.find_by_code(db, payload.join_code, lock=True)
+    admissions.require_legacy_open(barathon)
+    if barathon.status not in admissions.JOINABLE:
+        raise admissions.error(400, "Impossible de rejoindre un barathon terminé ou annulé.")
 
-    if barathon.status in ("completed", "stopped", "failed"):
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Impossible de rejoindre un barathon terminé ou annulé.",
-        )
-
-    clean_username = payload.username.strip()
-    if not clean_username:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Le pseudo ne peut pas être vide.",
-        )
-
-    # Check if a participant with this username already exists in this barathon
-    existing_participant = db.scalar(
-        select(BarathonParticipant)
-        .join(User, BarathonParticipant.user_id == User.id)
-        .where(
+    username = payload.username.strip()
+    if not username:
+        raise admissions.error(400, "Le pseudo ne peut pas être vide.")
+    duplicate = db.scalar(
+        select(BarathonParticipant.id).join(User).where(
             BarathonParticipant.barathon_id == barathon.id,
-            func.lower(User.username) == func.lower(clean_username),
+            func.lower(User.username) == username.lower(),
         )
     )
+    if duplicate is not None:
+        raise admissions.error(409, "Ce pseudo est déjà utilisé dans ce barathon.", "GUEST_USERNAME_TAKEN")
 
-    if existing_participant:
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail="Ce pseudo est déjà utilisé dans ce barathon.",
-            headers={"X-Error-Code": "GUEST_USERNAME_TAKEN"},
-        )
-
-    # If the name is already taken by another user, add a short suffix
-    final_username = clean_username
-    user_with_name = db.scalar(select(User).where(func.lower(User.username) == clean_username.lower()))
-    if user_with_name:
-        final_username = f"{clean_username}_{secrets.randbelow(900) + 100}"
-
-    guest_email = f"guest_{uuid.uuid4().hex[:12]}@guest.pubrush.internal"
-    guest_user = User(
-        email=guest_email,
-        username=final_username,
-        password_hash=hash_password(secrets.token_urlsafe(16)),
-        is_admin=False,
-        is_guest=True,
-    )
-    db.add(guest_user)
-    db.flush()
-
-    participant = BarathonParticipant(
-        barathon_id=barathon.id,
-        user_id=guest_user.id,
-        role="participant",
-    )
-    db.add(participant)
-
-    secure_guest = PhotoSecureGuest(
-        user_id=guest_user.id,
-        barathon_id=barathon.id,
-    )
-    db.add(secure_guest)
-
-    log = AppUsageLog(user_id=guest_user.id, action=f"guest_join:{barathon.id}")
-    db.add(log)
+    guest, member = admissions.create_guest_member(db, barathon.id, username)
     db.commit()
-    db.refresh(barathon)
-
-    # Broadcast WebSocket notification to the room
-    participant_ids = [p.user_id for p in barathon.participants if p.user_id != guest_user.id]
-    await websocket_service.notify_participant_joined(
-        barathon_id=barathon.id,
-        participant_ids=participant_ids,
-        user_data={
-            "id": guest_user.id,
-            "username": guest_user.username,
-            "is_guest": True,
-        },
-        participants_count=len(barathon.participants),
-        timestamp=utc_now().isoformat(),
-    )
-
-    access_token = create_access_token(
-        {
-            "sub": str(guest_user.id),
-            "email": guest_user.email,
-            "username": guest_user.username,
-            "is_admin": guest_user.is_admin,
-            "is_guest": True,
-        }
-    )
-
-    return JoinGuestResponse(
-        access_token=access_token,
-        token_type="bearer",
-        user=guest_user,
-        barathon=barathon,
-    )
-
-
+    await websocket_service.notify_admitted_member(db, member)
+    return JoinGuestResponse(access_token=admissions.guest_token(guest), user=guest, barathon=barathon)

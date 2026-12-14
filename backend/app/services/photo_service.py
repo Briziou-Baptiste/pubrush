@@ -12,6 +12,7 @@ from fastapi import HTTPException, status
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
+from app.services.admission_service import lock_barathon
 from app.models import Barathon, BarathonParticipant, User, PhotoSecureGuest
 from app.photo_models import (
     PhotoAnswer,
@@ -169,7 +170,7 @@ class PhotoService:
     utc_now = staticmethod(utc_now)
 
     @staticmethod
-    def revoke_participant_photo_access(db: Session, barathon_id: int, user_id: int) -> None:
+    def revoke_participant_photo_access(db: Session, barathon_id: int, user_id: int, *, commit: bool = True) -> None:
         """
         Révocation immédiate des droits photo d'un participant (exclusion, départ ou suppression).
         1. Marque revoked_at sur toutes les audiences de défis dans ce barathon.
@@ -209,10 +210,11 @@ class PhotoService:
                 m.state = "deleted"
                 m.deleted_at = now
 
-        db.commit()
+        if commit:
+            db.commit()
 
     @staticmethod
-    def revoke_all_barathon_photos(db: Session, barathon_id: int) -> None:
+    def revoke_all_barathon_photos(db: Session, barathon_id: int, *, commit: bool = True) -> None:
         """
         Appelé lors de l'arrêt, fin ou suppression d'un barathon :
         Annule tous les drafts et défis ouverts, et purge toutes les photos.
@@ -235,7 +237,8 @@ class PhotoService:
                 purge_media_file(m.storage_key)
                 m.state = "deleted"
                 m.deleted_at = now
-        db.commit()
+        if commit:
+            db.commit()
 
     @staticmethod
     def revoke_user_all_photos(db: Session, user_id: int, commit: bool = True) -> None:
@@ -452,6 +455,7 @@ class PhotoService:
                 detail="Photo Mystère est désactivé pour ce barathon.",
             )
 
+        barathon = lock_barathon(db, barathon.id)
         check_active_participant(db, barathon.id, creator.id)
 
         if not check_eligibility(db, creator, barathon.id):
@@ -570,6 +574,12 @@ class PhotoService:
         code_hash = hashlib.sha256(clean_code.encode("utf-8")).hexdigest()
         now = utc_now()
 
+        parent_id = db.scalar(select(PhotoChallenge.barathon_id).where(
+            PhotoChallenge.upload_code_hash == code_hash, PhotoChallenge.state == "draft",
+        ))
+        if parent_id is not None:
+            lock_barathon(db, parent_id)
+
         challenge = db.scalar(
             select(PhotoChallenge)
             .where(
@@ -577,6 +587,7 @@ class PhotoService:
                 PhotoChallenge.state == "draft",
             )
             .with_for_update()
+            .execution_options(populate_existing=True)
         )
         if not challenge:
             raise HTTPException(
@@ -634,6 +645,12 @@ class PhotoService:
         """
         now = utc_now()
 
+        parent_id = db.scalar(select(PhotoChallenge.barathon_id).where(
+            PhotoChallenge.id == challenge_id, PhotoChallenge.state == "draft",
+        ))
+        if parent_id is not None:
+            lock_barathon(db, parent_id)
+
         challenge = db.scalar(
             select(PhotoChallenge)
             .where(
@@ -641,6 +658,7 @@ class PhotoService:
                 PhotoChallenge.state == "draft",
             )
             .with_for_update()
+            .execution_options(populate_existing=True)
         )
         if not challenge:
             raise HTTPException(
@@ -743,6 +761,7 @@ class PhotoService:
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail="Photo Mystère est désactivé.",
             )
+        barathon = lock_barathon(db, barathon.id)
         check_active_participant(db, barathon.id, user.id)
 
         if barathon.status != "started":
@@ -754,13 +773,6 @@ class PhotoService:
         check_rate_limits(db, user.id, "publish")
 
         now = utc_now()
-        # Verrouillage du barathon parent pour sérialiser strictement les publications concurrentes
-        db.scalar(
-            select(Barathon.id)
-            .where(Barathon.id == barathon.id)
-            .with_for_update()
-        )
-
         challenge = db.scalar(
             select(PhotoChallenge)
             .where(
@@ -893,6 +905,7 @@ class PhotoService:
             )
 
         # 2. Participant actif
+        barathon = lock_barathon(db, barathon.id)
         check_active_participant(db, barathon.id, user.id)
 
         # 3. Verrouillage atomique du challenge pour sérialiser votes et clôture
@@ -1135,6 +1148,7 @@ class PhotoService:
                 detail="Photo Mystère est désactivé pour ce barathon.",
             )
 
+        barathon = lock_barathon(db, barathon.id)
         check_active_participant(db, barathon.id, user.id)
 
         now = utc_now()

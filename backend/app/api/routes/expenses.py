@@ -5,7 +5,7 @@ from sqlalchemy.orm import Session, selectinload
 from app.db import get_db
 from app.models import Barathon, BarathonParticipant, BarathonExpense, BarathonExpenseBeneficiary, User
 from app.api.deps.auth import get_current_user
-from app.api.deps.barathons import get_barathon_with_access
+from app.api.deps.barathons import get_barathon_with_access, get_locked_barathon_with_access
 from app.schemas import ExpenseCreate, BarathonExpensesReport, ExpenseRead, UserBalanceRead
 
 router = APIRouter(prefix="/barathons/{barathon_id}/expenses", tags=["expenses"])
@@ -13,7 +13,7 @@ router = APIRouter(prefix="/barathons/{barathon_id}/expenses", tags=["expenses"]
 @router.post("", response_model=ExpenseRead, status_code=status.HTTP_201_CREATED)
 def create_expense(
     payload: ExpenseCreate,
-    barathon: Barathon = Depends(get_barathon_with_access),
+    barathon: Barathon = Depends(get_locked_barathon_with_access),
     db: Session = Depends(get_db),
 ):
     # 1. Check if the barathon is active or past

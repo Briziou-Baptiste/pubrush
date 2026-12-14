@@ -1,7 +1,12 @@
 from datetime import datetime, timezone
 import logging
 import time
-from fastapi import APIRouter, WebSocket
+from fastapi import APIRouter, Depends, WebSocket
+from sqlalchemy.orm import Session
+from app.db import get_db
+from app.models import BarathonJoinRequest
+from app.security import decode_access_token
+from app.services.admission_service import request_state
 from fastapi.websockets import WebSocketDisconnect
 from app.websocket.auth import authenticate_websocket
 from app.websocket.manager import location_clock_ms
@@ -117,6 +122,43 @@ async def ws_barathon(websocket: WebSocket, barathon_id: int):
                         "payload": loc_payload,
                     }
                     await ws_manager.broadcast_to_barathon(barathon_id, event)
+    except WebSocketDisconnect:
+        pass
+    finally:
+        await ws_manager.disconnected(websocket)
+
+
+@router.websocket("/ws/admissions/{request_id}")
+async def ws_admission(websocket: WebSocket, request_id: str, db: Session = Depends(get_db)):
+    origin = websocket.headers.get("origin")
+    if origin is not None and origin not in websocket.app.state.allowed_origins:
+        await websocket.close(code=1008)
+        return
+    ticket = websocket.query_params.get("ticket", "")
+    claims = decode_access_token(ticket, admission_ticket=True) if len(ticket) <= 1024 else None
+    if not claims or claims.get("request_id") != request_id:
+        await websocket.close(code=1008)
+        return
+    request = db.get(BarathonJoinRequest, request_id)
+    allowed = request is not None and request.guest_name is not None and request_state(request) == "pending"
+    db.rollback()
+    if not allowed:
+        await websocket.close(code=1008)
+        return
+    channel = f"admission:{request_id}"
+    if len(ws_manager.user_connections.get(channel, ())) >= 2:
+        await websocket.close(code=1013)
+        return
+
+    # Registration happens before the first yield in connect_user, including during accept.
+    try:
+        await ws_manager.connect_user(channel, websocket)
+        while True:
+            data = await ws_manager.receive(websocket)
+            if isinstance(data, dict) and data.get("type") == "PING":
+                ping_id = data.get("ping_id")
+                if ping_id is None or isinstance(ping_id, str) and len(ping_id) <= 64:
+                    _pong(websocket, data, room=False)
     except WebSocketDisconnect:
         pass
     finally:

@@ -24,16 +24,16 @@ async def authenticate_websocket(websocket: WebSocket) -> Optional[User]:
         await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
         return None
 
-    user_id = payload.get("sub")
-
-    if not user_id:
+    try:
+        user_id = int(payload.get("sub"))
+    except (TypeError, ValueError):
         logger.debug("[WS][AUTH] WebSocket connection rejected: token missing sub claim")
         await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
         return None
 
     db: Session = SessionLocal()
     try:
-        user = db.get(User, int(user_id))
+        user = db.get(User, user_id)
 
         if not user:
             logger.debug("[WS][AUTH] WebSocket connection rejected: user %s not found", user_id)

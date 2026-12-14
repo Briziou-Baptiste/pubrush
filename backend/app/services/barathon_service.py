@@ -1,78 +1,80 @@
 import asyncio
 import logging
-from datetime import datetime, timedelta, timezone
+from datetime import timedelta
 from typing import Optional
-from sqlalchemy import select
-from sqlalchemy.orm import Session
 
-from app.db import engine, SessionLocal
-from app.models import Barathon, BarathonParticipant
+from sqlalchemy import select
+
+from app.db import SessionLocal
+from app.models import Barathon, BarathonJoinRequest, utc_now
+from app.services import admission_service as admissions
+from app.services.websocket_service import websocket_service
+from app.websocket.registry import ws_manager
 
 logger = logging.getLogger(__name__)
 
-def fail_expired_planned_barathons():
-    with Session(engine) as db:
-        now = datetime.now(timezone.utc).replace(tzinfo=None)
-        grace_limit = now - timedelta(minutes=15)
 
-        expired_barathons = db.scalars(
-            select(Barathon).where(
-                Barathon.status == "planned",
-                Barathon.has_started == False,
-                Barathon.start_datetime <= grace_limit,
+async def maintain_barathons() -> None:
+    with SessionLocal() as db:
+        now = utc_now()
+        expired_plans = list(db.scalars(
+            select(Barathon)
+            .where(
+                Barathon.status == "planned", Barathon.has_started.is_(False),
+                Barathon.start_datetime <= now - timedelta(minutes=15),
             )
-        ).all()
-
-        if not expired_barathons:
-            return
-
-        for barathon in expired_barathons:
+            .order_by(Barathon.id).limit(admissions.MAX_MAINTENANCE_BATCH)
+            .with_for_update(skip_locked=True)
+        ))
+        changes = {}
+        for barathon in expired_plans:
             barathon.status = "failed"
             barathon.ended_at = now
+            changes[barathon.id] = admissions.cancel_pending(db, barathon.id)
+        db.commit()
+        for barathon_id in changes:
+            ws_manager.invalidate_barathon_connections(barathon_id, reason="Barathon failed")
 
+        expired_request_parents = select(BarathonJoinRequest.barathon_id).where(
+            BarathonJoinRequest.status == "pending", BarathonJoinRequest.expires_at <= now,
+        )
+        barathon_ids = list(db.scalars(
+            select(Barathon.id).where(Barathon.id.in_(expired_request_parents))
+            .order_by(Barathon.id).limit(admissions.MAX_MAINTENANCE_BATCH)
+            .with_for_update(skip_locked=True)
+        ))
+        for barathon_id in barathon_ids:
+            cancelled = admissions.cancel_pending(db, barathon_id, expired_only=True)
+            if cancelled:
+                changes.setdefault(barathon_id, []).extend(cancelled)
+        admissions.prune_requests(db)
         db.commit()
 
-        logger.info(
-            "Barathons passés en failed: %s",
-            [barathon.id for barathon in expired_barathons]
-        )
+        for barathon_id, cancelled in changes.items():
+            await websocket_service.notify_admissions_changed(db, barathon_id, cancelled)
+        if expired_plans:
+            logger.info("Barathons passés en failed: %s", [barathon.id for barathon in expired_plans])
+
 
 async def barathon_status_watcher():
+    # The first run heads straight to SQL in production; tests may override SessionLocal.
     while True:
         try:
-            fail_expired_planned_barathons()
+            await maintain_barathons()
         except Exception as exc:
             logger.exception("Erreur dans le watcher des barathons: %s", exc)
-
         await asyncio.sleep(60)
 
-async def get_barathon_participant_info(barathon_id: int, user_id: int) -> tuple[Optional[str], bool]:
-    """
-    Returns (status, is_participant).
-    If barathon does not exist, returns (None, False).
-    """
-    db: Session = SessionLocal()
-    try:
-        barathon = db.scalar(
-            select(Barathon).where(Barathon.id == barathon_id)
-        )
-        if not barathon:
-            return None, False
-        if barathon.created_by_user_id == user_id:
-            return barathon.status, True
 
-        participant = db.scalar(
-            select(BarathonParticipant).where(
-                BarathonParticipant.barathon_id == barathon_id,
-                BarathonParticipant.user_id == user_id,
-            )
-        )
-        return barathon.status, participant is not None
-    finally:
-        db.close()
+async def get_barathon_participant_info(barathon_id: int, user_id: int) -> tuple[Optional[str], bool]:
+    """Return the lifecycle status and whether the caller is currently admitted."""
+    with SessionLocal() as db:
+        barathon = db.get(Barathon, barathon_id)
+        if barathon is None:
+            return None, False
+        return barathon.status, admissions.is_member(db, barathon, user_id)
 
 
 async def is_user_participant(barathon_id: int, user_id: int) -> bool:
     _, allowed = await get_barathon_participant_info(barathon_id=barathon_id, user_id=user_id)
     return allowed
-
