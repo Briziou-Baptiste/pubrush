@@ -1,9 +1,9 @@
 # PubRush — État Réel du Projet
 
-**Vérifié le :** 13 décembre 2026 *(consolidation `main` après fusion coordonnée PR #13, PR #6 et PR #8 — qualification C3 complète)*.
+**Vérifié le :** 14 décembre 2026 *(clôture `VPS-RESOURCE-OPTIMIZATION-005` après fusion PR #14 sur `main` `1502623`)*.
 
 ## 1. Git & Intégrations Consolidées sur `main`
-- **`origin/main`** : consolidé sur `690e5d9` (puis synchronisation documentaire courante), incluant :
+- **`origin/main`** : consolidé sur `1502623` (post-fusion PR #14 `VPS-RESOURCE-OPTIMIZATION-004`), incluant :
   - **PR #10 (`70b1712`)** : CI/CD Python `3.11` + gating Expo Preview + tests scripts monopod.
   - **PR #11 (`b389e40`)** : mise à niveau sécurité Next.js `16.4.6`.
   - **PR #13 (`bd07d20`, HEAD `770b1bd`)** : bascule explicite et réversible `PAUSE_AUTO_EAS_PREVIEW` dans `.github/scripts/check_mobile_deploy.py` et `.github/workflows/deploy.yml` — **variable GitHub Actions `PAUSE_AUTO_EAS_PREVIEW=true` active**.
@@ -23,21 +23,23 @@
 - **E2E Docker isolé (`bash docs/web-pilot-001/run-e2e.sh`)** : **PASS** (`exit 0`, `--network none`, `--read-only`, PostgreSQL 15 Unix socket + Chromium headless, prévol d'identité API/SQL positif, Scénarios 1/2/3, rédaction secrets proxy, 0 colonne GPS, 0 image résiduelle).
 - **Recettes physiques propriétaire (historiques acquises)** : PR #6 (`WEB-PILOT-001`) et PR #8 (`WEB-TIMER-SYNC-001`) — **PASS**.
 
-## 3. Production Actuelle & Simplification Infrastructure (`VPS-RESOURCE-OPTIMIZATION-002/003/004`)
+## 3. Production Actuelle & Clôture Infrastructure (`VPS-RESOURCE-OPTIMIZATION-002..005`)
 - **Backend & Migration déployés (`bf938c2`, `d5a4a8f4e671`)** : `pubrush-backend` **1/1 Ready** (`Recreate`, HPA `1/1`, `baptistebriziou/pubrush-backend@sha256:0bb32ede8b9f0d789c342b4e67b4b9fac106260a4df446b818dbdeb46122985a`), `pubrush-db` **1/1 Ready** (`postgres:15-alpine`, Alembic `d5a4a8f4e671`), `pubrush-web` **1/1 Ready** (`baptistebriziou/pubrush-web@sha256:41e1c1fa...`, pilote web maintenu privé `/join` → `404`, `/delete-account` → `200`).
 - **EAS Preview actif** : `Build #116` (`bf938c2`, `PAUSE_AUTO_EAS_PREVIEW=false`, iOS groupe `5810b15a-060a-4bd9-af12-d49d546d936b`, Android groupe `db5d89b4-7b1e-4c12-bc11-96c2b67038c8`).
 - **Alignement manifestes Git (`pubrush-k8s/`)** : `backend-deployment.yaml` aligné en monopod `1` / `Recreate`, `web-deployment.yaml` aligné à `1` réplica, `hpa.yaml` verrouillé à `1/1` pour backend et web.
 - **Simplification VPS (`VPS-RESOURCE-OPTIMIZATION-002/003`, 14 déc. 2026)** :
   - Désinstallation de la stack Helm `monitoring` (`prometheus`, `prometheus-node-exporter`, `grafana`, `loki`, `loki-promtail`) et arrêt de `docker`/`containerd` hôte (données Docker conservées). Note : `helm uninstall` a supprimé automatiquement les 2 PVC Helm `grafana` et `prometheus-server` (sans annotation `keep`), après archivage local préalable hors dépôt des manifests/values, `grafana.db`/dashboards JSON et logs Loki (14 j) ; les PVC applicatifs sont intacts.
   - Remplacement par `sysstat` (historique 14 j, `0 MiB` résident) + timer systemd `vps-monitor.timer` (alertes Telegram dédupliquées avec rétablissement).
+  - **Gain RAM mesuré & limites résiduelles** : `MemAvailable` ramené au-dessus de `1 050 MiB` sur le VPS partagé (4 vCPU / 4 Go RAM) ; limites résiduelles : monopod `WSManager` en RAM (`1/1`), perte de l'historique Prometheus/Grafana en cluster (compensée par `sysstat` 14 j + archives locales hors dépôt) et pilote web public maintenu confiné (`/join` → `404`).
 - **Abandon du déploiement privé Tailscale (`VPS-RESOURCE-OPTIMIZATION-004`, 14 déc. 2026)** : arbitrage propriétaire actant l'hébergement intégral de PubRush sur le VPS sans dépendance applicative à Tailscale (`web-private.yaml` et proxy Nginx temporaire retirés de PR #14).
 - **Vérification journalisation JWT WSS (`bf938c2`)** : test isolé sur `uvicorn` (niveaux `info` et `debug`, jetons factices) — **aucune fuite dans les logs backend** (`SensitiveDataFilter` dans `backend/app/core/logging_filter.py` masque `token=` et `token%3D` en `[REDACTED]`) ; le risque structurel résiduel (query string `?token=` côté proxies/historique) reste couvert par `SEC-WEB-AUTH-001`.
 - **Rollback documenté** : voir [docs/web-pilot-001/QUALIFICATION_FINAL.md](web-pilot-001/QUALIFICATION_FINAL.md) — K3s `./pubrush-k8s/monopod/rollback-backend.sh --image <digest> --keep-migration` (sans `alembic downgrade`) ; EAS `eas update:republish --group <id> --destination-branch preview --non-interactive`.
 
 ## 4. Prérequis Déploiement Définitif & Pré-ouverture Publique
-1. **Prérequis techniques pour le déploiement web définitif sur VPS** (anomalies relevées lors de la revue PR #14 à traiter en amont) :
+1. **Prochaine priorité produit** : **`INVITE-CONTROL-001`** (contrôle des invitations à 3 modes + rôle `co_host`).
+2. **Objectif de déploiement web définitif** : déploiement sur **`pubrush.com` via Traefik**, **sans Tailscale ni proxy temporaire**, sous réserve des prérequis techniques relevés lors de la revue PR #14 :
    - **Probes** : ne pas écouter exclusivement sur `127.0.0.1` si les probes kubelet `httpGet` ciblent l'IP du pod (éviter tout `host: 127.0.0.1` trompeur).
    - **Routage** : concevoir un routage définitif propre sans réécriture fragile `/api-proxy/` ni contournement ad-hoc, avec confinement explicite des routes internes/docs.
    - **Origin** : ne pas effacer aveuglément l'en-tête `Origin` en proxy ; gérer proprement `ALLOWED_ORIGINS` / same-origin pour REST et WebSocket.
    - **Forwarded headers** : ne pas écraser inconditionnellement `X-Forwarded-Proto` / `Host` / `X-Forwarded-For` sans chaîne de confiance explicite (Ingress Traefik + `--forwarded-allow-ips` borné).
-2. **Prérequis avant ouverture publique du web** : `SEC-WEB-AUTH-001` (cookie `HttpOnly` + ticket WSS court, éliminant le passage de JWT en query string) et `INVITE-CONTROL-001` (roadmap : [docs/product-roadmap-001/REPORT.md](product-roadmap-001/REPORT.md)).
+3. **Prérequis sécurité avant ouverture publique du web** : `SEC-WEB-AUTH-001` (cookie `HttpOnly` + ticket WSS court, éliminant le passage de JWT en query string) et `INVITE-CONTROL-001` (roadmap : [docs/product-roadmap-001/REPORT.md](product-roadmap-001/REPORT.md)).

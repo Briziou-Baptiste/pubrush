@@ -1,6 +1,6 @@
 # PubRush — Backlog Priorisé & Roadmap Produit
 
-**Mis à jour :** 13 décembre 2026 *(post-fusion PR #13, PR #6 et PR #8 sur `main`, pause EAS active)*.
+**Mis à jour :** 14 décembre 2026 *(clôture `VPS-RESOURCE-OPTIMIZATION-005` après fusion PR #14 `1502623`)*.
 
 ## 1. Validé & Fusionné sur `main`
 - **Validé & en prod (`4d2c62c`) :** `P0-1` à `P0-4`, `BUGFIX-018`, `UX-019`, `WEB-FEASIBILITY-001`, `WEB-QUALIFICATION-001`.
@@ -17,10 +17,10 @@
   2. Maintenir le pilote web confiné (non exposé publiquement).
   3. Après validation `api.pubrush.com`, repasser `PAUSE_AUTO_EAS_PREVIEW=false` et déclencher `workflow_dispatch` (`publish_mobile_preview=true`).
 - [ ] **`fix/chrono-stable` (local)** : réconcilier/nettoyer le travail local résiduel sur `mobile/tests/timer-reconnect.test.cjs` après bascule sur `main`.
-- [ ] **`INVITE-CONTROL-001`** : contrôle des invitations à **3 modes configurables** (`manual_approval` **par défaut**, `open_code`, `closed`) + délégation via `BarathonParticipant.role='co_host'`.
+- [ ] **`INVITE-CONTROL-001` *(Prochaine priorité)*** : contrôle des invitations à **3 modes configurables** (`manual_approval` **par défaut**, `open_code`, `closed`) + délégation via `BarathonParticipant.role='co_host'`.
 - [ ] **`SEC-WEB-AUTH-001`** : auth web cookie `HttpOnly` + ticket WSS court (`POST /auth/ws-ticket`) et `Idempotency-Key` sur `offlineSync.service.ts` *(Next.js `16.4.6` déjà livré par PR #11 ; vérification isolée `bf938c2` : pas de fuite JWT WSS dans les logs backend Uvicorn grâce à `SensitiveDataFilter`, mais risque structurel `?token=` en query string + prérequis proxy `Origin` / `Forwarded` / routage / probes avant ouverture web VPS)*.
 - [ ] **`OPS-PERF-MEASURE-001`** : instrumenter et mesurer (`ws.py`, `WSManager`, Traefik `100 req/min/IP`) + Sentry filtré sans GPS avant toute optimisation.
-- [ ] **`OPS-K8S-CI-001` (reliquat)** : aligner manifestes K8s Git vs monopod `1/1`, job build/deploy `pubrush-web` et staging.
+- [ ] **`OPS-K8S-CI-001` (reliquat)** : job build/deploy `pubrush-web` sur `pubrush.com` via Traefik (sans Tailscale ni proxy temporaire, sous réserve des prérequis probes/routage/`Origin`/`Forwarded`) et staging *(alignement manifestes `1/1` clôturé par PR #14)*.
 - [ ] **`MOB-NAV-FIX-001` (reliquat)** : route mobile `join/[code]` *(correctif pile `RegisterScreen` et `ux-nav-001` déjà fusionnés via PR #6)*.
 
 ## 3. Vagues Suivantes (Post-sécurisation)
