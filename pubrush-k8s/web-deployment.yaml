@@ -6,7 +6,8 @@ metadata:
   labels:
     app: pubrush-web
 spec:
-  replicas: 2
+  # Phase 1 VPS-RESOURCE-OPTIMIZATION-002 : 1 réplica sur VPS partagé 4 Go RAM
+  replicas: 1
   strategy:
     type: RollingUpdate
     rollingUpdate:
