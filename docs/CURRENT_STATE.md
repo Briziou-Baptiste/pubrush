@@ -23,16 +23,21 @@
 - **E2E Docker isolé (`bash docs/web-pilot-001/run-e2e.sh`)** : **PASS** (`exit 0`, `--network none`, `--read-only`, PostgreSQL 15 Unix socket + Chromium headless, prévol d'identité API/SQL positif, Scénarios 1/2/3, rédaction secrets proxy, 0 colonne GPS, 0 image résiduelle).
 - **Recettes physiques propriétaire (historiques acquises)** : PR #6 (`WEB-PILOT-001`) et PR #8 (`WEB-TIMER-SYNC-001`) — **PASS**.
 
-## 3. Production Actuelle & Simplification Infrastructure (`VPS-RESOURCE-OPTIMIZATION-002/003`)
+## 3. Production Actuelle & Simplification Infrastructure (`VPS-RESOURCE-OPTIMIZATION-002/003/004`)
 - **Backend & Migration déployés (`bf938c2`, `d5a4a8f4e671`)** : `pubrush-backend` **1/1 Ready** (`Recreate`, HPA `1/1`, `baptistebriziou/pubrush-backend@sha256:0bb32ede8b9f0d789c342b4e67b4b9fac106260a4df446b818dbdeb46122985a`), `pubrush-db` **1/1 Ready** (`postgres:15-alpine`, Alembic `d5a4a8f4e671`), `pubrush-web` **1/1 Ready** (`baptistebriziou/pubrush-web@sha256:41e1c1fa...`, pilote web maintenu privé `/join` → `404`, `/delete-account` → `200`).
 - **EAS Preview actif** : `Build #116` (`bf938c2`, `PAUSE_AUTO_EAS_PREVIEW=false`, iOS groupe `5810b15a-060a-4bd9-af12-d49d546d936b`, Android groupe `db5d89b4-7b1e-4c12-bc11-96c2b67038c8`).
 - **Alignement manifestes Git (`pubrush-k8s/`)** : `backend-deployment.yaml` aligné en monopod `1` / `Recreate`, `web-deployment.yaml` aligné à `1` réplica, `hpa.yaml` verrouillé à `1/1` pour backend et web.
 - **Simplification VPS (`VPS-RESOURCE-OPTIMIZATION-002/003`, 14 déc. 2026)** :
   - Désinstallation de la stack Helm `monitoring` (`prometheus`, `prometheus-node-exporter`, `grafana`, `loki`, `loki-promtail`) et arrêt de `docker`/`containerd` hôte (données Docker conservées). Note : `helm uninstall` a supprimé automatiquement les 2 PVC Helm `grafana` et `prometheus-server` (sans annotation `keep`), après archivage local préalable hors dépôt des manifests/values, `grafana.db`/dashboards JSON et logs Loki (14 j) ; les PVC applicatifs sont intacts.
   - Remplacement par `sysstat` (historique 14 j, `0 MiB` résident) + timer systemd `vps-monitor.timer` (alertes Telegram dédupliquées avec rétablissement).
-- **Préparation frontend privé (`pubrush-k8s/web-private.yaml`, non déployé)** : image `linux/amd64` `baptistebriziou/pubrush-web@sha256:5f4f563be0cbcb2a27a39bc81156c9cc4494d191db9bf20c1edb07f9a2b2c58c` (`NEXT_PUBLIC_API_URL=https://my-vps.taild20766.ts.net/api-proxy`) + sidecar `nginx-unprivileged@sha256:65e3e85dbaed8ba248841d9d58a899b6197106c23cb0ff1a132b7bfe0547e4c0` en `ClusterIP` sans Ingress public, prêt pour `tailscale serve` (Funnel OFF).
+- **Abandon du déploiement privé Tailscale (`VPS-RESOURCE-OPTIMIZATION-004`, 14 déc. 2026)** : arbitrage propriétaire actant l'hébergement intégral de PubRush sur le VPS sans dépendance applicative à Tailscale (`web-private.yaml` et proxy Nginx temporaire retirés de PR #14).
+- **Vérification journalisation JWT WSS (`bf938c2`)** : test isolé sur `uvicorn` (niveaux `info` et `debug`, jetons factices) — **aucune fuite dans les logs backend** (`SensitiveDataFilter` dans `backend/app/core/logging_filter.py` masque `token=` et `token%3D` en `[REDACTED]`) ; le risque structurel résiduel (query string `?token=` côté proxies/historique) reste couvert par `SEC-WEB-AUTH-001`.
 - **Rollback documenté** : voir [docs/web-pilot-001/QUALIFICATION_FINAL.md](web-pilot-001/QUALIFICATION_FINAL.md) — K3s `./pubrush-k8s/monopod/rollback-backend.sh --image <digest> --keep-migration` (sans `alembic downgrade`) ; EAS `eas update:republish --group <id> --destination-branch preview --non-interactive`.
 
-## 4. Prérequis Pré-ouverture Publique
-1. **Déploiement privé web (à valider)** : appliquer `pubrush-k8s/web-private.yaml` + activer `tailscale serve` (Funnel désactivé) sans modifier le `pubrush-web` public ni `ALLOWED_ORIGINS`.
-2. **Prérequis avant ouverture publique du web** : `SEC-WEB-AUTH-001` (cookie `HttpOnly` + ticket WSS court) et `INVITE-CONTROL-001` (roadmap : [docs/product-roadmap-001/REPORT.md](product-roadmap-001/REPORT.md)).
+## 4. Prérequis Déploiement Définitif & Pré-ouverture Publique
+1. **Prérequis techniques pour le déploiement web définitif sur VPS** (anomalies relevées lors de la revue PR #14 à traiter en amont) :
+   - **Probes** : ne pas écouter exclusivement sur `127.0.0.1` si les probes kubelet `httpGet` ciblent l'IP du pod (éviter tout `host: 127.0.0.1` trompeur).
+   - **Routage** : concevoir un routage définitif propre sans réécriture fragile `/api-proxy/` ni contournement ad-hoc, avec confinement explicite des routes internes/docs.
+   - **Origin** : ne pas effacer aveuglément l'en-tête `Origin` en proxy ; gérer proprement `ALLOWED_ORIGINS` / same-origin pour REST et WebSocket.
+   - **Forwarded headers** : ne pas écraser inconditionnellement `X-Forwarded-Proto` / `Host` / `X-Forwarded-For` sans chaîne de confiance explicite (Ingress Traefik + `--forwarded-allow-ips` borné).
+2. **Prérequis avant ouverture publique du web** : `SEC-WEB-AUTH-001` (cookie `HttpOnly` + ticket WSS court, éliminant le passage de JWT en query string) et `INVITE-CONTROL-001` (roadmap : [docs/product-roadmap-001/REPORT.md](product-roadmap-001/REPORT.md)).

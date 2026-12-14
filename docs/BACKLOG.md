@@ -18,7 +18,7 @@
   3. Après validation `api.pubrush.com`, repasser `PAUSE_AUTO_EAS_PREVIEW=false` et déclencher `workflow_dispatch` (`publish_mobile_preview=true`).
 - [ ] **`fix/chrono-stable` (local)** : réconcilier/nettoyer le travail local résiduel sur `mobile/tests/timer-reconnect.test.cjs` après bascule sur `main`.
 - [ ] **`INVITE-CONTROL-001`** : contrôle des invitations à **3 modes configurables** (`manual_approval` **par défaut**, `open_code`, `closed`) + délégation via `BarathonParticipant.role='co_host'`.
-- [ ] **`SEC-WEB-AUTH-001`** : auth web cookie `HttpOnly` + ticket WSS court et `Idempotency-Key` sur `offlineSync.service.ts` *(Next.js `16.4.6` déjà livré par PR #11)*.
+- [ ] **`SEC-WEB-AUTH-001`** : auth web cookie `HttpOnly` + ticket WSS court (`POST /auth/ws-ticket`) et `Idempotency-Key` sur `offlineSync.service.ts` *(Next.js `16.4.6` déjà livré par PR #11 ; vérification isolée `bf938c2` : pas de fuite JWT WSS dans les logs backend Uvicorn grâce à `SensitiveDataFilter`, mais risque structurel `?token=` en query string + prérequis proxy `Origin` / `Forwarded` / routage / probes avant ouverture web VPS)*.
 - [ ] **`OPS-PERF-MEASURE-001`** : instrumenter et mesurer (`ws.py`, `WSManager`, Traefik `100 req/min/IP`) + Sentry filtré sans GPS avant toute optimisation.
 - [ ] **`OPS-K8S-CI-001` (reliquat)** : aligner manifestes K8s Git vs monopod `1/1`, job build/deploy `pubrush-web` et staging.
 - [ ] **`MOB-NAV-FIX-001` (reliquat)** : route mobile `join/[code]` *(correctif pile `RegisterScreen` et `ux-nav-001` déjà fusionnés via PR #6)*.
