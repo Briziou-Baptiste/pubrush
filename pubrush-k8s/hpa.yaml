@@ -8,8 +8,9 @@ spec:
     apiVersion: apps/v1
     kind: Deployment
     name: pubrush-backend
-  minReplicas: 2
-  maxReplicas: 5
+  # Alignement production (ADR-07 monopod) : verrouillé à 1/1
+  minReplicas: 1
+  maxReplicas: 1
   metrics:
   - type: Resource
     resource:
@@ -47,8 +48,9 @@ spec:
     apiVersion: apps/v1
     kind: Deployment
     name: pubrush-web
-  minReplicas: 2
-  maxReplicas: 4
+  # Phase 1 VPS-RESOURCE-OPTIMIZATION-002 : maintenu à 1 réplica sur VPS partagé 4 Go RAM
+  minReplicas: 1
+  maxReplicas: 1
   metrics:
   - type: Resource
     resource:

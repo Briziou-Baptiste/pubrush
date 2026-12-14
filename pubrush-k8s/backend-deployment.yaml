@@ -6,12 +6,10 @@ metadata:
   labels:
     app: pubrush-backend
 spec:
-  replicas: 2
+  # Alignement production (ADR-07 monopod) : 1 réplica + Recreate tant que WSManager est en RAM
+  replicas: 1
   strategy:
-    type: RollingUpdate
-    rollingUpdate:
-      maxSurge: 1
-      maxUnavailable: 0
+    type: Recreate
   selector:
     matchLabels:
       app: pubrush-backend
