@@ -18,7 +18,8 @@ from sqlalchemy.engine import make_url
 from sqlalchemy.orm import Session
 
 from app.api.routes.admissions import (
-    AdmissionSubmit, Decision, InvitationUpdate, cancel_admission, decide_admission, submit_admission, update_invitation,
+    AdmissionSubmit, Decision, DelegationUpdate, InvitationUpdate, cancel_admission, decide_admission,
+    submit_admission, update_delegation, update_invitation,
 )
 from app.models import Barathon, BarathonJoinRequest, BarathonParticipant, User, utc_now
 from app.services import admission_service as admissions
@@ -49,9 +50,14 @@ def postgres_invites(monkeypatch):
     url = make_url(address)
     assert url.drivername == "postgresql+psycopg"
     assert (url.database, url.username) == ("pubrush_invite_control_ci", "invite_control_ci")
-    assert url.host == "postgres" and not url.query or url.host is None and (
-        url.query.keys() == {"host"} and str(url.query["host"]).startswith("/tmp/pubrush-invite-pg.")
+    service_target = url.host == "postgres" and url.port == 5432 and not url.query
+    socket_target = url.host is None and set(url.query) == {"host"} and (
+        str(url.query["host"]).startswith("/tmp/pubrush-invite-pg.")
     )
+    assert service_target or socket_target
+    for name in tuple(os.environ):
+        if name.startswith("PG"):
+            monkeypatch.delenv(name)
     schema = "invite_" + uuid4().hex
     control = create_engine(url, connect_args={"connect_timeout": 5})
     with control.begin() as conn:
@@ -60,9 +66,11 @@ def postgres_invites(monkeypatch):
             "pubrush_invite_control_ci", "invite_control_ci",
         )
         conn.execute(text(f"CREATE SCHEMA {schema}"))
-    target = url.update_query_dict({"options": f"-c search_path={schema} -c lock_timeout=5000"})
-    engine = create_engine(target, connect_args={"connect_timeout": 5})
-    monkeypatch.setenv("DATABASE_URL", target.render_as_string(hide_password=False))
+    options = f"-c search_path={schema} -c lock_timeout=5000"
+    engine = create_engine(url, connect_args={"connect_timeout": 5, "options": options})
+    monkeypatch.setenv("PGOPTIONS", options)
+    # Alembic's ConfigParser expects literal percent signs to be escaped.
+    monkeypatch.setenv("DATABASE_URL", url.render_as_string(hide_password=False).replace("%", "%%"))
     cfg = Config(str(ROOT / "alembic.ini"))
     cfg.set_main_option("script_location", str(ROOT / "alembic"))
     cfg.attributes["configure_logger"] = False
@@ -217,4 +225,43 @@ def test_postgres_rollback_keeps_pending_and_defers_second_worker(postgres_invit
         tx.rollback()
         assert losing.result(timeout=8) == "cancelled"
     with Session(engine) as db:
+        assert db.scalar(select(func.count(User.id)).where(User.is_guest.is_(True))) == 0
+
+
+def test_postgres_demotion_winning_lock_prevents_in_flight_co_host_approval(postgres_invites):
+    engine, _ = postgres_invites
+    key = secrets.token_urlsafe(32)
+    with Session(engine) as db:
+        barathon, creator = add_barathon(db)
+        co_host = User(email=f"{uuid4().hex}@example.test", username=uuid4().hex, password_hash="fixture")
+        db.add(co_host)
+        db.flush()
+        db.add(BarathonParticipant(barathon_id=barathon.id, user_id=co_host.id, role="co_host"))
+        barathon_id, owner_id, co_host_id, code = barathon.id, creator.id, co_host.id, barathon.join_code
+        db.commit()
+        _, pending = submit_on_db(db, code, key)
+    started = Event()
+
+    def approve():
+        with Session(engine) as db:
+            co_host = db.get(User, co_host_id)
+            started.set()
+            with pytest.raises(HTTPException) as denied:
+                asyncio.run(decide_admission(
+                    barathon_id, pending.id, Decision(decision="approve"), db=db, user=co_host,
+                ))
+            return denied.value.status_code
+
+    with ThreadPoolExecutor(max_workers=1) as worker, Session(engine) as tx:
+        admissions.lock_barathon(tx, barathon_id)
+        trying = worker.submit(approve)
+        assert started.wait(5)
+        with pytest.raises(TimeoutError):
+            trying.result(timeout=0.15)
+        asyncio.run(update_delegation(
+            barathon_id, co_host_id, DelegationUpdate(role="participant"), db=tx, user=tx.get(User, owner_id),
+        ))
+        assert trying.result(timeout=8) == 403
+    with Session(engine) as db:
+        assert db.get(BarathonJoinRequest, pending.id).status == "pending"
         assert db.scalar(select(func.count(User.id)).where(User.is_guest.is_(True))) == 0
