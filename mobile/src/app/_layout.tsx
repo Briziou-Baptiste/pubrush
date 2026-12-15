@@ -13,7 +13,7 @@ import {
 } from '../features/active_barathon/services/webSocket.service';
 import { initializeLocationCache } from '../features/home/hooks/useUserLocation';
 
-const API_BASE_URL = process.env.EXPO_PUBLIC_API_URL ?? '';
+const API_BASE_URL = process.env.EXPO_PUBLIC_API_URL || 'https://api.pubrush.com';
 
 export default function RootLayout() {
   const navigationRef = useNavigationContainerRef();
@@ -31,10 +31,12 @@ export default function RootLayout() {
 
   const [token, setToken] = useState<string | null>(null);
 
+  const canWarmLocation = !!pathname && pathname !== '/' && pathname !== '/join' && !pathname.startsWith('/join/');
   useEffect(() => {
-    // Proactive location warm-up for instant startup map display
-    void initializeLocationCache();
+    if (canWarmLocation) void initializeLocationCache();
+  }, [canWarmLocation]);
 
+  useEffect(() => {
     let isMounted = true;
 
     const loadToken = async () => {
@@ -73,7 +75,6 @@ export default function RootLayout() {
       apiBaseUrl: API_BASE_URL,
       token,
       onMessage: (message: WSMessage) => {
-          console.log('[WS][LAYOUT] Event received:', message.type);
           if (message.type === 'BARATHON_STARTED' && message.barathon_id) {
             router.replace({
               pathname: '/active-barathon',

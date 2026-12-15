@@ -10,6 +10,7 @@ import {
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 
+import { AdmissionButton } from '../../admissions/AdmissionControls';
 import { getCurrentUserId } from '../../../lib/authStorage';
 import BarathonCard from '../../barathon_past_planned/components/BarathonCard';
 import { BarathonListItem } from '../../barathon_past_planned/types/barathon.types';
@@ -196,6 +197,7 @@ export default function PlannedScreen() {
         <Text style={styles.subtitle}>
           Retrouve ici les barathons à venir.
         </Text>
+        <AdmissionButton label="Rejoindre par code" action={() => router.push('/join')} />
 
         {loading ? (
           <View style={styles.centerState}>

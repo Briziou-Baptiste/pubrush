@@ -1,3 +1,5 @@
+import type { AdmissionMode } from '../../admissions/api';
+
 export type StopType = string;
 
 export type BarathonStopForm = {
@@ -10,6 +12,7 @@ export type BarathonStopForm = {
 
 export type CreateBarathonPayload = {
   name: string;
+  invitation_mode?: AdmissionMode;
   start_datetime: string;
   end_datetime: string;
   travel_time_between_bars_minutes: number;

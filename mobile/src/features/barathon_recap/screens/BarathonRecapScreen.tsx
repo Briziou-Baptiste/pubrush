@@ -1,3 +1,5 @@
+import { AdmissionModePicker } from '../../admissions/AdmissionControls';
+import type { AdmissionMode } from '../../admissions/api';
 import { useHeaderHeight } from '@react-navigation/elements';
 import { router, useNavigation, useLocalSearchParams, usePreventRemove } from 'expo-router';
 import type { NavigationProp, ParamListBase } from '@react-navigation/native';
@@ -107,6 +109,7 @@ export default function BarathonRecapScreen() {
   const [currentUser, setCurrentUser] = useState<SearchUserResult | null>(null);
   const [creatorUserId, setCreatorUserId] = useState<number | null>(null);
 
+  const [admissionMode, setAdmissionMode] = useState<AdmissionMode>();
   const [participants, setParticipants] = useState<SearchUserResult[]>([]);
   const [initialParticipantIds, setInitialParticipantIds] = useState<number[]>([]);
 
@@ -432,7 +435,7 @@ export default function BarathonRecapScreen() {
     !!startDate &&
     !!estimatedEndDate &&
     stops.length >= 2 &&
-    participants.length >= 1 &&
+    (admissionMode === 'closed' || participants.length >= 1) &&
     !submitting && !created && !uncertainCreation;
 
   const canSubmitParticipants =
@@ -461,7 +464,7 @@ export default function BarathonRecapScreen() {
       return;
     }
 
-    if (participants.length < 1) {
+    if (admissionMode !== 'closed' && participants.length < 1) {
       Alert.alert('Erreur', 'Ajoute au moins un participant.');
       return;
     }
@@ -472,7 +475,8 @@ export default function BarathonRecapScreen() {
       end_datetime: estimatedEndDate.toISOString(),
       travel_time_between_bars_minutes: travelTimeBetweenBarsMinutes,
       max_time_in_bar_minutes: maxTimeInBarMinutes,
-      participant_user_ids: participants.map((participant) => participant.id),
+      invitation_mode: admissionMode,
+      participant_user_ids: admissionMode === 'closed' ? [] : participants.map((participant) => participant.id),
       partner_event_id: params.partnerEventId ? Number(params.partnerEventId) : null,
       stops: [...stops]
         .sort((a, b) => a.stopOrder - b.stopOrder)
@@ -814,6 +818,11 @@ export default function BarathonRecapScreen() {
         )}
 
         <View style={styles.card}>
+          {!isDetailsMode && <>
+            <AdmissionModePicker value={admissionMode} onChange={setAdmissionMode} disabled={submitting || created || uncertainCreation} />
+            {admissionMode === undefined && <Text style={styles.emptyText}>Le réglage par défaut s’applique sans sélection.</Text>}
+            {admissionMode === 'closed' && <Text style={styles.emptyText}>Seul le créateur sera ajouté à la création.</Text>}
+          </>}
           <Text style={styles.sectionTitle}>Participants</Text>
 
           <TextInput

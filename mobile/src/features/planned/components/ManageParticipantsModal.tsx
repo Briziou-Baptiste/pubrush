@@ -1,6 +1,7 @@
+import AdmissionControls from '../../admissions/AdmissionControls';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { navigationControlStyles } from '../../../lib/navigation.styles';
-import { useEffect, useState, useCallback, useMemo } from 'react';
+import { useEffect, useState, useCallback, useMemo, useRef } from 'react';
 import {
   ActivityIndicator,
   Alert,
@@ -50,44 +51,62 @@ export default function ManageParticipantsModal({
   const [participants, setParticipants] = useState<any[]>([]);
   const [initialParticipantIds, setInitialParticipantIds] = useState<number[]>([]);
 
+  const barathonId = barathon?.id;
+  const creator = fullBarathon?.created_by_user_id === currentUserId;
+  const canAdd = creator && fullBarathon?.invitation_mode !== 'closed';
+  const scope = useRef<object | null>(null);
+  const searchVersion = useRef(0);
+  const closeRef = useRef(onClose);
+  closeRef.current = onClose;
+  const updateRef = useRef(onUpdated);
+  updateRef.current = onUpdated;
+
   const loadDetails = useCallback(async () => {
-    if (!barathon) return;
+    const generation = scope.current;
+    if (!barathonId || !generation) return;
     try {
       setLoadingDetails(true);
-      const details = await getBarathonDetails(barathon.id);
+      const details = await getBarathonDetails(barathonId);
+      if (scope.current !== generation) return;
       setFullBarathon(details);
       setParticipants(details.participants);
       setInitialParticipantIds(details.participants.map((p: any) => p.user.id));
     } catch (error) {
+      if (scope.current !== generation) return;
       Alert.alert(
         'Chargement impossible',
         error instanceof Error ? error.message : 'Une erreur est survenue.'
       );
-      onClose();
+      closeRef.current();
     } finally {
-      setLoadingDetails(false);
+      if (scope.current === generation) setLoadingDetails(false);
     }
-  }, [barathon, onClose]);
+  }, [barathonId]);
 
   const handleSearchUsers = useCallback(async (query: string) => {
+    const generation = scope.current;
+    const version = ++searchVersion.current;
     try {
       setLoadingSearch(true);
       const data = await searchUsers(query);
 
+      if (scope.current !== generation || version !== searchVersion.current) return;
       const existingIds = participants.map((p: any) => p.user.id);
       const filtered = data.filter((candidate) => !existingIds.includes(candidate.id));
 
       setResults(filtered);
     } catch (error) {
-      console.error(error);
+      if (scope.current === generation && version === searchVersion.current) setResults([]);
     } finally {
-      setLoadingSearch(false);
+      if (scope.current === generation && version === searchVersion.current) setLoadingSearch(false);
     }
   }, [participants]);
 
   useEffect(() => {
     setQrModalVisible(false);
-    if (visible && barathon) {
+    scope.current = visible && barathonId ? {} : null;
+    setActionUserId(null);
+    if (scope.current) {
       void loadDetails();
     } else {
       setFullBarathon(null);
@@ -96,7 +115,8 @@ export default function ManageParticipantsModal({
       setSearch('');
       setResults([]);
     }
-  }, [visible, barathon, loadDetails]);
+    return () => { scope.current = null; };
+  }, [visible, barathonId, loadDetails]);
 
   useEffect(() => {
     const timeout = setTimeout(() => {
@@ -160,27 +180,31 @@ export default function ManageParticipantsModal({
   }
 
   async function handleSaveNewParticipants() {
-    if (!barathon || addedParticipantIds.length === 0) return;
+    const generation = scope.current;
+    if (!generation || !canAdd || !barathon || addedParticipantIds.length === 0) return;
     try {
       setActionUserId(-999); // Dummy ID for global saving loader
       const updated = await addParticipantsToBarathon(barathon.id, addedParticipantIds);
+      if (scope.current !== generation) return;
       setFullBarathon(updated);
       setParticipants(updated.participants);
       setInitialParticipantIds(updated.participants.map((p: any) => p.user.id));
-      onUpdated(updated);
+      updateRef.current(updated);
       Alert.alert('Succès', 'Les nouveaux participants ont été ajoutés.');
     } catch (error) {
+      if (scope.current !== generation) return;
       Alert.alert(
         'Erreur',
         error instanceof Error ? error.message : "Impossible d'ajouter les participants."
       );
     } finally {
-      setActionUserId(null);
+      if (scope.current === generation) setActionUserId(null);
     }
   }
 
   function handleRemoveParticipantPress(userId: number, username: string) {
     if (!barathon) return;
+    const generation = scope.current;
     Alert.alert(
       'Retirer le participant',
       `Es-tu sûr de vouloir retirer ${username} de ce barathon ?`,
@@ -189,28 +213,31 @@ export default function ManageParticipantsModal({
         {
           text: 'Retirer',
           style: 'destructive',
-          onPress: () => performRemoveParticipant(userId),
+          onPress: () => { if (generation && scope.current === generation) performRemoveParticipant(userId); },
         },
       ]
     );
   }
 
   async function performRemoveParticipant(userId: number) {
-    if (!barathon) return;
+    const generation = scope.current;
+    if (!generation || !creator || !barathon) return;
     try {
       setActionUserId(userId);
       const updated = await removeParticipantFromBarathon(barathon.id, userId);
+      if (scope.current !== generation) return;
       setFullBarathon(updated);
       setParticipants(updated.participants);
       setInitialParticipantIds(updated.participants.map((p: any) => p.user.id));
-      onUpdated(updated);
+      updateRef.current(updated);
     } catch (error) {
+      if (scope.current !== generation) return;
       Alert.alert(
         'Erreur',
         error instanceof Error ? error.message : "Impossible de retirer l'utilisateur."
       );
     } finally {
-      setActionUserId(null);
+      if (scope.current === generation) setActionUserId(null);
     }
   }
 
@@ -265,7 +292,7 @@ export default function ManageParticipantsModal({
                   marginBottom: 14,
                 }}
                 onPress={handleInvite}
-                disabled={actionUserId !== null || !['planned', 'started'].includes(fullBarathon?.status)}
+                disabled={actionUserId !== null || !['planned', 'started'].includes(fullBarathon?.status) || fullBarathon?.invitation_mode === 'closed'}
                 activeOpacity={0.85}
               >
                 <Ionicons name="qr-code-outline" size={18} color="#2563EB" />
@@ -274,9 +301,15 @@ export default function ManageParticipantsModal({
                 </Text>
               </TouchableOpacity>
 
+              {canAdd && <>
               <TextInput
                 value={search}
-                onChangeText={setSearch}
+                onChangeText={value => {
+                  searchVersion.current++;
+                  setLoadingSearch(false);
+                  setResults([]);
+                  setSearch(value);
+                }}
                 placeholder="Rechercher un utilisateur"
                 placeholderTextColor="#9CA3AF"
                 style={styles.searchInput}
@@ -310,11 +343,22 @@ export default function ManageParticipantsModal({
                 <Text style={styles.emptyText}>{"Aucun utilisateur trouvé."}</Text>
               )}
 
+              </>}
+
               <Text style={styles.sectionHeader}>
                 {`Participants (${participants.length})`}
               </Text>
 
               <ScrollView style={styles.participantsList} nestedScrollEnabled>
+                {visible && barathonId && currentUserId > 0 && <AdmissionControls key={barathonId}
+                  id={barathonId} userId={currentUserId} onRefresh={updated => {
+                    setFullBarathon(updated);
+                    setParticipants(previous => [
+                      ...updated.participants,
+                      ...previous.filter(p => p.id < 1 && !updated.participants.some(member => member.user.id === p.user.id)),
+                    ]);
+                    setInitialParticipantIds(updated.participants.map(p => p.user.id));
+                  }} />}
                 {participants.map((participant: any) => {
                   const isCreator = fullBarathon?.created_by_user_id === participant.user.id;
                   const isCurrentUser = currentUserId === participant.user.id;
@@ -337,7 +381,7 @@ export default function ManageParticipantsModal({
                           <ActivityIndicator size="small" />
                         ) : isCreator ? (
                           <Text style={styles.creatorBadge}>{"Créateur"}</Text>
-                        ) : isExisting ? (
+                        ) : isExisting && !creator ? null : isExisting ? (
                           <TouchableOpacity
                             onPress={() =>
                               handleRemoveParticipantPress(
@@ -365,7 +409,7 @@ export default function ManageParticipantsModal({
             </>
           )}
 
-          <TouchableOpacity
+          {canAdd && <TouchableOpacity
             style={[
               styles.saveButton,
               addedParticipantIds.length === 0 || actionUserId !== null || loadingDetails
@@ -381,7 +425,7 @@ export default function ManageParticipantsModal({
             ) : (
               <Text style={styles.saveButtonText}>{"Valider l'ajout"}</Text>
             )}
-          </TouchableOpacity>
+          </TouchableOpacity>}
         </View>
       </SafeAreaView>}
     </Modal>

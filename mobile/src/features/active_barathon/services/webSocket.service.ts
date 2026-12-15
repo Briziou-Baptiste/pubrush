@@ -137,13 +137,13 @@ function connectChannel(
         if (!isCurrent()) return;
         onMessage(parsed as WSMessage);
       } catch (error) {
-        console.error(invalidPayloadLabel, error);
+        console.error(invalidPayloadLabel);
       }
     };
 
     socket.onerror = (error) => {
       if (!isCurrent()) return;
-      console.error(errorLabel, error);
+      console.error(errorLabel);
     };
 
     socket.onclose = (event?: { code?: number }) => {
@@ -173,6 +173,13 @@ function connectChannel(
   return channel.socket;
 }
 
+const userSocketListeners = new Set<(message?: WSMessage) => void>();
+
+export function subscribeUserSocket(listener: (message?: WSMessage) => void) {
+  userSocketListeners.add(listener);
+  return () => { userSocketListeners.delete(listener); };
+}
+
 export function connectUserSocket({
   apiBaseUrl,
   token,
@@ -189,8 +196,14 @@ export function connectUserSocket({
   return connectChannel(userChannel, {
     buildUrl: () => buildWsUrl('/ws/me', token, apiBaseUrl),
     label: 'user',
-    onMessage,
-    onOpen,
+    onMessage: message => {
+      userSocketListeners.forEach(listener => listener(message));
+      onMessage(message);
+    },
+    onOpen: () => {
+      userSocketListeners.forEach(listener => listener());
+      onOpen?.();
+    },
     onClose,
   });
 }

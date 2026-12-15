@@ -125,6 +125,9 @@ export default function UserProfile() {
               Salut, {user?.username} !
             </h1>
             <p className={styles.pageSubtitle}>Vos informations personnelles et statistiques de barathon.</p>
+            <Link href="/participants" className="inline-flex min-h-11 items-center text-amber-400">
+              Gérer les participants
+            </Link>
           </div>
 
           {/* Admin shortcut block if applicable */}

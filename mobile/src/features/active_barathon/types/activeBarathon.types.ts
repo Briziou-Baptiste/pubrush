@@ -1,3 +1,4 @@
+import type { AdmissionMode } from '../../admissions/api';
 import type { StopTimerSnapshot } from '../utils/activeBarathon.timer';
 
 export type ActiveBarathonStop = {
@@ -30,6 +31,7 @@ export type ActiveBarathonData = {
   travel_time_between_bars_minutes: number;
   created_by_user_id?: number;
   join_code?: string;
+  invitation_mode?: AdmissionMode;
   participants?: ActiveBarathonParticipant[];
   stops: ActiveBarathonStop[];
   stop_timer?: StopTimerSnapshot | null;
