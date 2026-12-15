@@ -212,14 +212,17 @@ async function main() {
     const cohost = await delegateContext.newPage();
     await cohost.goto(WEB + '/participants');
     await cohost.getByRole('button', { name: 'Accepter' }).click();
-    await guest.getByRole('heading', { name: manual.name, exact: true }).waitFor();
+    await guest.bringToFront();
+    const identity = guest.getByText('Invité reprise', { exact: true });
+    await identity.waitFor();
     await guest.reload();
-    await guest.getByRole('heading', { name: manual.name, exact: true }).waitFor();
+    await identity.waitFor();
     assert.equal(await guest.evaluate(() => localStorage.length), 0);
 
     phase = 'révocation, rétrogradation et rotation';
     const row = admin.getByRole('listitem').filter({ hasText: 'Invité reprise' });
     await row.getByRole('button', { name: 'Retirer l’accès' }).click();
+    await guest.bringToFront();
     await guest.getByText(/retiré de ce barathon|session est expirée|session a expiré|accès.*retiré/i).first().waitFor();
     await guest.reload();
     await guest.getByText(/demande est annulée.*accès a été retiré/i).waitFor();
