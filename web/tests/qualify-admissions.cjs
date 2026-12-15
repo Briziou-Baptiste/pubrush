@@ -13,6 +13,7 @@ const API = 'http://localhost:18671';
 const WEB = 'http://localhost:18672';
 const workspace = mkdtempSync(join(tmpdir(), 'pubrush-admissions-'));
 const children = [];
+let phase = "démarrage isolé";
 const log = openSync(join(workspace, 'services.log'), 'a');
 
 function launch(binary, args, folder, extra = {}) {
@@ -133,6 +134,7 @@ async function main() {
   }
   const guestContext = await context();
   try {
+    phase = "compatibilité des routes historiques";
     const organizer = await account('OrgaInvite');
     const delegate = await account('DelegueInvite');
     const manual = await barathon(organizer.token, 'manual_approval', 'Tournée sur approbation');
@@ -143,6 +145,7 @@ async function main() {
       token: organizer.token, data: { participant_user_ids: [delegate.id] },
     });
 
+    phase = "délégation organisateur";
     const adminContext = await context();
     await adminContext.addInitScript(token => localStorage.setItem('pubrush_token', token), organizer.token);
     const admin = await adminContext.newPage();
@@ -152,6 +155,7 @@ async function main() {
     await admin.getByRole('button', { name: 'Nommer co-hôte' }).click();
     await admin.getByRole('button', { name: 'Rétrograder' }).waitFor();
 
+    phase = "création du cookie invité et perte de la réponse";
     const guest = await guestContext.newPage();
     const urls = [];
     const sockets = [];
@@ -178,19 +182,31 @@ async function main() {
     await guest.goto(roomUrl);
     await guest.getByLabel('Ton prénom ou pseudo').fill('Invité reprise');
     loseResponse = true;
+    const prepareResponse = guest.waitForResponse(response => {
+      const request = response.request();
+      return response.url() === WEB + '/join/api/admission' && request.postDataJSON()?.action === 'prepare';
+    });
     await guest.getByRole('button', { name: 'Demander à rejoindre' }).click();
+    const prepared = await prepareResponse;
+    assert.equal(prepared.status(), 200, 'Le navigateur doit recevoir la préparation.');
+    const attributes = await prepared.headerValue('set-cookie');
+    assert(attributes && /HttpOnly/i.test(attributes) && /; Secure/i.test(attributes) && /SameSite=Strict/i.test(attributes),
+      'La préparation doit envoyer un cookie HttpOnly, Secure et SameSite Strict.');
     await guest.getByRole('alert').waitFor();
     const cookie = (await guestContext.cookies()).find(value => value.name.startsWith('pubrush_admission_'));
-    assert(cookie?.httpOnly && cookie.secure && cookie.sameSite === 'Strict');
+    assert(cookie?.httpOnly, 'Le navigateur doit garder la preuve dans un cookie HttpOnly.');
     const proof = JSON.parse(Buffer.from(decodeURIComponent(cookie.value), 'base64url').toString('utf8')).key;
+    phase = "rechargement de la demande et confinement";
     await guest.reload();
     await guest.getByRole('heading', { name: 'Demande en attente' }).waitFor();
     await admin.getByText('Demandes en attente (1)').waitFor();
     assert.equal(await guest.evaluate(() => globalThis.admissionGpsStarts), 0);
     assert.equal(await guest.evaluate(() => localStorage.length), 0);
-    assert(!urls.some(url => /\/barathons\/\d+/.test(url)) && !sockets.some(url => url.includes('/ws/barathons/')));
-    assert(![...urls, ...sockets].some(url => url.includes(proof)));
+    assert(!urls.some(url => /\/barathons\/\d+/.test(url)) && !sockets.some(url => url.includes('/ws/barathons/')),
+      'La page en attente ne doit ni charger de détails privés ni ouvrir le salon.');
+    assert(![...urls, ...sockets].some(url => url.includes(proof)), "La preuve ne doit apparaître dans aucune URL.");
 
+    phase = "approbation par co-hôte et reprise de session";
     const delegateContext = await context();
     await delegateContext.addInitScript(token => localStorage.setItem('pubrush_token', token), delegate.token);
     const cohost = await delegateContext.newPage();
@@ -201,6 +217,7 @@ async function main() {
     await guest.getByRole('heading', { name: manual.name, exact: true }).waitFor();
     assert.equal(await guest.evaluate(() => localStorage.length), 0);
 
+    phase = 'révocation, rétrogradation et rotation';
     const row = admin.getByRole('listitem').filter({ hasText: 'Invité reprise' });
     await row.getByRole('button', { name: 'Retirer l’accès' }).click();
     await guest.getByText(/retiré de ce barathon|session est expirée|session a expiré|accès.*retiré/i).first().waitFor();
@@ -213,6 +230,7 @@ async function main() {
     assert.equal((await request(`/barathons/by-code/${manual.join_code}`)).status, 404);
     await Promise.all([guestContext.close(), delegateContext.close(), adminContext.close()]);
 
+    phase = 'mesure de quatre demandes et annulation';
     const measured = await barathon(organizer.token, 'manual_approval', 'Mesure salle d’attente');
     const rss = child => Number(execFileSync('ps', ['-o', 'rss=', '-p', String(child.pid)], { encoding: 'utf8' }).trim());
     const before = [rss(api), rss(web)];
@@ -236,7 +254,7 @@ async function main() {
     views.forEach((value, i) => {
       assert.equal(value.rest.length, baseline[i]);
       assert.equal(value.rooms.length, 1);
-      assert(value.rooms[0].includes('/ws/admissions/'));
+      assert(value.rooms[0].includes('/ws/admissions/'), 'La mesure ne doit compter que les sockets d’attente.');
     });
     const after = [rss(api), rss(web)];
     await views[0].page.getByRole('button', { name: 'Annuler ma demande' }).click();
@@ -250,6 +268,7 @@ async function main() {
 
 main().catch(failure => {
   // Avoid printing Playwright request details, which may contain a session token or short ticket.
-  console.error(failure.name, failure.message.split('\n')[0]);
+  const location = failure.stack?.split('\n').find(line => line.includes('qualify-admissions.cjs:'));
+  console.error(phase, failure.name, failure.message.split('\n')[0], location?.trim() ?? '');
   process.exitCode = 1;
 }).finally(stop);

@@ -8,14 +8,14 @@ const { React, createRoot, document, flush, button: findButton } = require('./he
 
 const filename = path.resolve(__dirname, '../src/app/join/[code].tsx');
 
-function load(mocks) {
-  const moduleUnderTest = new Module(filename, module);
+function load(mocks, file = filename) {
+  const moduleUnderTest = new Module(file, module);
   moduleUnderTest.paths = module.paths;
   moduleUnderTest.require = name => Object.hasOwn(mocks, name) ? mocks[name] : require(name);
-  moduleUnderTest._compile(ts.transpileModule(fs.readFileSync(filename, 'utf8'), {
+  moduleUnderTest._compile(ts.transpileModule(fs.readFileSync(file, 'utf8'), {
     compilerOptions: { module: ts.ModuleKind.CommonJS, jsx: ts.JsxEmit.ReactJSX, esModuleInterop: true },
-  }).outputText, filename);
-  return moduleUnderTest.exports.default;
+  }).outputText, file);
+  return moduleUnderTest.exports;
 }
 
 test('registered admission retries the stored key and discards an approval after a different code is opened', async () => {
@@ -74,7 +74,7 @@ test('registered admission retries the stored key and discards an approval after
         throw Error('Unexpected request');
       },
     },
-  });
+  }).default;
   const node = document.createElement('div');
   document.body.appendChild(node);
   const root = createRoot(node);
@@ -106,4 +106,36 @@ test('registered admission retries the stored key and discards an approval after
     await flush(() => root.unmount());
     document.body.removeChild(node);
   }
+});
+
+
+test('revocation removes the cached barathon even if a save was already in flight', async () => {
+  let finishWrite;
+  let cached = null;
+  const waiting = new Promise(resolve => { finishWrite = resolve; });
+  let first = true;
+  const file = path.resolve(__dirname, '../src/features/active_barathon/services/offlineSync.service.ts');
+  const storage = load({
+    'expo-secure-store': {
+      async setItemAsync(_, value) {
+        if (first) {
+          first = false;
+          await waiting;
+        }
+        cached = value;
+      },
+      getItemAsync: async () => cached,
+      deleteItemAsync: async () => { cached = null; },
+    },
+    './activeBarathon.service': {},
+  }, file);
+  const oldWrite = storage.saveCachedBarathon({ id: 33 });
+  const revoked = storage.clearCachedBarathon(33);
+  finishWrite();
+  await Promise.all([oldWrite, revoked]);
+  assert.equal(await storage.getCachedBarathon(), null);
+
+  await storage.saveCachedBarathon({ id: 34 });
+  await storage.clearCachedBarathon(33);
+  assert.equal((await storage.getCachedBarathon()).id, 34);
 });

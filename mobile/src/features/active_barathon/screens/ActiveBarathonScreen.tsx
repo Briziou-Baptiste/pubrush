@@ -38,6 +38,7 @@ import { connectBarathonSocket, disconnectBarathonSocket, sendBarathonLocation, 
 import {
   saveCachedBarathon,
   getCachedBarathon,
+  clearCachedBarathon,
   queueOfflineAction,
   flushOfflineActionsQueue,
   getOfflineActionsQueue,
@@ -132,7 +133,7 @@ export default function ActiveBarathonScreen() {
     sessionEnded.current = false;
     setTimerSample(null);
     setDurationEditor(null);
-    void loadBarathon(() => !cancelled);
+    void loadBarathon(() => !cancelled && !sessionEnded.current);
     return () => {
       cancelled = true;
       reconciliationSequence.current += 1;
@@ -230,6 +231,8 @@ export default function ActiveBarathonScreen() {
     sessionEnded.current = true;
     reconciliationSequence.current += 1;
     reconciliationAbort.current?.abort();
+    const revokedId = currentBarathonId.current ?? Number(params.barathonId);
+    if (Number.isInteger(revokedId)) void clearCachedBarathon(revokedId);
     stopTrackingRef.current();
     disconnectBarathonSocket();
     setBarathonWsConnected(false);
@@ -239,7 +242,7 @@ export default function ActiveBarathonScreen() {
     setParticipantsModalVisible(false);
     Alert.alert('Accès interrompu', message);
     router.replace('/home');
-  }, []);
+  }, [params.barathonId]);
 
   const reconcileBarathon = useCallback(async () => {
     const id = barathon?.id;
@@ -281,6 +284,8 @@ export default function ActiveBarathonScreen() {
       setBarathon(data);
       applyTimerSample(data, sent);
     } catch (error) {
+      if (controller.signal.aborted || sessionEnded.current ||
+          seq !== reconciliationSequence.current || currentBarathonId.current !== id) return;
       const status = (error as { status?: number } | null)?.status;
       if (status === 403 || status === 404) {
         handleRevokedAccess(

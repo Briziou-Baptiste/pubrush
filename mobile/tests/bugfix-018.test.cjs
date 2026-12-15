@@ -188,7 +188,7 @@ async function active({ failCompletion=false,invitationState='started' }={}) {
     },
     '../hooks/useActiveBarathonTracking':{ useActiveBarathonTracking:() => ({ state:{ activeStopIndex:0,phase:'en_route' },activeStop:data.stops[0],stopTracking:async () => calls.push('trackingStopped') }) },
     '../components/ActiveBarathonHeader':'Header','../components/ActiveBarathonBottomPanel':'Panel','../components/ActiveBarathonMap':'Map','../components/BarathonRolesModal':'Roles','../components/ActiveParticipantsModal':'Participants','../components/ReplaceOrAddStopModal':'Modify','../components/InviteFriendsModal':'Invite','../components/PhotoMysteryModal':'PhotoMystery',
-    '../../../lib/api':{},'../../../lib/authStorage':{ getAccessToken:async () => null },'../services/webSocket.service':{ subscribeUserSocket: () => () => {} },'../services/offlineSync.service':{ saveCachedBarathon:async () => {},getOfflineActionsQueue:async () => [] },'../services/photoMysteryService':{ fetchPhotoMysteryState: async () => ({ enabled: false, items: [] }) },
+    '../../../lib/api':{},'../../../lib/authStorage':{ getAccessToken:async () => null },'../services/webSocket.service':{ subscribeUserSocket: () => () => {} },'../services/offlineSync.service':{ clearCachedBarathon: async () => {}, saveCachedBarathon:async () => {},getOfflineActionsQueue:async () => [] },'../services/photoMysteryService':{ fetchPhotoMysteryState: async () => ({ enabled: false, items: [] }) },
     '../../create_barathon/components/RoutingAttribution':'Attribution','../../create_barathon/services/mapLayout.service':{ getMapControlsLayout:() => ({}) },
   }).default;
   h.render(Screen);

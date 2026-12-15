@@ -30,38 +30,47 @@ export type OfflineAction =
       timestamp: number;
     };
 
-/**
- * Stores the active barathon in local storage for offline resilience (Mode Sous-sol).
- */
+// Keep a revocation ordered after any cache write already in flight.
+let cachedBarathonWrite: Promise<void> = Promise.resolve();
+
+function updateCachedBarathon(write: () => Promise<void>): Promise<void> {
+  const operation = cachedBarathonWrite.then(write);
+  cachedBarathonWrite = operation.catch(() => {});
+  return operation;
+}
+
+/** Stores the active barathon for Mode Sous-sol. */
 export async function saveCachedBarathon(barathon: ActiveBarathonData): Promise<void> {
   try {
     const json = JSON.stringify(barathon);
-    await SecureStore.setItemAsync(CACHED_BARATHON_KEY, json);
+    await updateCachedBarathon(() => SecureStore.setItemAsync(CACHED_BARATHON_KEY, json));
   } catch (error) {
     console.warn('[OfflineSync] Failed to cache barathon locally:', error);
   }
 }
 
-/**
- * Retrieves the cached barathon from local storage when offline or network fails.
- */
+/** Retrieves an admitted barathon cached before a network failure. */
 export async function getCachedBarathon(): Promise<ActiveBarathonData | null> {
   try {
+    await cachedBarathonWrite;
     const json = await SecureStore.getItemAsync(CACHED_BARATHON_KEY);
-    if (!json) return null;
-    return JSON.parse(json) as ActiveBarathonData;
+    return json ? JSON.parse(json) as ActiveBarathonData : null;
   } catch (error) {
-    console.warn('[OfflineSync] Failed to retrieve cached barathon:', error);
+    console.warn('[OfflineSync] Failed to retrieve cached barathon locally:', error);
     return null;
   }
 }
 
-/**
- * Clears cached barathon on finish or stop.
- */
-export async function clearCachedBarathon(): Promise<void> {
+/** Clears the offline copy on finish, stop or confirmed revocation. */
+export async function clearCachedBarathon(barathonId?: number): Promise<void> {
   try {
-    await SecureStore.deleteItemAsync(CACHED_BARATHON_KEY);
+    await updateCachedBarathon(async () => {
+      if (barathonId !== undefined) {
+        const json = await SecureStore.getItemAsync(CACHED_BARATHON_KEY);
+        if (!json || JSON.parse(json).id !== barathonId) return;
+      }
+      await SecureStore.deleteItemAsync(CACHED_BARATHON_KEY);
+    });
   } catch (error) {
     console.warn('[OfflineSync] Failed to clear cached barathon:', error);
   }

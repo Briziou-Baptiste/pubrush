@@ -549,7 +549,7 @@ test('ActiveBarathonScreen handles timer expiration (00:00) without closing and 
       disconnectBarathonSocket: () => socketDisconnects.push(true),
       sendBarathonLocation: () => false,
     },
-    '../services/offlineSync.service': {
+    '../services/offlineSync.service': { clearCachedBarathon: async () => {},
       getOfflineActionsQueue: async () => [],
       saveCachedBarathon: async () => {},
       flushOfflineActionsQueue: async () => {},

@@ -135,6 +135,12 @@ jobs:
           test -f expo-env.d.ts || printf '/// <reference types="expo/types" />\n' > expo-env.d.ts
           npx tsc --noEmit
 
+      - name: Exécuter les tests mobile
+        if: github.event_name == 'pull_request'
+        run: |
+          cd mobile
+          node --test --test-timeout=20000 tests/*.test.cjs
+
   # --- PHASE 3 : VALIDATION TYPESCRIPT WEB ---
   run-web-typecheck:
     name: Web TypeScript Check
@@ -179,6 +185,7 @@ jobs:
           npm install --prefix "$admissions_test_dir" --no-audit --no-fund --ignore-scripts playwright@1.66.0
           export PLAYWRIGHT_BROWSERS_PATH="$admissions_test_dir/browsers"
           "$admissions_test_dir/node_modules/.bin/playwright" install --with-deps chromium
+          node --test web/tests/invite-admission.test.cjs
           npm run build --prefix web
           PUBRUSH_PLAYWRIGHT_MODULE="$admissions_test_dir/node_modules/playwright" PUBRUSH_TEST_PYTHON=python node web/tests/qualify-admissions.cjs
 
