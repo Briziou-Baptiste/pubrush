@@ -37,7 +37,7 @@ from app.api.routes.partner_events import router as partner_events_router
 from app.api.routes.photo_mystery import router as photo_mystery_router
 from app.core.lifespan import lifespan
 from app.core.rate_limiter import InMemoryRateLimiter
-from app.api.deps.auth import auth_limiter, get_current_user
+from app.api.deps.auth import auth_limiter, get_account_management_user, get_current_user
 from app.api.deps.barathons import get_barathon_with_access
 from app.db import get_db
 from app.models import Role, User, PasswordResetToken, BarathonParticipantRole, Barathon, BarathonJoinRequest, BarathonParticipant, BarathonStop, PartnerEvent, MapFilter, EventTicket, PartnerEventUser, PartnerEventSpot, AppUsageLog
@@ -410,14 +410,8 @@ def get_my_role_in_barathon(
 def change_password(
     payload: PasswordChangeRequest,
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(get_account_management_user),
 ):
-    if current_user.is_guest:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Une session invité ne peut pas modifier un mot de passe.",
-        )
-
     if not verify_password(payload.old_password, current_user.password_hash):
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -442,14 +436,8 @@ def change_password(
 def update_profile(
     payload: UserUpdatePayload,
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(get_account_management_user),
 ):
-    if current_user.is_guest:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Une session invité ne peut pas modifier un profil.",
-        )
-
     if payload.username.lower() != current_user.username.lower():
         # Check uniqueness of username case-insensitively
         existing_user = db.scalar(
@@ -583,14 +571,8 @@ async def notify_deleted_user_admissions(db: Session, deleted_barathons: dict, c
 async def delete_my_account(
     request: Request, response: Response,
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(get_account_management_user),
 ):
-    if current_user.is_guest:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Une session invité ne peut pas supprimer un compte.",
-        )
-
     target_user_id = current_user.id
     affected_barathon_ids = {
         b_id

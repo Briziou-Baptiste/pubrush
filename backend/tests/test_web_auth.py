@@ -1,12 +1,13 @@
+import os
 from datetime import timedelta
 
 import pytest
-from sqlalchemy import select, update
+from sqlalchemy import select, text, update
 from starlette.websockets import WebSocketDisconnect
 
 from app.core.lifespan import revalidate_web_sessions
 from app.core.logging_filter import SensitiveDataFilter
-from app.models import PasswordResetToken, WebSession, WsTicket, utc_now
+from app.models import BarathonJoinRequest, PasswordResetToken, User, WebSession, WsTicket, utc_now
 from app.services import web_auth
 from test_invite_control import decision_path, key_headers, manual, submit_guest
 
@@ -204,7 +205,7 @@ def test_guest_web_session_follows_invite_ownership_and_revocation(client, manua
         assert waiting.receive_json()["type"] == "ADMISSION_STATUS_CHANGED"
     assert client.post(HOST + path + "/web-session", headers=keys).status_code == 403
     assert client.post(HOST + path + "/web-session", headers={**key_headers(), **ORIGIN}).status_code == 404
-    assert "access_token" in client.post(path + "/session", headers=keys).json()
+    mobile_bearer = client.post(path + "/session", headers=keys).json()["access_token"]
 
     login = client.post(HOST + path + "/web-session", headers={**keys, **ORIGIN})
     assert login.status_code == 200 and login.json()["user"]["is_guest"]
@@ -212,12 +213,21 @@ def test_guest_web_session_follows_invite_ownership_and_revocation(client, manua
     assert resumed.json() == login.json() and "set-cookie" not in resumed.headers
     guest_id = login.json()["user"]["id"]
     headers = csrf(login)
+    spoof_mobile_headers = {
+        **headers,
+        "User-Agent": "PubRush-Mobile/1.0",
+        "X-Auth-Mode": "bearer",
+        "X-Client-Platform": "ios",
+    }
     assert client.get(HOST + f"/barathons/{manual.id}").status_code == 200
-    assert client.delete(HOST + "/me", headers=headers).status_code == 403
-    assert client.put(HOST + "/me", headers=headers, json={"username": "NotAllowed"}).status_code == 403
-    assert client.post(HOST + "/change-password", headers=headers, json={
+    assert client.delete(HOST + "/me", headers=spoof_mobile_headers).status_code == 403
+    assert client.put(HOST + "/me", headers=spoof_mobile_headers, json={"username": "NotAllowed"}).status_code == 403
+    assert client.post(HOST + "/change-password", headers=spoof_mobile_headers, json={
         "old_password": "password123", "new_password": "updated-password123",
     }).status_code == 403
+    assert client.delete(
+        HOST + "/me", headers={**headers, "Authorization": f"Bearer {mobile_bearer}"},
+    ).status_code == 401
     assert client.get(HOST + "/auth/session").status_code == 200
     assert client.post(HOST + "/auth/ws-ticket", headers=headers, json={"scope": "barathon", "barathon_id": 999}).status_code == 403
     with connect(client, f"/ws/barathons/{manual.id}", issue(client, headers, manual.id)) as current:
@@ -227,6 +237,67 @@ def test_guest_web_session_follows_invite_ownership_and_revocation(client, manua
         assert closed.value.code == 1008
     assert client.get(HOST + "/me").status_code == 401
     assert client.post(HOST + path + "/web-session", headers={**keys, **ORIGIN}).status_code == 409
+
+
+def test_mobile_bearer_guest_profile_and_deletion_preserved(client, db_session, manual, user_auth_headers):
+    # Approved admission recovered via legacy mobile Bearer JWT keeps PUT /me and DELETE /me,
+    # even if a web_session row also exists (cascaded cleanly on account deletion).
+    keys = key_headers()
+    pending = submit_guest(client, manual, keys, name="MobileGuest").json()
+    path = f"/barathons/admissions/{pending['id']}"
+    assert client.post(decision_path(manual, pending["id"]), headers=user_auth_headers, json={"decision": "approve"}).status_code == 200
+    mobile_bearer = client.post(path + "/session", headers=keys).json()["access_token"]
+    web_login = client.post(HOST + path + "/web-session", headers={**keys, **ORIGIN})
+    assert web_login.status_code == 200
+    guest_id = web_login.json()["user"]["id"]
+    issue(client, csrf(web_login))
+    web_secret = client.cookies.pop(web_auth.COOKIE_NAME)
+
+    bearer_headers = {"Authorization": f"Bearer {mobile_bearer}"}
+    updated = client.put("/me", headers=bearer_headers, json={"username": "MobileGuestRenamed"})
+    assert updated.status_code == 200 and updated.json()["username"] == "MobileGuestRenamed"
+    deleted = client.delete("/me", headers=bearer_headers)
+    assert deleted.status_code == 200
+    assert db_session.get(User, guest_id) is None
+    assert db_session.scalar(select(WebSession.digest)) is None
+    assert db_session.scalar(select(WsTicket.digest)) is None
+    assert client.get(HOST + "/auth/session", headers={"Cookie": f"{web_auth.COOKIE_NAME}={web_secret}"}).status_code == 401
+
+    # Historical open_code mobile guest via /barathons/join-guest keeps PUT /me and DELETE /me.
+    manual.invitation_mode = "open_code"
+    db_session.commit()
+    open_guest = client.post("/barathons/join-guest", json={"join_code": manual.join_code, "username": "LegacyOpenGuest"})
+    assert open_guest.status_code == 201
+    open_headers = {"Authorization": f"Bearer {open_guest.json()['access_token']}"}
+    assert client.put("/me", headers=open_headers, json={"username": "LegacyOpenRenamed"}).status_code == 200
+    assert client.delete("/me", headers=open_headers).status_code == 200
+
+
+def test_postgres_engine_revision_and_fk_cascades(db_session):
+    if not os.getenv("WEB_AUTH_PG_TEST_URL"):
+        pytest.skip("Set WEB_AUTH_PG_TEST_URL to verify PostgreSQL engine, Alembic revision, and FK cascades.")
+    assert db_session.get_bind().dialect.name == "postgresql"
+    version_num = int(db_session.execute(text("SELECT current_setting('server_version_num')::int")).scalar_one())
+    assert version_num >= 150000
+    if os.getenv("WEB_AUTH_REQUIRE_PG15") == "1":
+        assert 150000 <= version_num < 160000
+    assert db_session.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "d7b31825ec42"
+    fk_rows = db_session.execute(text(
+        "SELECT rel.relname, ref.relname, c.confdeltype "
+        "FROM pg_constraint c "
+        "JOIN pg_class rel ON rel.oid = c.conrelid "
+        "JOIN pg_class ref ON ref.oid = c.confrelid "
+        "WHERE c.contype = 'f' "
+        "AND rel.relnamespace = current_schema()::regnamespace "
+        "AND rel.relname IN ('web_sessions', 'ws_tickets') "
+        "ORDER BY 1, 2"
+    )).all()
+    assert {(str(r[0]), str(r[1]), str(r[2])) for r in fk_rows} == {
+        ("web_sessions", "barathon_participants", "c"),
+        ("web_sessions", "users", "c"),
+        ("ws_tickets", "barathon_join_requests", "c"),
+        ("ws_tickets", "web_sessions", "c"),
+    }
 
 
 def test_logging_redacts_new_credentials():
