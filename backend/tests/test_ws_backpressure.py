@@ -98,7 +98,7 @@ def test_no_command_after_failed_close_even_if_receive_returns_ping(monkeypatch,
     async def scenario():
         m, ws = WSManager(), Socket()
         monkeypatch.setattr(routes, "ws_manager", m)
-        monkeypatch.setattr(routes, "authenticate_websocket", AsyncMock(return_value=SimpleNamespace(id=1)))
+        monkeypatch.setattr(routes, "authenticate_websocket", AsyncMock(return_value=(SimpleNamespace(id=1), None)))
         monkeypatch.setattr(routes, "get_barathon_participant_info", AsyncMock(return_value=("started", True)))
         reading = asyncio.Event()
 
@@ -125,7 +125,7 @@ def test_revocation_during_location_check_does_not_restore_marker(monkeypatch):
     async def scenario():
         m, ws = WSManager(), Socket()
         monkeypatch.setattr(routes, "ws_manager", m)
-        monkeypatch.setattr(routes, "authenticate_websocket", AsyncMock(return_value=SimpleNamespace(id=1)))
+        monkeypatch.setattr(routes, "authenticate_websocket", AsyncMock(return_value=(SimpleNamespace(id=1), None)))
 
         async def check(**kwargs):
             if m.active(ws):

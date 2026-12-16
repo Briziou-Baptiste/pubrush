@@ -41,10 +41,13 @@ class SensitiveDataFilter(logging.Filter):
         ),
         (re.compile(r"(/(?:barathons/by-code|join)/)[A-Za-z0-9_-]+", re.IGNORECASE), r"\1[REDACTED]"),
         (re.compile(r"(\bX-Admission-Key\s*:\s*)[A-Za-z0-9_-]+", re.IGNORECASE), r"\1[REDACTED]"),
+        (re.compile(r"(\b__Host-pubrush_session=)[A-Za-z0-9_-]+", re.IGNORECASE), r"\1[REDACTED]"),
+        (re.compile(r"(\bX-CSRF-Token\s*:\s*)[a-f0-9]+", re.IGNORECASE), r"\1[REDACTED]"),
+        (re.compile(r"(\bpubrush\.v1,\s*ticket\.)[A-Za-z0-9_-]+"), r"\1[REDACTED]"),
         # JSON fields: "code": "...", "token": "...", "upload_token": "...", "access_token": "..."
         (
             re.compile(
-                r'("(?:code|join_code|ticket|upload_token|token|access_token)"\s*:\s*)"[^"]+"',
+                r'("(?:code|join_code|ticket|upload_token|token|access_token|csrf_token)"\s*:\s*)"[^"]+"',
                 re.IGNORECASE,
             ),
             r'\1"[REDACTED]"',

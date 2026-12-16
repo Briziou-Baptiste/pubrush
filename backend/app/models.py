@@ -546,3 +546,31 @@ from app.photo_models import (
 
 
 
+
+
+class WebSession(Base):
+    __tablename__ = "web_sessions"
+
+    digest: Mapped[str] = mapped_column(String(64), primary_key=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
+    participant_id: Mapped[Optional[int]] = mapped_column(
+        ForeignKey("barathon_participants.id", ondelete="CASCADE"), index=True,
+    )
+    expires_at: Mapped[datetime] = mapped_column(DateTime, index=True)
+
+
+class WsTicket(Base):
+    __tablename__ = "ws_tickets"
+    __table_args__ = (
+        CheckConstraint("(session_digest IS NULL) <> (admission_id IS NULL)", name="ck_ws_tickets_owner"),
+    )
+
+    digest: Mapped[str] = mapped_column(String(64), primary_key=True)
+    target: Mapped[str] = mapped_column(String(48))
+    session_digest: Mapped[Optional[str]] = mapped_column(
+        ForeignKey("web_sessions.digest", ondelete="CASCADE"), index=True,
+    )
+    admission_id: Mapped[Optional[str]] = mapped_column(
+        ForeignKey("barathon_join_requests.id", ondelete="CASCADE"), index=True,
+    )
+    expires_at: Mapped[datetime] = mapped_column(DateTime, index=True)

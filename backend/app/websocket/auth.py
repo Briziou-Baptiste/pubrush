@@ -1,47 +1,48 @@
-import logging
-from fastapi import WebSocket, status
-from sqlalchemy.orm import Session
 from typing import Optional
+
+from fastapi import HTTPException, WebSocket
+
+from app.api.deps.auth import resolve_authenticated_user
 from app.db import SessionLocal
-from app.models import User
-from app.security import decode_access_token
-
-logger = logging.getLogger(__name__)
+from app.models import User, WebSession
+from app.services import web_auth
 
 
-async def authenticate_websocket(websocket: WebSocket) -> Optional[User]:
-    token = websocket.query_params.get("token")
+async def authenticate_websocket(websocket: WebSocket, target: str) -> tuple[Optional[User], Optional[WebSession]]:
+    origins = websocket.headers.getlist("origin")
+    protocols = websocket.scope.get("subprotocols", [])
+    session_secret = websocket.cookies.get(web_auth.COOKIE_NAME)
+    with SessionLocal() as db:
+        if session_secret is not None or protocols:
+            if (
+                origins != [websocket.app.state.web_origin]
+                or "token" in websocket.query_params
+                or len(protocols) != 2
+                or protocols[0] != web_auth.WS_PROTOCOL
+                or not protocols[1].startswith(web_auth.WS_TICKET_PREFIX)
+            ):
+                return None, None
+            session = web_auth.find_session(db, session_secret)
+            if session is None:
+                return None, None
+            user = db.get(User, session.user_id)
+            ticket = protocols[1][len(web_auth.WS_TICKET_PREFIX):]
+            if user is None:
+                return None, None
+            db.expunge(session)
+            db.expunge(user)
+            if not web_auth.consume_ticket(db, ticket, target, session_digest=session.digest):
+                return None, None
+            return user, session
 
-    if not token:
-        logger.debug("[WS][AUTH] WebSocket connection rejected: missing token")
-        await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
-        return None
-
-    payload = decode_access_token(token)
-
-    if not payload:
-        logger.debug("[WS][AUTH] WebSocket connection rejected: invalid or expired token")
-        await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
-        return None
-
-    try:
-        user_id = int(payload.get("sub"))
-    except (TypeError, ValueError):
-        logger.debug("[WS][AUTH] WebSocket connection rejected: token missing sub claim")
-        await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
-        return None
-
-    db: Session = SessionLocal()
-    try:
-        user = db.get(User, user_id)
-
-        if not user:
-            logger.debug("[WS][AUTH] WebSocket connection rejected: user %s not found", user_id)
-            await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
-            return None
-
-        logger.debug("[WS][AUTH] WebSocket authenticated successfully for user_id=%s", user.id)
-        return user
-    finally:
-        db.close()
-
+        # React Native can send the origin derived from the native endpoint itself.
+        # Browsers on pubrush.com use the cookie + ticket path above.
+        if origins and origins != [websocket.app.state.native_ws_origin]:
+            return None, None
+        tokens = websocket.query_params.getlist("token")
+        if len(tokens) != 1 or len(tokens[0]) > 4096:
+            return None, None
+        try:
+            return resolve_authenticated_user(db, tokens[0]), None
+        except HTTPException:
+            return None, None

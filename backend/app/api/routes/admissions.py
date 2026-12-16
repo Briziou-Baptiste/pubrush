@@ -1,6 +1,6 @@
 """REST contract for pending and approved barathon admissions."""
 
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from typing import Literal, Optional
 from uuid import uuid4
 
@@ -10,30 +10,19 @@ from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from app.api.deps.auth import get_current_user, resolve_authenticated_user
+from app.api.deps.auth import get_current_user, get_optional_user
 from app.db import get_db
 from app.models import BarathonJoinRequest, BarathonParticipant, User, utc_now
-from app.schemas import InvitationMode, TokenResponse
-from app.security import create_access_token
-from app.services import admission_service as admissions
+from app.schemas import InvitationMode, TokenResponse, WebSessionResponse
+from app.services import admission_service as admissions, web_auth
 from app.services.websocket_service import websocket_service
+from app.websocket.registry import ws_manager
 
 router = APIRouter(prefix="/barathons", tags=["barathon admissions"])
 
 
 def no_store(response: Response) -> None:
     response.headers.update(admissions.NO_STORE)
-
-
-def optional_user(
-    authorization: Optional[str] = Header(default=None), db: Session = Depends(get_db),
-) -> Optional[User]:
-    if authorization is None:
-        return None
-    scheme, _, token = authorization.partition(" ")
-    if scheme.lower() != "bearer" or not token:
-        raise admissions.error(401, "Session invalide.")
-    return resolve_authenticated_user(db, token)
 
 
 class InvitationLookup(BaseModel):
@@ -108,7 +97,7 @@ async def lookup_invitation(payload: InvitationLookup, request: Request, db: Ses
 async def submit_admission(
     payload: AdmissionSubmit, request: Request, response: Response,
     key: Optional[str] = Header(default=None, alias="X-Admission-Key"),
-    user: Optional[User] = Depends(optional_user), db: Session = Depends(get_db),
+    user: Optional[User] = Depends(get_optional_user), db: Session = Depends(get_db),
 ):
     await admissions.admission_submit_limit(request)
     digest = admissions.key_digest(key)
@@ -184,7 +173,7 @@ async def submit_admission(
 @router.get("/admissions/{request_id}", response_model=AdmissionState, response_model_exclude_none=True, dependencies=[Depends(no_store)])
 def get_admission(
     request_id: str, key: Optional[str] = Header(default=None, alias="X-Admission-Key"),
-    user: Optional[User] = Depends(optional_user), db: Session = Depends(get_db),
+    user: Optional[User] = Depends(get_optional_user), db: Session = Depends(get_db),
 ):
     join_request = admissions.get_request(db, request_id)
     admissions.require_request_owner(join_request, user, key)
@@ -194,7 +183,7 @@ def get_admission(
 @router.post("/admissions/{request_id}/cancel", response_model=AdmissionState, response_model_exclude_none=True, dependencies=[Depends(no_store)])
 async def cancel_admission(
     request_id: str, key: Optional[str] = Header(default=None, alias="X-Admission-Key"),
-    user: Optional[User] = Depends(optional_user), db: Session = Depends(get_db),
+    user: Optional[User] = Depends(get_optional_user), db: Session = Depends(get_db),
 ):
     join_request = admissions.get_request(db, request_id)
     admissions.require_request_owner(join_request, user, key)
@@ -212,12 +201,7 @@ async def cancel_admission(
     return state_of(join_request)
 
 
-@router.post("/admissions/{request_id}/session", response_model=TokenResponse, dependencies=[Depends(no_store)])
-async def recover_guest_session(
-    request_id: str, request: Request, key: Optional[str] = Header(default=None, alias="X-Admission-Key"),
-    db: Session = Depends(get_db),
-):
-    await admissions.admission_resume_limit(request)
+def approved_guest(db: Session, request_id: str, key: Optional[str]) -> tuple[User, BarathonParticipant]:
     join_request = admissions.get_request(db, request_id)
     admissions.require_request_owner(join_request, None, key)
     admissions.lock_barathon(db, join_request.barathon_id)
@@ -230,7 +214,32 @@ async def recover_guest_session(
     guest = db.get(User, member.user_id)
     if guest is None or not guest.is_guest:
         raise admissions.error(409, "L’accès a été révoqué.", "ADMISSION_NOT_APPROVED")
+    return guest, member
+
+
+@router.post("/admissions/{request_id}/session", response_model=TokenResponse, dependencies=[Depends(no_store)])
+async def recover_guest_session(
+    request_id: str, request: Request, key: Optional[str] = Header(default=None, alias="X-Admission-Key"),
+    db: Session = Depends(get_db),
+):
+    await admissions.admission_resume_limit(request)
+    guest, _ = approved_guest(db, request_id, key)
     return TokenResponse(access_token=admissions.guest_token(guest))
+
+
+@router.post("/admissions/{request_id}/web-session", response_model=WebSessionResponse, dependencies=[Depends(no_store)])
+async def recover_guest_web_session(
+    request_id: str, request: Request, response: Response,
+    key: Optional[str] = Header(default=None, alias="X-Admission-Key"), db: Session = Depends(get_db),
+):
+    web_auth.require_origin(request)
+    await admissions.admission_resume_limit(request)
+    guest, member = approved_guest(db, request_id, key)
+    previous = request.cookies.get(web_auth.COOKIE_NAME)
+    result = web_auth.start_session(db, request, response, guest, participant_id=member.id)
+    if web_auth.valid_secret(previous):
+        ws_manager.invalidate_web_sessions({web_auth.digest(previous)})
+    return result
 
 
 @router.post("/admissions/{request_id}/ws-ticket", dependencies=[Depends(no_store)])
@@ -243,9 +252,7 @@ async def issue_admission_ticket(
     admissions.require_request_owner(join_request, None, key)
     if admissions.request_state(join_request) != "pending":
         raise admissions.error(409, "La demande a déjà été traitée.", "ADMISSION_DECIDED")
-    lifetime = timedelta(seconds=30)
-    ticket = create_access_token({"scope": "admission_ws", "request_id": request_id}, expires_delta=lifetime)
-    return {"ticket": ticket, "expires_in": int(lifetime.total_seconds())}
+    return web_auth.issue_ticket(db, "admission", admission_id=request_id)
 
 
 @router.get("/{barathon_id}/admissions", response_model=list[QueueEntry], dependencies=[Depends(no_store)])

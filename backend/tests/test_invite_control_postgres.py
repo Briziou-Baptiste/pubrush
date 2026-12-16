@@ -21,8 +21,8 @@ from app.api.routes.admissions import (
     AdmissionSubmit, Decision, DelegationUpdate, InvitationUpdate, cancel_admission, decide_admission,
     submit_admission, update_delegation, update_invitation,
 )
-from app.models import Barathon, BarathonJoinRequest, BarathonParticipant, User, utc_now
-from app.services import admission_service as admissions
+from app.models import Barathon, BarathonJoinRequest, BarathonParticipant, User, WebSession, WsTicket, utc_now
+from app.services import admission_service as admissions, web_auth
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -61,7 +61,8 @@ def postgres_invites(monkeypatch):
     schema = "invite_" + uuid4().hex
     control = create_engine(url, connect_args={"connect_timeout": 5})
     with control.begin() as conn:
-        assert conn.execute(text("SHOW server_version_num")).scalar_one().startswith("15")
+        version = int(conn.execute(text("SHOW server_version_num")).scalar_one())
+        assert 150000 <= version < 160000 if service_target else version >= 150000
         assert conn.execute(text("SELECT current_database(), current_user")).one() == (
             "pubrush_invite_control_ci", "invite_control_ci",
         )
@@ -92,6 +93,7 @@ def postgres_invites(monkeypatch):
                 "INSERT INTO barathon_participants (barathon_id,user_id,role,joined_at) "
                 "VALUES (:bid,:owner,'creator',now())"
             ), {"bid": barathon_id, "owner": owner_id})
+        command.upgrade(cfg, "f2d18a7c9b31")
         command.upgrade(cfg, "head")
         yield engine, barathon_id
     finally:
@@ -113,7 +115,7 @@ def submit_on_db(db, code, key, username="Concurrent"):
 def test_postgres_migration_preserves_code_and_old_participant(postgres_invites):
     engine, old_id = postgres_invites
     with Session(engine) as db:
-        assert db.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "f2d18a7c9b31"
+        assert db.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "d7b31825ec42"
         old = db.get(Barathon, old_id)
         assert (old.invitation_mode, old.join_code, old.invitation_revision) == ("open_code", "RUSH-OLD", 0)
         assert [p.user.username for p in old.participants] == ["legacy"]
@@ -265,3 +267,32 @@ def test_postgres_demotion_winning_lock_prevents_in_flight_co_host_approval(post
     with Session(engine) as db:
         assert db.get(BarathonJoinRequest, pending.id).status == "pending"
         assert db.scalar(select(func.count(User.id)).where(User.is_guest.is_(True))) == 0
+
+
+def test_postgres_web_ticket_concurrent_consumption_and_session_cascade(postgres_invites):
+    engine, old_id = postgres_invites
+    session_digest = web_auth.digest(secrets.token_urlsafe(32))
+    with Session(engine) as db:
+        owner = db.get(Barathon, old_id).created_by_user_id
+        db.add(WebSession(digest=session_digest, user_id=owner, expires_at=utc_now() + timedelta(hours=1)))
+        db.commit()
+        ticket = web_auth.issue_ticket(db, "me", session_digest=session_digest)["ticket"]
+        remaining_ticket = web_auth.issue_ticket(db, "me", session_digest=session_digest)["ticket"]
+
+    ready = Barrier(2, timeout=5)
+
+    def consume():
+        with Session(engine) as db:
+            ready.wait()
+            return web_auth.consume_ticket(db, ticket, "me", session_digest=session_digest)
+
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        futures = [workers.submit(consume) for _ in range(2)]
+        assert sorted(future.result(timeout=12) for future in futures) == [False, True]
+
+    with Session(engine) as db:
+        web_auth.revoke_user_sessions(db, owner)
+        db.commit()
+        assert db.get(WebSession, session_digest) is None
+        assert db.get(WsTicket, web_auth.digest(remaining_ticket)) is None
+        assert db.get(Barathon, old_id).join_code == "RUSH-OLD"

@@ -8,6 +8,8 @@ from starlette.websockets import WebSocketState, WebSocketDisconnect
 from typing import Optional, Union
 from fastapi import WebSocket
 
+from app.models import utc_now
+
 
 def location_clock_ms() -> float:
     # Linux CLOCK_BOOTTIME keeps counting through host suspend and ignores wall-clock steps.
@@ -31,6 +33,8 @@ class _Peer:
         self.sending = None
         self.sending_barathon_id = None
         self.close = None
+        self.session_digest = None
+        self.auth_deadline = None
 
 
 class WSManager:
@@ -140,19 +144,23 @@ class WSManager:
         self.barathon_locations.pop(barathon_id, None)
         self.barathon_location_timestamps.pop(barathon_id, None)
 
-    async def connect_user(self, user_id: Union[int, str], websocket: WebSocket):
-        await self._connect(websocket, user_id, None)
+    async def connect_user(self, user_id: Union[int, str], websocket: WebSocket, **auth):
+        await self._connect(websocket, user_id, None, **auth)
 
     async def connect_barathon(
         self, barathon_id: int, websocket_or_user_id: Union[WebSocket, int],
-        maybe_websocket: Optional[WebSocket] = None,
+        maybe_websocket: Optional[WebSocket] = None, **auth,
     ):
         if maybe_websocket is None:
-            await self._connect(websocket_or_user_id, None, barathon_id)
+            await self._connect(websocket_or_user_id, None, barathon_id, **auth)
         else:
-            await self._connect(maybe_websocket, int(websocket_or_user_id), barathon_id)
+            await self._connect(maybe_websocket, int(websocket_or_user_id), barathon_id, **auth)
 
-    async def _connect(self, ws, user_id, room):
+    async def _connect(self, ws, user_id, room, *, session_digest=None, expires_at=None, subprotocol=None):
+        lifetime = (expires_at - utc_now()).total_seconds() if expires_at is not None else None
+        if lifetime is not None and lifetime <= 0:
+            await ws.close(code=1008)
+            raise WebSocketDisconnect(code=1008)
         # Reserve before accept yields. Revocation also sees handshakes in progress.
         if ws in self._peers:
             raise RuntimeError("Socket already registered")
@@ -160,6 +168,11 @@ class WSManager:
             await ws.close(code=1013)
             raise WebSocketDisconnect(code=1013)
         peer = self._peers[ws] = _Peer(ws, user_id, room)
+        peer.session_digest = session_digest
+        if lifetime is not None:
+            peer.auth_deadline = asyncio.get_running_loop().call_later(
+                lifetime, self._invalidate, peer, 1008, "Authentication expired",
+            )
         if room is None:
             self.user_connections[user_id].add(ws)
         else:
@@ -169,7 +182,10 @@ class WSManager:
                 self.socket_barathon_user[ws] = (room, user_id)
         try:
             if getattr(ws, "application_state", None) != WebSocketState.CONNECTED:
-                await ws.accept()
+                if subprotocol is None:
+                    await ws.accept()
+                else:
+                    await ws.accept(subprotocol=subprotocol)
         except BaseException:
             self._invalidate(peer)
             self._peers.pop(ws, None)
@@ -209,6 +225,8 @@ class WSManager:
         if not peer.active:
             return
         peer.active = False
+        if peer.auth_deadline is not None:
+            peer.auth_deadline.cancel()
         ws, room, uid = peer.ws, peer.room, peer.user_id
         if room is None:
             self._discard(self.user_connections, uid, ws)
@@ -317,6 +335,15 @@ class WSManager:
         expires = asyncio.get_running_loop().time() + self.DEFAULT_SEND_TIMEOUT_SECONDS
         peer.pending.append((expires, message))
         peer.ready.set()
+
+    def active_web_sessions(self) -> set[str]:
+        return {peer.session_digest for peer in self._peers.values() if peer.active and peer.session_digest}
+
+    def invalidate_web_sessions(self, digests: set[str]):
+        if digests:
+            for peer in list(self._peers.values()):
+                if peer.session_digest in digests:
+                    self._invalidate(peer, 1008, "Web session revoked")
 
     def invalidate_barathon_user(
         self, barathon_id: int, user_id: int, code: int = 1008, reason: str = "Removed from barathon",
