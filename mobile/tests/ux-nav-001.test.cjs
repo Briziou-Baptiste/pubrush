@@ -13,6 +13,7 @@ function load(relative, mocks = {}) {
   const mod = new Module(file, module);
   mod.paths = module.paths;
   mod.require = name => {
+    if (name === '../../admissions/AdmissionControls') return { __esModule: true, default: () => null, AdmissionModePicker: () => null, AdmissionButton: () => null };
     if (Object.hasOwn(mocks, name)) return mocks[name];
     if (name.endsWith('.png')) return name;
     if (name.startsWith('.')) {

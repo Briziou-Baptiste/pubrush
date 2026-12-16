@@ -224,6 +224,7 @@ export async function fetchBarathon(barathonId: number, token: string, signal?: 
     },
   });
 
+  if (signal?.aborted) throw new Error('Lecture annulée.');
   return handleResponse<any>(response);
 }
 

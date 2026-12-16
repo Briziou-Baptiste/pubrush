@@ -4,12 +4,24 @@ from sqlalchemy.orm import Session, joinedload, selectinload
 from app.db import get_db
 from app.models import Barathon, BarathonParticipant, User
 from app.api.deps.auth import get_current_user
+from app.services.admission_service import lock_barathon
 
 def get_barathon_with_access(
     barathon_id: int,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user)
 ) -> Barathon:
+    return _load_barathon_with_access(barathon_id, db, current_user)
+
+
+def get_locked_barathon_with_access(
+    barathon_id: int, db: Session = Depends(get_db), current_user: User = Depends(get_current_user),
+) -> Barathon:
+    lock_barathon(db, barathon_id)
+    return _load_barathon_with_access(barathon_id, db, current_user)
+
+
+def _load_barathon_with_access(barathon_id: int, db: Session, current_user: User) -> Barathon:
     query = (
         select(Barathon)
         .options(
@@ -18,7 +30,7 @@ def get_barathon_with_access(
         )
         .where(Barathon.id == barathon_id)
     )
-    barathon = db.execute(query).unique().scalar_one_or_none()
+    barathon = db.execute(query.execution_options(populate_existing=True)).unique().scalar_one_or_none()
     
     if not barathon:
         raise HTTPException(status_code=404, detail="Barathon introuvable")

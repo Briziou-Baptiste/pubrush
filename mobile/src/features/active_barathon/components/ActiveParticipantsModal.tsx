@@ -1,4 +1,6 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
+import AdmissionControls from '../../admissions/AdmissionControls';
+import type { AdmissionBarathon } from '../../admissions/api';
 import {
   ActivityIndicator,
   Alert,
@@ -24,6 +26,7 @@ type Props = {
   createdByUserId?: number;
   currentUserId?: number;
   loading?: boolean;
+  onAdmissionsRefresh?: (updated: AdmissionBarathon) => void;
   onParticipantRemoved: (updated: ActiveBarathonData, removedUserId: number) => void;
 };
 
@@ -35,9 +38,17 @@ export default function ActiveParticipantsModal({
   createdByUserId,
   currentUserId,
   loading = false,
+  onAdmissionsRefresh,
   onParticipantRemoved,
 }: Props) {
   const [removingUserId, setRemovingUserId] = useState<number | null>(null);
+
+  const scope = useRef<object | null>(null);
+  useEffect(() => {
+    scope.current = visible ? {} : null;
+    setRemovingUserId(null);
+    return () => { scope.current = null; };
+  }, [visible, barathonId]);
 
   const isCreator =
     createdByUserId !== undefined &&
@@ -46,6 +57,7 @@ export default function ActiveParticipantsModal({
 
   function handleConfirmRemove(userId: number, username: string) {
     if (!isCreator || removingUserId !== null) return;
+    const generation = scope.current;
     Alert.alert(
       'Retirer le participant',
       `Es-tu sûr de vouloir retirer ${username} de ce barathon ? Il perdra immédiatement l’accès et sa position disparaîtra de la carte.`,
@@ -54,24 +66,27 @@ export default function ActiveParticipantsModal({
         {
           text: 'Retirer',
           style: 'destructive',
-          onPress: () => void performRemove(userId),
+          onPress: () => { if (generation && scope.current === generation) void performRemove(userId); },
         },
       ]
     );
   }
 
   async function performRemove(userId: number) {
+    const generation = scope.current;
+    if (!generation) return;
     try {
       setRemovingUserId(userId);
       const updated = await removeActiveBarathonParticipant(barathonId, userId);
-      onParticipantRemoved(updated, userId);
+      if (scope.current === generation) onParticipantRemoved(updated, userId);
     } catch (error) {
+      if (scope.current !== generation) return;
       Alert.alert(
         'Erreur',
         error instanceof Error ? error.message : "Impossible de retirer le participant."
       );
     } finally {
-      setRemovingUserId(null);
+      if (scope.current === generation) setRemovingUserId(null);
     }
   }
 
@@ -126,6 +141,8 @@ export default function ActiveParticipantsModal({
             </View>
           ) : (
             <ScrollView style={styles.list} showsVerticalScrollIndicator={false}>
+              {visible && currentUserId && <AdmissionControls key={barathonId} id={barathonId}
+                userId={currentUserId} onRefresh={onAdmissionsRefresh} />}
               {participants.map((participant) => {
                 const user = participant.user;
                 const isRowCreator =

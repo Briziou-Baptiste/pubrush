@@ -34,10 +34,11 @@ import { fetchPhotoMysteryState } from '../services/photoMysteryService';
 import { reconcilePhotoMysteryState } from '../utils/photoMysteryState';
 import { fetchMyRoleInBarathon, fetchBarathon, fetchBarathonRoles, AssignedBarathonRole, API_BASE_URL } from '../../../lib/api';
 import { getAccessToken, getCurrentUserId } from '../../../lib/authStorage';
-import { connectBarathonSocket, disconnectBarathonSocket, sendBarathonLocation, WSMessage } from '../services/webSocket.service';
+import { connectBarathonSocket, disconnectBarathonSocket, sendBarathonLocation, subscribeUserSocket, WSMessage } from '../services/webSocket.service';
 import {
   saveCachedBarathon,
   getCachedBarathon,
+  clearCachedBarathon,
   queueOfflineAction,
   flushOfflineActionsQueue,
   getOfflineActionsQueue,
@@ -132,7 +133,7 @@ export default function ActiveBarathonScreen() {
     sessionEnded.current = false;
     setTimerSample(null);
     setDurationEditor(null);
-    void loadBarathon(() => !cancelled);
+    void loadBarathon(() => !cancelled && !sessionEnded.current);
     return () => {
       cancelled = true;
       reconciliationSequence.current += 1;
@@ -230,15 +231,18 @@ export default function ActiveBarathonScreen() {
     sessionEnded.current = true;
     reconciliationSequence.current += 1;
     reconciliationAbort.current?.abort();
+    const revokedId = currentBarathonId.current ?? Number(params.barathonId);
+    if (Number.isInteger(revokedId)) void clearCachedBarathon(revokedId);
     stopTrackingRef.current();
     disconnectBarathonSocket();
     setBarathonWsConnected(false);
     setTimerSample(null);
     setFriendLocations({});
+    setBarathon(null);
     setParticipantsModalVisible(false);
     Alert.alert('Accès interrompu', message);
     router.replace('/home');
-  }, []);
+  }, [params.barathonId]);
 
   const reconcileBarathon = useCallback(async () => {
     const id = barathon?.id;
@@ -280,6 +284,8 @@ export default function ActiveBarathonScreen() {
       setBarathon(data);
       applyTimerSample(data, sent);
     } catch (error) {
+      if (controller.signal.aborted || sessionEnded.current ||
+          seq !== reconciliationSequence.current || currentBarathonId.current !== id) return;
       const status = (error as { status?: number } | null)?.status;
       if (status === 403 || status === 404) {
         handleRevokedAccess(
@@ -293,6 +299,18 @@ export default function ActiveBarathonScreen() {
       clearTimeout(timeout);
     }
   }, [barathon?.id, handleRevokedAccess]);
+
+  useEffect(() => {
+    const id = barathon?.id;
+    if (!id) return;
+    return subscribeUserSocket(message => {
+      if (message?.type === 'BARATHON_ACCESS_CHANGED' && message.barathon_id === id) {
+        handleRevokedAccess("Ta session n'est plus autorisée pour ce barathon.");
+      } else if (message?.type === 'BARATHON_ADMISSIONS_CHANGED' && message.barathon_id === id) {
+        void reconcileBarathon();
+      }
+    });
+  }, [barathon?.id, handleRevokedAccess, reconcileBarathon]);
 
   useEffect(() => {
     const sub = AppState.addEventListener('change', (state) => {
@@ -606,12 +624,15 @@ export default function ActiveBarathonScreen() {
     return false;
   }, [barathon, currentUserId, userRole, roles]);
 
+  const isCoHost = barathon?.participants?.some(p => p.user.id === currentUserId && p.role === 'co_host') ?? false;
+  const canPilot = isMaitreDuTrajet || isCoHost;
+
   async function handleInvite() {
     if (!barathon) return;
     try {
       // active-view rejects sessions that have ended or have been deleted.
       const fresh = await getBarathonById(barathon.id);
-      if (fresh.status !== 'started' || !fresh.join_code?.trim()) {
+      if (fresh.status !== 'started' || fresh.invitation_mode === 'closed' || !fresh.join_code?.trim()) {
         throw new Error('Ce barathon ne permet plus les invitations.');
       }
       setBarathon(current => current ? { ...current, join_code: fresh.join_code } : current);
@@ -631,7 +652,7 @@ export default function ActiveBarathonScreen() {
 
   // Handles the "Next Step" button press. Either completes the barathon or advances to the next stop
   async function handleNextStep() {
-    if (isLastStop) {
+    if (isLastStop && (!isCoHost || isMaitreDuTrajet)) {
       setEndingMode('finish');
       setStopModalVisible(true);
       return;
@@ -645,6 +666,10 @@ export default function ActiveBarathonScreen() {
     } catch (error) {
       if (!(error instanceof TypeError)) {
         Alert.alert('Étape indisponible', error instanceof Error ? error.message : 'Réessaie plus tard.');
+        await reconcileBarathon();
+        return;
+      }
+      if (isCoHost && !isMaitreDuTrajet) {
         await reconcileBarathon();
         return;
       }
@@ -754,18 +779,18 @@ export default function ActiveBarathonScreen() {
             onRolesPress={() => setRolesModalVisible(true)}
             onParticipantsPress={handleOpenParticipants}
             participantsCount={barathon.participants?.length}
-            onInvitePress={handleInvite}
+            onInvitePress={barathon.invitation_mode === 'closed' ? undefined : handleInvite}
             onPhotoPress={() => setPhotoModalVisible(true)}
             photoPendingCount={photoMysteryState?.pending_count ?? 0}
             timerPaused={timerForActiveStop?.paused_at_ms != null}
             onTimerPress={timerForActiveStop?.deadline_at_ms === null && !timerPending
               ? () => void commandTimer('start') : undefined}
-            onToggleTimerPause={isMaitreDuTrajet && timerForActiveStop && !timerPending &&
+            onToggleTimerPause={canPilot && timerForActiveStop && !timerPending &&
               (timerForActiveStop.paused_at_ms !== null ||
                 (timerForActiveStop.deadline_at_ms !== null && (timerSeconds ?? 0) > 0))
               ? () => void commandTimer(timerForActiveStop.paused_at_ms !== null ? 'resume' : 'pause')
               : undefined}
-            onEditTimer={isMaitreDuTrajet && timerForActiveStop && !timerPending
+            onEditTimer={canPilot && timerForActiveStop && !timerPending
               ? () => setDurationEditor({
                   stopId: timerForActiveStop.stop_id,
                   version: timerForActiveStop.version,
@@ -816,7 +841,7 @@ export default function ActiveBarathonScreen() {
               setModifyModalVisible(true);
             }}
             isMaitreDuTrajet={isMaitreDuTrajet}
-            isLastStop={isLastStop}
+            isLastStop={isLastStop && (!isCoHost || isMaitreDuTrajet)}
             isInsideStop={tracking.state.phase !== 'en_route'}
           />
           <RoutingAttribution />
@@ -879,7 +904,16 @@ export default function ActiveBarathonScreen() {
         createdByUserId={barathon.created_by_user_id}
         currentUserId={currentUserId}
         loading={participantsLoading}
+        onAdmissionsRefresh={updated => {
+          if (sessionEnded.current) return;
+          setBarathon(previous => previous?.id === updated.id ? {
+            ...previous,
+            participants: updated.participants,
+            invitation_mode: updated.invitation_mode,
+          } : previous);
+        }}
         onParticipantRemoved={(updated, removedUserId) => {
+          if (sessionEnded.current) return;
           setBarathon((prev) => (prev && prev.id === updated.id ? { ...prev, ...updated } : updated));
           setRoles((prev) => prev.filter((r) => r.user_id !== removedUserId));
           setFriendLocations((prev) => {

@@ -10,12 +10,14 @@ from sqlalchemy import (
     Column,
     DateTime,
     ForeignKey,
+    Index,
     Integer,
     Numeric,
     String,
     UniqueConstraint,
     Text,
-    func
+    func,
+    text,
 )
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
@@ -57,6 +59,10 @@ class Barathon(Base):
             name="chk_barathons_status",
         ),
         CheckConstraint(
+            "invitation_mode IN ('open_code', 'manual_approval', 'closed')",
+            name="chk_barathons_invitation_mode",
+        ),
+        CheckConstraint(
             "travel_time_between_bars_minutes >= 0",
             name="chk_barathons_travel_time",
         ),
@@ -91,6 +97,9 @@ class Barathon(Base):
         nullable=True,
         index=True,
     )
+
+    invitation_mode: Mapped[str] = mapped_column(String(20), nullable=False, server_default="open_code")
+    invitation_revision: Mapped[int] = mapped_column(Integer, nullable=False, server_default="0")
 
     started_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
     ended_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
@@ -174,6 +183,39 @@ class BarathonParticipant(Base):
 
     barathon: Mapped["Barathon"] = relationship(back_populates="participants")
     user: Mapped["User"] = relationship(back_populates="barathon_links")
+
+
+class BarathonJoinRequest(Base):
+    __tablename__ = "barathon_join_requests"
+    __table_args__ = (
+        CheckConstraint(
+            "status IN ('pending', 'approved', 'rejected', 'cancelled')",
+            name="chk_join_requests_status",
+        ),
+        CheckConstraint("requester_id IS NOT NULL OR guest_name IS NOT NULL", name="chk_join_requests_identity"),
+        Index(
+            "uq_join_requests_pending_user", "barathon_id", "requester_id", unique=True,
+            postgresql_where=text("status = 'pending' AND requester_id IS NOT NULL"),
+            sqlite_where=text("status = 'pending' AND requester_id IS NOT NULL"),
+        ),
+        Index("ix_join_requests_queue", "barathon_id", "status", "expires_at"),
+        Index("ix_join_requests_expiry", "status", "expires_at"),
+        Index("ix_join_requests_retention", "decided_at"),
+    )
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    barathon_id: Mapped[int] = mapped_column(ForeignKey("barathons.id", ondelete="CASCADE"), nullable=False)
+    requester_id: Mapped[Optional[int]] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
+    guest_name: Mapped[Optional[str]] = mapped_column(String(30))
+    key_digest: Mapped[str] = mapped_column(String(64), unique=True, nullable=False)
+    status: Mapped[str] = mapped_column(String(10), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
+    expires_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
+    decided_at: Mapped[Optional[datetime]] = mapped_column(DateTime)
+    decided_by_id: Mapped[Optional[int]] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"), index=True)
+    participant_id: Mapped[Optional[int]] = mapped_column(
+        ForeignKey("barathon_participants.id", ondelete="SET NULL"), index=True,
+    )
 
 
 class BarathonStop(Base):

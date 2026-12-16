@@ -273,8 +273,8 @@ def test_additive_migration_keeps_legacy_stop(tmp_path, monkeypatch):
             )
             conn.exec_driver_sql("INSERT INTO barathon_stops (id, is_completed) VALUES (10, 0)")
         command.stamp(cfg, "b1c2d3e4f5a6")
-        assert ScriptDirectory.from_config(cfg).get_heads() == ["d5a4a8f4e671"]
-        command.upgrade(cfg, "head")
+        assert ScriptDirectory.from_config(cfg).get_revision("d5a4a8f4e671").down_revision == "b1c2d3e4f5a6"
+        command.upgrade(cfg, "d5a4a8f4e671")
         with engine.connect() as conn:
             row = conn.exec_driver_sql(
                 "SELECT id, entered_at, left_at, is_completed, timer_version, "

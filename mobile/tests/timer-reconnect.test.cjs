@@ -108,8 +108,8 @@ test('the mobile screen resumes the server timer after lock and rejects a late r
       fetchBarathon: () => { reads++; return firstRead?.promise ?? Promise.resolve(data); },
     },
     '../../../lib/authStorage': { getAccessToken: async () => 'synthetic', getCurrentUserId: async () => 1 },
-    '../services/webSocket.service': { connectBarathonSocket: config => { sockets = config; }, disconnectBarathonSocket() {}, sendBarathonLocation: () => false },
-    '../services/offlineSync.service': {
+    '../services/webSocket.service': { subscribeUserSocket: () => () => {}, connectBarathonSocket: config => { sockets = config; }, disconnectBarathonSocket() {}, sendBarathonLocation: () => false },
+    '../services/offlineSync.service': { clearCachedBarathon: async () => {},
       getOfflineActionsQueue: async () => [], saveCachedBarathon: async () => {}, flushOfflineActionsQueue: async () => {},
     },
   }).default;

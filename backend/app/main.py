@@ -14,7 +14,7 @@ if os.getenv("PYTHON_DOTENV_DISABLED") != "1":
 from fastapi import Depends, FastAPI, HTTPException, Request, Response, status
 from fastapi.middleware.cors import CORSMiddleware
 from starlette.formparsers import MultiPartParser, MultiPartException
-from sqlalchemy import delete, select, func
+from sqlalchemy import delete, select, func, or_
 from sqlalchemy.orm import Session, selectinload
 
 # P1-A: Borne de spool mémoire portée à 3 MiB pour éviter tout débordement disque (/tmp)
@@ -26,6 +26,7 @@ from app.core.logging_filter import SensitiveDataFilter, setup_logging_filters
 # Configure sensitive data filter on root and uvicorn loggers
 setup_logging_filters()
 
+from app.api.routes.admissions import router as admissions_router
 from app.api.routes.barathons import router as barathons_router
 from app.api.routes.ws import router as ws_router
 from app.api.routes.expenses import router as expenses_router
@@ -38,10 +39,12 @@ from app.core.rate_limiter import InMemoryRateLimiter
 from app.api.deps.auth import get_current_user
 from app.api.deps.barathons import get_barathon_with_access
 from app.db import get_db
-from app.models import Role, User, PasswordResetToken, BarathonParticipantRole, Barathon, BarathonParticipant, BarathonStop, PartnerEvent, MapFilter, EventTicket, PartnerEventUser, PartnerEventSpot, AppUsageLog
+from app.models import Role, User, PasswordResetToken, BarathonParticipantRole, Barathon, BarathonJoinRequest, BarathonParticipant, BarathonStop, PartnerEvent, MapFilter, EventTicket, PartnerEventUser, PartnerEventSpot, AppUsageLog
 from app.schemas import MeResponse, RoleRead, TokenResponse, UserCreate, UserLogin, UserRead, UserPublicRead, PasswordResetRequest, PasswordResetConfirm, PasswordChangeRequest, UserUpdatePayload, UserStatsResponse, PartnerEventRead, MapFilterRead, PartnerEventSpotRead, PartnerEventSpotCreate
 from app.security import create_access_token, decode_access_token, hash_password, verify_password
+from app.services import admission_service as admissions
 from app.services.email_service import send_reset_code_email
+from app.services.websocket_service import websocket_service
 from app.websocket.registry import ws_manager
 
 app = FastAPI(
@@ -156,8 +159,11 @@ app.add_middleware(
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
+    expose_headers=["X-Error-Code", "Retry-After"],
 )
 
+app.state.allowed_origins = frozenset(allowed_origins)
+app.include_router(admissions_router)
 app.include_router(barathons_router)
 app.include_router(ws_router)
 app.include_router(expenses_router)
@@ -442,6 +448,18 @@ def update_profile(
 
 
 def _delete_user_data(user_to_delete: User, db: Session):
+    # Take parent locks in the same order as admissions before membership and FK cascades change.
+    memberships = select(BarathonParticipant.barathon_id).where(BarathonParticipant.user_id == user_to_delete.id)
+    requests = select(BarathonJoinRequest.barathon_id).where(or_(
+        BarathonJoinRequest.requester_id == user_to_delete.id, BarathonJoinRequest.decided_by_id == user_to_delete.id,
+    ))
+    db.scalars(select(Barathon.id).where(or_(
+        Barathon.created_by_user_id == user_to_delete.id, Barathon.id.in_(memberships), Barathon.id.in_(requests),
+    )).order_by(Barathon.id).with_for_update()).all()
+    changed_queues = set(db.scalars(select(BarathonJoinRequest.barathon_id).where(
+        BarathonJoinRequest.requester_id == user_to_delete.id, BarathonJoinRequest.status == "pending",
+    )))
+    deleted_barathons = {}
     # 1. Process barathons created by the user
     created_barathons = db.scalars(
         select(Barathon).where(Barathon.created_by_user_id == user_to_delete.id)
@@ -457,7 +475,8 @@ def _delete_user_data(user_to_delete: User, db: Session):
         other_participants = [p for p in participants if p.user_id != user_to_delete.id]
 
         if not other_participants:
-            # User is the only participant, delete the barathon entirely
+            # User is the only participant, delete the barathon entirely.
+            deleted_barathons[barathon.id] = admissions.cancel_pending(db, barathon.id)
             db.delete(barathon)
         else:
             # Reassign creator role to the first other participant
@@ -465,6 +484,7 @@ def _delete_user_data(user_to_delete: User, db: Session):
             new_creator_user = db.get(User, new_creator_participant.user_id)
             barathon.creator = new_creator_user
             new_creator_participant.role = "creator"
+            changed_queues.add(barathon.id)
             
             # Delete user's participation links for this barathon
             current_link = db.scalar(
@@ -522,6 +542,16 @@ def _delete_user_data(user_to_delete: User, db: Session):
 
     # 5. Delete the user
     db.delete(user_to_delete)
+    return deleted_barathons, changed_queues
+
+
+async def notify_deleted_user_admissions(db: Session, deleted_barathons: dict, changed_queues: set) -> None:
+    for barathon_id in deleted_barathons:
+        ws_manager.invalidate_barathon_connections(barathon_id, reason="Barathon deleted")
+    for barathon_id, cancelled in deleted_barathons.items():
+        await websocket_service.notify_admissions_changed(db, barathon_id, cancelled)
+    for barathon_id in changed_queues.difference(deleted_barathons):
+        await websocket_service.notify_admissions_changed(db, barathon_id, [])
 
 
 @app.delete("/me")
@@ -540,7 +570,7 @@ async def delete_my_account(
         if target_user_id in user_sockets
     }
 
-    _delete_user_data(current_user, db)
+    deleted_barathons, changed_queues = _delete_user_data(current_user, db)
     db.commit()
 
     # Disconnect, close active WebSockets, purge RAM locations, and expire markers for peers
@@ -559,6 +589,8 @@ async def delete_my_account(
                 for b_id in sorted(affected_barathon_ids)
             ]
         )
+
+    await notify_deleted_user_admissions(db, deleted_barathons, changed_queues)
 
     return {"message": "Votre compte et toutes vos données associées ont été supprimés conformément au RGPD."}
 
@@ -816,11 +848,12 @@ async def delete_user_by_admin(
         raise HTTPException(status_code=404, detail="Utilisateur introuvable.")
 
     target_id = user.id
-    _delete_user_data(user, db)
+    deleted_barathons, changed_queues = _delete_user_data(user, db)
     db.commit()
 
     # Disconnect, close active WebSockets and purge in-memory locations
     await ws_manager.disconnect_and_close_user(target_id, code=1008, reason="User deleted")
+    await notify_deleted_user_admissions(db, deleted_barathons, changed_queues)
 
     return {"message": "Utilisateur supprimé avec succès."}
 

@@ -1,4 +1,6 @@
 export type WSMessage =
+  | { type: 'BARATHON_ADMISSIONS_CHANGED' | 'BARATHON_ACCESS_CHANGED'; barathon_id: number }
+  | { type: 'ADMISSION_STATUS_CHANGED'; request_id: string }
   | { type: 'BARATHON_STOP_TIMER_UPDATED'; barathon_id: number }
   | { type: 'PING' }
   | { type: 'PONG' }

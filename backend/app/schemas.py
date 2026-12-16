@@ -121,7 +121,11 @@ class BarathonParticipantRead(BaseModel):
     }
 
 
+InvitationMode = Literal["manual_approval", "open_code", "closed"]
+
+
 class BarathonCreate(BaseModel):
+    invitation_mode: Optional[InvitationMode] = None
     name: str = Field(min_length=1, max_length=255)
     start_datetime: datetime
     end_datetime: datetime
@@ -149,6 +153,8 @@ class StopTimerAction(BaseModel):
 
 
 class BarathonRead(BaseModel):
+    invitation_mode: InvitationMode = "open_code"
+    invitation_revision: int = 0
     id: int
     name: str
     start_datetime: datetime
@@ -190,6 +196,8 @@ class ActiveBarathonStopRead(BaseModel):
 
 
 class ActiveBarathonRead(BaseModel):
+    invitation_mode: InvitationMode = "open_code"
+    invitation_revision: int = 0
     id: int
     name: str
     status: str

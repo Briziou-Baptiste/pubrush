@@ -482,12 +482,17 @@ class DeploymentScripts(unittest.TestCase):
             {
                 "detect-mobile-changes",
                 "run-backend-tests",
+                "invite-postgresql",
                 "run-mobile-typecheck",
                 "run-web-typecheck",
                 "deploy-mobile-test",
             },
         )
         self.assertEqual(workflow["permissions"], {"contents": "read"})
+        invite_job = workflow["jobs"]["invite-postgresql"]
+        self.assertEqual(invite_job["if"], "github.event_name == 'pull_request'")
+        self.assertNotIn("ports", invite_job["services"]["postgres"])
+        self.assertEqual(invite_job["services"]["postgres"]["image"], "postgres:15-alpine")
         # detect-mobile-changes must perform a full checkout so merge/multi-commit diffs resolve
         detect_job = workflow["jobs"]["detect-mobile-changes"]
         checkout_steps = [s for s in detect_job["steps"] if s.get("uses") == "actions/checkout@v4"]

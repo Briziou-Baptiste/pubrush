@@ -29,6 +29,7 @@ class _Peer:
         self.writer = None
         self.reader = None
         self.sending = None
+        self.sending_barathon_id = None
         self.close = None
 
 
@@ -39,7 +40,7 @@ class WSManager:
     DEFAULT_SEND_TIMEOUT_SECONDS = 2.0
 
     def __init__(self):
-        self.user_connections: dict[int, set[WebSocket]] = defaultdict(set)
+        self.user_connections: dict[Union[int, str], set[WebSocket]] = defaultdict(set)
         self.barathon_connections: dict[int, set[WebSocket]] = defaultdict(set)
         self.barathon_user_sockets: dict[int, dict[int, set[WebSocket]]] = defaultdict(lambda: defaultdict(set))
         self.socket_barathon_user: dict[WebSocket, tuple[int, int]] = {}
@@ -139,7 +140,7 @@ class WSManager:
         self.barathon_locations.pop(barathon_id, None)
         self.barathon_location_timestamps.pop(barathon_id, None)
 
-    async def connect_user(self, user_id: int, websocket: WebSocket):
+    async def connect_user(self, user_id: Union[int, str], websocket: WebSocket):
         await self._connect(websocket, user_id, None)
 
     async def connect_barathon(
@@ -256,6 +257,7 @@ class WSManager:
                         self._invalidate(peer, 1013, "Reconnect and resync")
                         break
                     peer.sending = message.get("type", "")
+                    peer.sending_barathon_id = message.get("barathon_id")
                     deadline = loop.call_at(expires, self._stalled, peer)
                     try:
                         await peer.ws.send_json(message)
@@ -265,6 +267,7 @@ class WSManager:
                     finally:
                         del message
                         peer.sending = None
+                        peer.sending_barathon_id = None
                         deadline.cancel()
             except asyncio.CancelledError:
                 if peer.active:
@@ -315,12 +318,23 @@ class WSManager:
         peer.pending.append((expires, message))
         peer.ready.set()
 
-    async def disconnect_and_close_barathon_user(
+    def invalidate_barathon_user(
         self, barathon_id: int, user_id: int, code: int = 1008, reason: str = "Removed from barathon",
     ):
         self.clear_user_location(barathon_id, user_id)
         for ws in list(self.barathon_user_sockets.get(barathon_id, {}).get(user_id, ())):
             self._invalidate(self._peers[ws], code, reason)
+        for ws in list(self.user_connections.get(user_id, ())):
+            peer = self._peers[ws]
+            if peer.sending_barathon_id == barathon_id:
+                self._invalidate(peer, 1013, "Reconnect and resync")
+            else:
+                peer.pending = deque(item for item in peer.pending if item[1].get("barathon_id") != barathon_id)
+
+    async def disconnect_and_close_barathon_user(
+        self, barathon_id: int, user_id: int, code: int = 1008, reason: str = "Removed from barathon",
+    ):
+        self.invalidate_barathon_user(barathon_id, user_id, code, reason)
         await yield_loop(0)
 
     async def disconnect_and_close_user(self, user_id: int, code: int = 1008, reason: str = "User deleted"):
@@ -330,10 +344,13 @@ class WSManager:
                 self._invalidate(peer, code, reason)
         await yield_loop(0)
 
-    async def close_barathon_connections(self, barathon_id: int, code: int = 1000, reason: str = ""):
+    def invalidate_barathon_connections(self, barathon_id: int, code: int = 1000, reason: str = ""):
         self.clear_barathon_locations(barathon_id)
         for ws in list(self.barathon_connections.get(barathon_id, ())):
             self._invalidate(self._peers[ws], code, reason)
+
+    async def close_barathon_connections(self, barathon_id: int, code: int = 1000, reason: str = ""):
+        self.invalidate_barathon_connections(barathon_id, code, reason)
         await yield_loop(0)
 
     async def shutdown(self):
@@ -342,15 +359,25 @@ class WSManager:
             self._invalidate(peer, 1001, "Shutdown")
         await asyncio.gather(*(p.writer for p in peers if p.writer), return_exceptions=True)
 
-    async def send_to_user(self, user_id: int, payload: dict):
+    def enqueue_to_user(self, user_id: Union[int, str], payload: dict):
         for ws in list(self.user_connections.get(user_id, ())):
             self.enqueue(ws, payload)
+
+    def close_user_channel(self, user_id: str):
+        for ws in list(self.user_connections.get(user_id, ())):
+            self._invalidate(self._peers[ws], 1000, "Request settled")
+
+    def enqueue_to_barathon(self, barathon_id: int, payload: dict):
+        for ws in list(self.barathon_connections.get(barathon_id, ())):
+            self.enqueue(ws, payload)
+
+    async def send_to_user(self, user_id: int, payload: dict):
+        self.enqueue_to_user(user_id, payload)
         await yield_loop(0)
 
     async def broadcast_many_to_barathons(self, broadcasts: list[tuple[int, dict]]):
         for barathon_id, payload in broadcasts:
-            for ws in list(self.barathon_connections.get(barathon_id, ())):
-                self.enqueue(ws, payload)
+            self.enqueue_to_barathon(barathon_id, payload)
         await yield_loop(0)
 
     async def broadcast_to_barathon(self, barathon_id: int, payload: dict):

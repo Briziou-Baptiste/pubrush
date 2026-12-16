@@ -13,6 +13,7 @@ function loadTs(relativePath, mocks = {}) {
   const mod = new Module(file, module);
   mod.paths = module.paths;
   mod.require = (name) => {
+    if (name === '../../admissions/AdmissionControls') return { __esModule: true, default: () => null, AdmissionModePicker: () => null, AdmissionButton: () => null };
     if (Object.hasOwn(mocks, name)) return mocks[name];
     return require(name);
   };
@@ -543,11 +544,12 @@ test('ActiveBarathonScreen handles timer expiration (00:00) without closing and 
       getCurrentUserId: async () => 10,
     },
     '../services/webSocket.service': {
+      subscribeUserSocket: () => () => {},
       connectBarathonSocket: (cfg) => { socketConfig = cfg; },
       disconnectBarathonSocket: () => socketDisconnects.push(true),
       sendBarathonLocation: () => false,
     },
-    '../services/offlineSync.service': {
+    '../services/offlineSync.service': { clearCachedBarathon: async () => {},
       getOfflineActionsQueue: async () => [],
       saveCachedBarathon: async () => {},
       flushOfflineActionsQueue: async () => {},

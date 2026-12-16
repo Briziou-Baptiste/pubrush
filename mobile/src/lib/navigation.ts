@@ -1,6 +1,7 @@
 // Navigation UI policy. No business actions are triggered by returning from a screen.
 export const navigationTitles: Record<string, string> = {
   register: 'Inscription', 'forgot-password': 'Mot de passe oublié',
+  'join/index': 'Rejoindre par code', 'join/[code]': 'Invitation',
   'reset-password': 'Nouveau mot de passe', planned: 'Barathons prévus', past: 'Historique',
   'create-barathon': 'Créer un barathon', 'create-barathon-map': 'Choisir les lieux',
   'create-barathon-recap': 'Récapitulatif', 'barathon-details': 'Détails du barathon',
@@ -25,6 +26,8 @@ export function fallbackRoute(name: string, rawParams: object = {}): NavigationR
     case 'reset-password': return { name: 'forgot-password' };
     case 'profile-details': case 'saved-barathons': case 'expenses': return { name: 'profile' };
     case 'partner-event-map': return { name: 'events' };
+    case 'join/[code]': return { name: 'join/index' };
+    case 'join/index':
     case 'barathon-details': case 'start-barathon-roles': return { name: 'planned' };
     case 'barathon-expenses': return params.barathonId
       ? { name: 'barathon-details', params: { barathonId: params.barathonId } } : { name: 'expenses' };

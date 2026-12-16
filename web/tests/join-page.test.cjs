@@ -212,12 +212,12 @@ function setupJoinPageEnv({
   };
 
   const pageMod = loadTsModule(
-    path.join(WEB_SRC, 'app/join/[code]/page.tsx'),
+    path.join(WEB_SRC, 'components/barathon/GuestBarathon.tsx'),
     mocks
   );
 
   return {
-    Page: pageMod.default,
+    Page: () => React.createElement(pageMod.default, { code, initial: null, onReset: () => {} }),
     storage,
     sockets,
     mapRenderProps,
