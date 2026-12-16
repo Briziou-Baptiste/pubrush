@@ -308,6 +308,17 @@ async function main() {
     assert(![...urls, ...sockets].some(url => url.includes(guestCookie.value) || /[?&]token=/i.test(url)));
     assert.equal(await guest.evaluate(() => localStorage.length), 0);
 
+    const guestSession = await (await guestContext.request.get(WEB + '/api/auth/session')).json();
+    assert.equal((await guestContext.request.delete(WEB + '/api/me', {
+      headers: { Origin: WEB, 'X-CSRF-Token': guestSession.csrf_token },
+    })).status(), 403);
+    const guestDeletePage = await guestContext.newPage();
+    await guestDeletePage.goto(WEB + '/delete-account');
+    await guestDeletePage.locator('#email').waitFor();
+    assert.equal(await guestDeletePage.getByText(/Connecté en tant que @Invité reprise|@pubrush\.local/i).count(), 0);
+    await guestDeletePage.close();
+    assert.equal((await guestContext.request.get(WEB + '/api/auth/session')).status(), 200);
+
     phase = 'révocation, rétrogradation et rotation';
     const row = admin.getByRole('listitem').filter({ hasText: 'Invité reprise' });
     await row.getByRole('button', { name: 'Retirer l’accès' }).click();

@@ -213,6 +213,12 @@ def test_guest_web_session_follows_invite_ownership_and_revocation(client, manua
     guest_id = login.json()["user"]["id"]
     headers = csrf(login)
     assert client.get(HOST + f"/barathons/{manual.id}").status_code == 200
+    assert client.delete(HOST + "/me", headers=headers).status_code == 403
+    assert client.put(HOST + "/me", headers=headers, json={"username": "NotAllowed"}).status_code == 403
+    assert client.post(HOST + "/change-password", headers=headers, json={
+        "old_password": "password123", "new_password": "updated-password123",
+    }).status_code == 403
+    assert client.get(HOST + "/auth/session").status_code == 200
     assert client.post(HOST + "/auth/ws-ticket", headers=headers, json={"scope": "barathon", "barathon_id": 999}).status_code == 403
     with connect(client, f"/ws/barathons/{manual.id}", issue(client, headers, manual.id)) as current:
         assert client.delete(f"/barathons/{manual.id}/participants/{guest_id}", headers=user_auth_headers).status_code == 200
@@ -228,6 +234,6 @@ def test_logging_redacts_new_credentials():
     csrf_value = "b" * 64
     logs = SensitiveDataFilter.redact(
         f"Cookie: {web_auth.COOKIE_NAME}={secret} X-CSRF-Token: {csrf_value} "
-        f"Sec-WebSocket-Protocol: pubrush.v1, ticket.{secret} ?ticket={secret}"
+        f"Sec-WebSocket-Protocol: pubrush.v1, ticket.{secret} ['pubrush.v1', 'ticket.{secret}'] ?ticket={secret}"
     )
     assert secret not in logs and csrf_value not in logs

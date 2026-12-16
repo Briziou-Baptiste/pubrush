@@ -62,7 +62,7 @@ export default function DeleteAccountPage() {
 
   useEffect(() => {
     let active = true;
-    api.getMe().then(user => { if (active) setLoggedInUser(user); })
+    api.getMe().then(user => { if (active) setLoggedInUser(user.is_guest ? null : user); })
       .catch(() => { if (active) setLoggedInUser(null); });
     return () => { active = false; };
   }, []);
@@ -75,12 +75,15 @@ export default function DeleteAccountPage() {
     setError(null);
 
     try {
-      let accountId = loggedInUser?.id;
-      if (!loggedInUser || useCustomAccount) {
+      let accountId = loggedInUser && !loggedInUser.is_guest ? loggedInUser.id : undefined;
+      if (!accountId || useCustomAccount) {
         if (!email.trim() || !password) {
           throw new Error("Veuillez renseigner votre email et mot de passe.");
         }
         const { user } = await api.login(email.trim(), password);
+        if (user.is_guest) {
+          throw new Error("Une session invité ne peut pas supprimer un compte.");
+        }
         accountId = user.id;
         setLoggedInUser(user);
       }

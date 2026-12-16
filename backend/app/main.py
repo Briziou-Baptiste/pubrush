@@ -412,6 +412,12 @@ def change_password(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
+    if current_user.is_guest:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Une session invité ne peut pas modifier un mot de passe.",
+        )
+
     if not verify_password(payload.old_password, current_user.password_hash):
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -438,6 +444,12 @@ def update_profile(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
+    if current_user.is_guest:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Une session invité ne peut pas modifier un profil.",
+        )
+
     if payload.username.lower() != current_user.username.lower():
         # Check uniqueness of username case-insensitively
         existing_user = db.scalar(
@@ -573,6 +585,12 @@ async def delete_my_account(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
+    if current_user.is_guest:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Une session invité ne peut pas supprimer un compte.",
+        )
+
     target_user_id = current_user.id
     affected_barathon_ids = {
         b_id

@@ -44,6 +44,7 @@ class SensitiveDataFilter(logging.Filter):
         (re.compile(r"(\b__Host-pubrush_session=)[A-Za-z0-9_-]+", re.IGNORECASE), r"\1[REDACTED]"),
         (re.compile(r"(\bX-CSRF-Token\s*:\s*)[a-f0-9]+", re.IGNORECASE), r"\1[REDACTED]"),
         (re.compile(r"(\bpubrush\.v1,\s*ticket\.)[A-Za-z0-9_-]+"), r"\1[REDACTED]"),
+        (re.compile(r"(\bticket\.)[A-Za-z0-9_-]{43}\b"), r"\1[REDACTED]"),
         # JSON fields: "code": "...", "token": "...", "upload_token": "...", "access_token": "..."
         (
             re.compile(

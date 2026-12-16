@@ -33,6 +33,8 @@ export default function StopTimer({ endpoint, userId, snapshot, seconds, canMana
     try {
       const result = await fetchJsonWithTimeout(endpoint, {
         method: "POST",
+        credentials: "same-origin",
+        cache: "no-store",
         headers: { ...await sessionHeaders(controller, userId), "Content-Type": "application/json" },
         body: JSON.stringify({ action, version: snapshot.version, duration_seconds: durationSeconds }),
       }, controller, undefined, { parseSuccessBody: false });
