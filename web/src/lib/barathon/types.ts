@@ -76,7 +76,6 @@ export interface BarathonDetail {
 }
 
 export interface GuestSession {
-  token: string;
   user_id: number;
   username: string;
   barathon_id: number;
@@ -737,21 +736,6 @@ export function getNextFriendExpiryDelayMs(
     }
   }
   return earliestRemainingMs;
-}
-
-/**
- * Explicitly whitelist only guest identity fields for storage.
- * Guarantees no GPS coordinates or extraneous data are ever persisted.
- */
-export function sanitizeGuestSessionForStorage(session: GuestSession): GuestSession {
-  return {
-    token: session.token,
-    user_id: session.user_id,
-    username: session.username,
-    barathon_id: session.barathon_id,
-    barathon_name: session.barathon_name,
-    assigned_role: session.assigned_role ?? null,
-  };
 }
 
 export function pruneStaleFriendLocations(

@@ -1,5 +1,7 @@
 import { createHash, randomBytes } from "node:crypto";
 import { NextRequest, NextResponse } from "next/server";
+import { WEB_SESSION_COOKIE } from "@/lib/webSession";
+import { sessionCookieHeader, webOrigin, webUpstream } from "@/lib/webUpstream";
 
 const PATH = "/join/api/admission";
 const MAX_AGE = 7 * 24 * 60 * 60;
@@ -46,7 +48,8 @@ async function readInput(request: NextRequest) {
 
 export async function POST(request: NextRequest) {
   const origin = request.headers.get("origin");
-  if (origin !== request.nextUrl.origin || request.headers.get("sec-fetch-site") === "cross-site") {
+  const fetchSite = request.headers.get("sec-fetch-site");
+  if (origin !== webOrigin() || (fetchSite !== null && fetchSite !== "same-origin")) {
     return json({ message: "Origine non autorisée." }, 403);
   }
   const input = await readInput(request);
@@ -87,7 +90,7 @@ export async function POST(request: NextRequest) {
       method = validId ? "GET" : "POST";
       break;
     case "cancel":
-    case "session":
+    case "web-session":
     case "ws-ticket":
       if (!validId) return json({ message: "Demande invalide." }, 400);
       path = `/admissions/${id}/${action}`;
@@ -96,25 +99,39 @@ export async function POST(request: NextRequest) {
       return json({ message: "Action inconnue." }, 400);
   }
 
-  // This route only forwards the fixed admission operations. Its upstream is deployment configuration.
-  const upstream = process.env.PUBRUSH_ADMISSION_API_URL || process.env.NEXT_PUBLIC_API_URL;
-  if (!upstream || !/^https?:\/\//i.test(upstream)) {
-    return json({ message: "Service d’admission indisponible." }, 503);
-  }
+  const upstream = webUpstream();
   const submit = path === "/admissions";
   try {
-    const response = await fetch(upstream.replace(/\/$/, "") + "/barathons" + path, {
+    const headers: Record<string, string> = { "X-Admission-Key": attempt.key };
+    if (submit) headers["Content-Type"] = "application/json";
+    if (action === "web-session") {
+      headers.Origin = origin;
+      const sessionCookie = sessionCookieHeader(request.cookies.get(WEB_SESSION_COOKIE)?.value);
+      if (sessionCookie) headers.Cookie = sessionCookie;
+    }
+    const response = await fetch(new URL("/barathons" + path, upstream), {
       method,
       redirect: "error",
       cache: "no-store",
       signal: AbortSignal.any([request.signal, AbortSignal.timeout(7000)]),
-      headers: { "X-Admission-Key": attempt.key, ...(submit ? { "Content-Type": "application/json" } : {}) },
+      headers,
       body: submit ? JSON.stringify({ join_code: code, username: attempt.username }) : undefined,
     });
     if (!response.ok) {
-      return json({ reason: response.headers.get("X-Error-Code") }, response.status);
+      const failure = json({ reason: response.headers.get("X-Error-Code") }, response.status);
+      const retryAfter = response.headers.get("Retry-After");
+      if (retryAfter) failure.headers.set("Retry-After", retryAfter);
+      return failure;
     }
-    return json(await response.json(), response.status);
+    const data = await response.json();
+    if (action === "web-session") {
+      const session = json({ user: data.user, csrf_token: data.csrf_token, expires_at: data.expires_at }, response.status);
+      for (const cookie of response.headers.getSetCookie()) {
+        if (cookie.startsWith(`${WEB_SESSION_COOKIE}=`)) session.headers.append("Set-Cookie", cookie);
+      }
+      return session;
+    }
+    return json(data, response.status);
   } catch {
     return json({ message: "Service d’admission indisponible." }, 503);
   }

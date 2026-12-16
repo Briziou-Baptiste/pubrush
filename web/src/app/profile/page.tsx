@@ -18,6 +18,7 @@ import {
   Loader2
 } from "lucide-react";
 import { api } from "../admin/api";
+import { readWebSession } from "@/lib/webSession";
 import styles from "./profile.module.css";
 import Footer from "../../components/Footer";
 
@@ -35,40 +36,57 @@ export default function UserProfile() {
   const [deleteError, setDeleteError] = useState<string | null>(null);
 
   useEffect(() => {
-    const fetchUserData = async () => {
-      const token = localStorage.getItem("pubrush_token");
-      if (!token) {
-        router.push("/login");
-        return;
-      }
-
-      try {
-        const [me, userStats] = await Promise.all([
-          api.getMe(),
-          api.getMeStats()
-        ]);
-        setUser(me);
+    let request: AbortController | undefined;
+    let expiry: ReturnType<typeof setTimeout>;
+    function verify() {
+      request?.abort();
+      const controller = new AbortController();
+      request = controller;
+      void readWebSession(controller).then(async session => {
+        if (request !== controller) return;
+        clearTimeout(expiry);
+        if (!session || session.user.is_guest) {
+          setLoading(true);
+          router.replace("/login");
+          return;
+        }
+        const userStats = await api.getMeStats();
+        if (request !== controller) return;
+        setUser(session.user);
         setStats(userStats);
         setLoading(false);
-      } catch (err: any) {
-        localStorage.removeItem("pubrush_token");
-        router.push("/login");
-      }
+        expiry = setTimeout(verify, session.recheckInMs);
+      }).catch(() => {
+        if (request !== controller) return;
+        setLoading(true);
+        router.replace("/login");
+      });
+    }
+    verify();
+    window.addEventListener("focus", verify);
+    return () => {
+      request?.abort();
+      request = undefined;
+      clearTimeout(expiry);
+      window.removeEventListener("focus", verify);
     };
-
-    fetchUserData();
   }, [router]);
 
-  const handleLogout = () => {
-    api.logout();
-    router.push("/login");
+  const [logoutError, setLogoutError] = useState(false);
+  const handleLogout = async () => {
+    try {
+      await api.logout(user?.id);
+      router.replace("/login");
+    } catch {
+      setLogoutError(true);
+    }
   };
 
   const handleDeleteAccount = async () => {
     setIsDeleting(true);
     setDeleteError(null);
     try {
-      await api.deleteAccount();
+      await api.deleteAccount(user.id);
       router.push("/");
     } catch (err: any) {
       setIsDeleting(false);
@@ -91,6 +109,7 @@ export default function UserProfile() {
 
   return (
     <div className={styles.pageContainer}>
+      {logoutError && <p role="alert" className="text-center text-rose-300">Impossible de confirmer la déconnexion. Réessaie.</p>}
       {/* Background gradients */}
       <div className={styles.glowTop} />
       <div className={styles.glowBottom} />

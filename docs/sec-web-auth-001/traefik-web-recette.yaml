@@ -1,0 +1,108 @@
+# Candidat de recette à valider avant application. Le CIDR documentaire bloque l’accès privé par défaut.
+apiVersion: traefik.io/v1alpha1
+kind: Middleware
+metadata:
+  name: pubrush-web-recette
+  namespace: default
+spec:
+  ipAllowList:
+    sourceRange:
+      - 192.0.2.0/32
+---
+apiVersion: traefik.io/v1alpha1
+kind: Middleware
+metadata:
+  name: pubrush-web-api-prefix
+  namespace: default
+spec:
+  stripPrefix:
+    prefixes:
+      - /api
+---
+apiVersion: traefik.io/v1alpha1
+kind: IngressRoute
+metadata:
+  name: pubrush-web-secure-redirect
+  namespace: default
+spec:
+  entryPoints: [web]
+  routes:
+    - kind: Rule
+      match: Host(`pubrush.com`)
+      priority: 210
+      observability:
+        accessLogs: false
+        tracing: false
+      middlewares:
+        - name: pubrush-redirect-https
+      services:
+        - name: web-service
+          port: 80
+---
+apiVersion: traefik.io/v1alpha1
+kind: IngressRoute
+metadata:
+  name: pubrush-web-secure
+  namespace: default
+spec:
+  entryPoints: [websecure]
+  tls:
+    certResolver: le
+  routes:
+    - kind: Rule
+      match: Host(`pubrush.com`) && (Path(`/join`) || PathPrefix(`/join/`) || Path(`/participants`) || PathPrefix(`/participants/`) || Path(`/admin`) || PathPrefix(`/admin/`))
+      priority: 210
+      observability:
+        accessLogs: false
+        tracing: false
+      middlewares:
+        - name: pubrush-web-recette
+        - name: pubrush-headers
+      services:
+        - name: web-service
+          port: 80
+    - kind: Rule
+      match: Host(`pubrush.com`) && PathRegexp(`^/api/ws/(me|barathons/[0-9]+|admissions/[0-9a-f]{32})$`)
+      priority: 210
+      observability:
+        accessLogs: false
+        tracing: false
+      middlewares:
+        - name: pubrush-web-recette
+        - name: pubrush-web-api-prefix
+        - name: pubrush-ratelimit
+        - name: pubrush-headers
+      services:
+        - name: backend-service
+          port: 80
+    - kind: Rule
+      match: Host(`pubrush.com`) && (Path(`/api/auth/ws-ticket`) || PathPrefix(`/api/admin/`) || Path(`/api/bars/search`) || PathRegexp(`^/api/barathons/(invitations/lookup|my/(active|upcoming)|[0-9]+(/.*)?)$`))
+      priority: 210
+      observability:
+        accessLogs: false
+        tracing: false
+      middlewares:
+        - name: pubrush-web-recette
+        - name: pubrush-web-api-prefix
+        - name: pubrush-compress
+        - name: pubrush-ratelimit
+        - name: pubrush-buffering
+        - name: pubrush-headers
+      services:
+        - name: backend-service
+          port: 80
+    - kind: Rule
+      match: Host(`pubrush.com`) && PathRegexp(`^/api/(auth/(login|session|logout)|me(/stats)?|register|photo-mystery/(claim-upload|upload))$`)
+      priority: 210
+      observability:
+        accessLogs: false
+        tracing: false
+      middlewares:
+        - name: pubrush-web-api-prefix
+        - name: pubrush-compress
+        - name: pubrush-ratelimit
+        - name: pubrush-buffering
+        - name: pubrush-headers
+      services:
+        - name: backend-service
+          port: 80

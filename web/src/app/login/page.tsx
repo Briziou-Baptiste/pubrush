@@ -29,20 +29,11 @@ export default function LoginRegister() {
 
   // Check if already logged in and redirect accordingly
   useEffect(() => {
-    const token = localStorage.getItem("pubrush_token");
-    if (token) {
-      api.getMe()
-        .then((user) => {
-          if (user.is_admin) {
-            router.push("/admin");
-          } else {
-            router.push("/profile");
-          }
-        })
-        .catch(() => {
-          localStorage.removeItem("pubrush_token");
-        });
-    }
+    let active = true;
+    api.getMe().then(user => {
+      if (active && !user.is_guest) router.replace(user.is_admin ? "/admin" : "/profile");
+    }).catch(() => { /* Guests and signed-out users can use the form. */ });
+    return () => { active = false; };
   }, [router]);
 
   const handleLogin = async (e: React.FormEvent) => {
@@ -51,11 +42,7 @@ export default function LoginRegister() {
     setError(null);
 
     try {
-      // 1. Authenticate
-      await api.login(loginEmail, loginPassword);
-      
-      // 2. Retrieve user info and route
-      const user = await api.getMe();
+      const { user } = await api.login(loginEmail, loginPassword);
       if (user.is_admin) {
         router.push("/admin");
       } else {

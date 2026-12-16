@@ -208,6 +208,8 @@ def test_guest_web_session_follows_invite_ownership_and_revocation(client, manua
 
     login = client.post(HOST + path + "/web-session", headers={**keys, **ORIGIN})
     assert login.status_code == 200 and login.json()["user"]["is_guest"]
+    resumed = client.post(HOST + path + "/web-session", headers={**keys, **ORIGIN})
+    assert resumed.json() == login.json() and "set-cookie" not in resumed.headers
     guest_id = login.json()["user"]["id"]
     headers = csrf(login)
     assert client.get(HOST + f"/barathons/{manual.id}").status_code == 200

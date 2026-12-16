@@ -1,12 +1,13 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import Link from "next/link";
-import { admissionsWsUrl, listenForAdmissions } from "@/lib/barathon/admissionSocket";
+import { listenForAdmissions } from "@/lib/barathon/admissionSocket";
 import { fetchJsonWithTimeout } from "@/lib/barathon/http";
 import type { BarathonDetail } from "@/lib/barathon/types";
 
-const API = process.env.NEXT_PUBLIC_API_URL || "https://api.pubrush.com";
+import { authenticatedSocket, readWebSession, sessionHeaders, WEB_API, WebApiError } from "@/lib/webSession";
+
 const modes = { open_code: "Libre par code", manual_approval: "Sur approbation", closed: "Fermé" } as const;
 type Mode = keyof typeof modes;
 type Summary = { id: number; name: string };
@@ -14,82 +15,88 @@ type Settings = { mode: Mode; revision: number; join_code: string | null };
 type QueueEntry = { id: string; username: string };
 type Snapshot = { detail: BarathonDetail; queue: QueueEntry[]; settings: Settings | null; userId: number };
 
-class RequestFailure extends Error {
-  constructor(public status: number) {
-    super(status === 409 ? "La situation a changé. Vérifie le nouvel état." : "Impossible d’effectuer cette action.");
-  }
-}
-
-async function request<T>(token: string, route: string, controller: AbortController, method = "GET", data?: object) {
-  const result = await fetchJsonWithTimeout<T>(API + route, {
-    method, cache: "no-store",
-    headers: { Authorization: `Bearer ${token}`, ...(data ? { "Content-Type": "application/json" } : {}) },
+async function request<T>(route: string, controller: AbortController, method = "GET", data?: object, userId?: number) {
+  const csrf = method === "GET" ? {} : await sessionHeaders(controller, userId);
+  const result = await fetchJsonWithTimeout<T>(WEB_API + route, {
+    method, cache: "no-store", credentials: "same-origin",
+    headers: { ...csrf, ...(data ? { "Content-Type": "application/json" } : {}) },
     body: data ? JSON.stringify(data) : undefined,
   }, controller);
-  if (!result.ok) throw new RequestFailure(result.status);
+  if (!result.ok) throw new WebApiError(result.status);
   return result.data as T;
-}
-
-function readToken() {
-  try { return localStorage.getItem("pubrush_token"); } catch { return null; }
 }
 
 const actionStyle = "min-h-11 rounded-lg bg-slate-800 px-3 py-2 text-sm font-medium disabled:opacity-50";
 
 export default function ParticipantsPage() {
-  const [token, setToken] = useState<string | null | undefined>(undefined);
+  const [userId, setUserId] = useState<number | null | undefined>(undefined);
+  const sessionLost = useCallback(() => setUserId(null), []);
   const [list, setList] = useState<Summary[]>([]);
   const [selected, setSelected] = useState<number | null>(null);
   const [error, setError] = useState("");
   useEffect(() => {
-    const read = () => setToken(readToken());
+    let controller: AbortController | undefined;
+    function read() {
+      controller?.abort();
+      const run = new AbortController();
+      controller = run;
+      void readWebSession(run).then(session => {
+        if (!run.signal.aborted) setUserId(session && !session.user.is_guest ? session.user.id : null);
+      }).catch(() => {
+        if (!run.signal.aborted) {
+          setUserId(null);
+          setError("Impossible de vérifier ta session.");
+        }
+      });
+    }
     read();
-    window.addEventListener("storage", read);
-    return () => window.removeEventListener("storage", read);
+    window.addEventListener("focus", read);
+    return () => { controller?.abort(); window.removeEventListener("focus", read); };
   }, []);
   useEffect(() => {
     const scope = new AbortController();
     setList([]);
     setSelected(null);
-    setError("");
-    if (token) {
+    if (userId) {
+      setError("");
       // Separate controllers keep a timeout on one backend response from discarding the other.
       const active = new AbortController();
       Promise.all([
-        request<Summary[]>(token, "/barathons/my/upcoming", scope),
-        request<Summary | null>(token, "/barathons/my/active", active),
+        request<Summary[]>("/barathons/my/upcoming", scope),
+        request<Summary | null>("/barathons/my/active", active),
       ]).then(([upcoming, running]) => {
-        if (scope.signal.aborted || readToken() !== token) return;
+        if (scope.signal.aborted) return;
         const values = running ? [running, ...upcoming] : upcoming;
         setList(values);
         setSelected(values[0]?.id ?? null);
-      }).catch(() => {
-        if (!scope.signal.aborted && readToken() === token) setError("Impossible de charger tes barathons.");
+      }).catch(failure => {
+        if (!scope.signal.aborted && failure instanceof WebApiError && failure.status === 401) sessionLost();
+        if (!scope.signal.aborted) setError("Impossible de charger tes barathons.");
       });
       return () => { scope.abort(); active.abort(); };
     }
-  }, [token]);
+  }, [userId, sessionLost]);
 
   return <main className="min-h-screen bg-slate-950 text-slate-100 px-5 py-12">
     <div className="max-w-2xl mx-auto">
       <Link href="/profile" className="text-sm text-amber-400">Retour au profil</Link>
       <h1 className="text-2xl font-bold mt-4 mb-5">Participants</h1>
-      {token === undefined && <p role="status">Chargement…</p>}
-      {token === null && <Link href="/login">Se connecter</Link>}
+      {userId === undefined && <p role="status">Chargement…</p>}
+      {userId === null && <Link href="/login">Se connecter</Link>}
       {error && <p role="alert">{error}</p>}
-      {token && <label className="block mb-5">Barathon
+      {userId && <label className="block mb-5">Barathon
         <select value={selected ?? ""} onChange={event => setSelected(Number(event.target.value) || null)}
           className="block mt-2 w-full min-h-11 rounded-lg bg-slate-800 px-3">
           {list.length === 0 && <option value="">Aucun barathon disponible</option>}
           {list.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}
         </select>
       </label>}
-      {token && selected && <Participants key={selected} id={selected} token={token} />}
+      {userId && selected && <Participants key={`${userId}:${selected}`} id={selected} userId={userId} onSessionLost={sessionLost} />}
     </div>
   </main>;
 }
 
-function Participants({ id, token }: { id: number; token: string }) {
+function Participants({ id, userId, onSessionLost }: { id: number; userId: number; onSessionLost: () => void }) {
   const [snapshot, setSnapshot] = useState<Snapshot | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
@@ -102,8 +109,7 @@ function Participants({ id, token }: { id: number; token: string }) {
     let writing = false;
     let dirty = false;
     let generation = 0;
-    let userId: number | null = null;
-    const valid = () => !scope.signal.aborted && readToken() === token;
+    const valid = () => !scope.signal.aborted;
 
     async function reload() {
       if (!valid()) return;
@@ -113,17 +119,17 @@ function Participants({ id, token }: { id: number; token: string }) {
       reading = run;
       const version = generation;
       try {
-        userId ??= (await request<{ id: number }>(token, "/me", run)).id;
-        const detail = await request<BarathonDetail>(token, prefix, run);
+        const detail = await request<BarathonDetail>(prefix, run);
         const creator = detail.created_by_user_id === userId;
         const manager = creator || detail.participants?.some(p => p.user.id === userId && p.role === "co_host");
         const enabled = detail.invitation_mode && ["started", "planned"].includes(detail.status);
-        const queue = manager && enabled ? await request<QueueEntry[]>(token, prefix + "/admissions", run) : [];
-        const settings = creator && enabled ? await request<Settings>(token, prefix + "/invitation", run) : null;
+        const queue = manager && enabled ? await request<QueueEntry[]>(prefix + "/admissions", run) : [];
+        const settings = creator && enabled ? await request<Settings>(prefix + "/invitation", run) : null;
         if (valid() && version === generation) setSnapshot({ detail, queue, settings, userId });
       } catch (failure) {
         if (valid() && version === generation) {
-          if (failure instanceof RequestFailure && [401, 403, 404].includes(failure.status)) setSnapshot(null);
+          setSnapshot(null);
+          if (failure instanceof WebApiError && failure.status === 401) onSessionLost();
           setError("Impossible d’actualiser les participants.");
         }
       } finally {
@@ -142,9 +148,9 @@ function Participants({ id, token }: { id: number; token: string }) {
       const abort = () => write.abort();
       scope.signal.addEventListener("abort", abort, { once: true });
       try {
-        await request(token, prefix + suffix, write, method, data);
+        await request(prefix + suffix, write, method, data, userId);
       } catch (failure) {
-        if (valid()) setError(failure instanceof RequestFailure ? failure.message : "Action non confirmée. Vérifie l’état.");
+        if (valid()) setError(failure instanceof WebApiError ? failure.message : "Action non confirmée. Vérifie l’état.");
       } finally {
         scope.signal.removeEventListener("abort", abort);
         writing = false;
@@ -157,7 +163,8 @@ function Participants({ id, token }: { id: number; token: string }) {
 
     commands.current = { reload, mutate };
     const close = listenForAdmissions({
-      url: async () => valid() ? admissionsWsUrl(API, "/ws/me", "token", token) : null,
+      target: signal => authenticatedSocket({ scope: "me" }, signal, userId),
+      onSessionLost,
       onSignal: message => {
         if (!message || message.barathon_id === id) void reload();
       },
@@ -169,7 +176,7 @@ function Participants({ id, token }: { id: number; token: string }) {
       close();
       commands.current = null;
     };
-  }, [id, token]);
+  }, [id, userId, onSessionLost]);
 
   const settings = snapshot?.settings;
   const detail = snapshot?.detail;

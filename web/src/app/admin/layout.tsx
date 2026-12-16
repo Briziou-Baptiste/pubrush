@@ -15,6 +15,7 @@ import {
   X
 } from "lucide-react";
 import { api } from "./api";
+import { readWebSession, type WebUser } from "@/lib/webSession";
 import styles from "./adminLayout.module.css";
 
 export default function AdminLayout({
@@ -24,42 +25,61 @@ export default function AdminLayout({
 }) {
   const router = useRouter();
   const pathname = usePathname();
-  const [loading, setLoading] = useState(true);
-  const [adminUser, setAdminUser] = useState<any>(null);
+  const [verifiedPath, setVerifiedPath] = useState<string | null>(null);
+  const [adminUser, setAdminUser] = useState<WebUser | null>(null);
   const [sidebarOpen, setSidebarOpen] = useState(false);
+  const [logoutError, setLogoutError] = useState(false);
 
   useEffect(() => {
-    const verifyAdmin = async () => {
-      const token = localStorage.getItem("pubrush_token");
-      if (!token) {
-        router.push("/login");
-        return;
-      }
-
-      try {
-        const user = await api.getMe();
-        if (user.is_admin) {
+    if (pathname === "/admin/login") return;
+    let request: AbortController | undefined;
+    let expiry: ReturnType<typeof setTimeout>;
+    function verify() {
+      request?.abort();
+      const controller = new AbortController();
+      request = controller;
+      void readWebSession(controller).then(session => {
+        if (request !== controller) return;
+        const user = session?.user;
+        clearTimeout(expiry);
+        if (session && user?.is_admin && !user.is_guest) {
           setAdminUser(user);
-          setLoading(false);
+          setVerifiedPath(pathname);
+          expiry = setTimeout(verify, session.recheckInMs);
         } else {
-          router.push("/profile");
+          setVerifiedPath(null);
+          router.replace(user ? "/profile" : "/admin/login");
         }
-      } catch (error) {
-        localStorage.removeItem("pubrush_token");
-        router.push("/login");
-      }
+      }).catch(() => {
+        if (request !== controller) return;
+        setVerifiedPath(null);
+        router.replace("/admin/login");
+      });
+    }
+    verify();
+    window.addEventListener("focus", verify);
+    return () => {
+      request?.abort();
+      request = undefined;
+      clearTimeout(expiry);
+      window.removeEventListener("focus", verify);
     };
-
-    verifyAdmin();
   }, [pathname, router]);
 
-  const handleLogout = () => {
-    api.logout();
-    router.push("/login");
+  const handleLogout = async () => {
+    try {
+      await api.logout(adminUser?.id);
+      setVerifiedPath(null);
+      router.replace("/login");
+    } catch {
+      setLogoutError(true);
+    }
   };
 
+  if (pathname === "/admin/login") return children;
+
   // Skip rendering sidebar layout if loading
-  if (loading) {
+  if (verifiedPath !== pathname) {
     return (
       <div className="min-h-screen bg-slate-950 text-slate-100 flex flex-col justify-center items-center">
         <div className="flex flex-col items-center gap-4">
@@ -176,6 +196,7 @@ export default function AdminLayout({
 
         {/* Page children */}
         <main className={styles.contentBody}>
+          {logoutError && <p role="alert" className="text-rose-300">Impossible de confirmer la déconnexion. Réessaie.</p>}
           {children}
         </main>
       </div>

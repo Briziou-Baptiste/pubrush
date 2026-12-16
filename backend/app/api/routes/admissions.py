@@ -236,6 +236,9 @@ async def recover_guest_web_session(
     await admissions.admission_resume_limit(request)
     guest, member = approved_guest(db, request_id, key)
     previous = request.cookies.get(web_auth.COOKIE_NAME)
+    session = web_auth.find_session(db, previous)
+    if session is not None and session.user_id == guest.id and session.participant_id == member.id:
+        return web_auth.session_payload(guest, previous, session)
     result = web_auth.start_session(db, request, response, guest, participant_id=member.id)
     if web_auth.valid_secret(previous):
         ws_manager.invalidate_web_sessions({web_auth.digest(previous)})

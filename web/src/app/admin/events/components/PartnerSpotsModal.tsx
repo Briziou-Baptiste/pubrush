@@ -123,7 +123,6 @@ export default function PartnerSpotsModal({
         const results = await api.searchBars(query, lat, lon);
         setSearchResults(results);
       } catch (err) {
-        console.error("Error searching bars:", err);
       }
     }, 300);
 

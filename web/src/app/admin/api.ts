@@ -1,75 +1,59 @@
-import { safeJsonParse } from '../../lib/safeJson';
+import { fetchJsonWithTimeout } from "@/lib/barathon/http";
+import { readWebSession, sessionHeaders, WEB_API, WebApiError, type WebSession } from "@/lib/webSession";
 
-const API_URL = process.env.NEXT_PUBLIC_API_URL || 'https://api.pubrush.com';
-
-function getHeaders() {
-  const token = typeof window !== 'undefined' ? localStorage.getItem('pubrush_token') : null;
-  return {
-    'Content-Type': 'application/json',
-    ...(token ? { 'Authorization': `Bearer ${token}` } : {}),
-  };
-}
-
-export async function request(path: string, options: RequestInit = {}) {
-  const url = `${API_URL}${path}`;
-  const response = await fetch(url, {
-    ...options,
-    headers: {
-      ...getHeaders(),
-      ...options.headers,
-    },
-  });
-
-  const rawText = await response.text().catch(() => '');
-  const data = rawText ? safeJsonParse<any>(rawText, {}) : {};
-
-  if (!response.ok) {
-    throw new Error(data.detail || `HTTP error! status: ${response.status}`);
+export async function request(
+  path: string, options: RequestInit = {}, expectedUserId?: number,
+) {
+  const controller = new AbortController();
+  const method = options.method ?? "GET";
+  const headers = new Headers(options.headers);
+  if (options.body) headers.set("Content-Type", "application/json");
+  if (method !== "GET" && path !== "/auth/login" && path !== "/register") {
+    const csrf = await sessionHeaders(controller, expectedUserId);
+    headers.set("X-CSRF-Token", csrf["X-CSRF-Token"]);
   }
-
-  return data;
+  const result = await fetchJsonWithTimeout<any>(WEB_API + path, {
+    ...options, headers, credentials: "same-origin", cache: "no-store",
+  }, controller, undefined, { parseSuccessBody: path !== "/auth/logout" });
+  if (!result.ok) throw new WebApiError(result.status);
+  return result.data;
 }
 
 export const api = {
-  // Authentication
-  async login(email: string, password: string) {
-    const data = await request('/login', {
-      method: 'POST',
+  async login(email: string, password: string): Promise<WebSession> {
+    return request("/auth/login", {
+      method: "POST",
       body: JSON.stringify({ email, password }),
     });
-    if (data.access_token) {
-      localStorage.setItem('pubrush_token', data.access_token);
-    }
-    return data;
   },
 
   async register(username: string, email: string, password: string) {
-    return request('/register', {
-      method: 'POST',
+    return request("/register", {
+      method: "POST",
       body: JSON.stringify({ username, email, password }),
     });
   },
 
-  logout() {
-    localStorage.removeItem('pubrush_token');
+  async logout(expectedUserId?: number) {
+    try {
+      await request("/auth/logout", { method: "POST" }, expectedUserId);
+    } catch (failure) {
+      if (!(failure instanceof WebApiError && failure.status === 401)) throw failure;
+    }
   },
 
   async getMe() {
-    return request('/me');
+    const session = await readWebSession();
+    if (!session) throw new WebApiError(401);
+    return session.user;
   },
 
   async getMeStats() {
-    return request('/me/stats');
+    return request("/me/stats");
   },
 
-  async deleteAccount() {
-    const data = await request('/me', {
-      method: 'DELETE',
-    });
-    if (typeof window !== 'undefined') {
-      localStorage.removeItem('pubrush_token');
-    }
-    return data;
+  async deleteAccount(expectedUserId: number) {
+    return request("/me", { method: "DELETE" }, expectedUserId);
   },
 
   // Stats

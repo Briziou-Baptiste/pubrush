@@ -1,5 +1,6 @@
 import type { Metadata } from "next";
 import "./globals.css";
+import LegacyWebSessionCleanup from "@/components/LegacyWebSessionCleanup";
 
 export const metadata: Metadata = {
   title: "PubRush - Organisez vos meilleurs barathons entre amis",
@@ -14,7 +15,7 @@ export default function RootLayout({
 }>) {
   return (
     <html lang="fr" className="h-full antialiased font-sans">
-      <body className="min-h-full flex flex-col bg-slate-950 text-slate-100">{children}</body>
+      <body className="min-h-full flex flex-col bg-slate-950 text-slate-100"><LegacyWebSessionCleanup />{children}</body>
     </html>
   );
 }
