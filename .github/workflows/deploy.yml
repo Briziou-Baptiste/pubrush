@@ -176,7 +176,6 @@ jobs:
         if: github.event_name == 'pull_request'
         env:
           NEXT_TELEMETRY_DISABLED: '1'
-          NEXT_PUBLIC_API_URL: http://localhost:18671
         run: |
           set -euo pipefail
           admissions_test_dir="$(mktemp -d)"

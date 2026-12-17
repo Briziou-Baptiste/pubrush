@@ -7,7 +7,7 @@ from sqlalchemy import select
 
 from app.db import SessionLocal
 from app.models import Barathon, BarathonJoinRequest, utc_now
-from app.services import admission_service as admissions
+from app.services import admission_service as admissions, web_auth
 from app.services.websocket_service import websocket_service
 from app.websocket.registry import ws_manager
 
@@ -48,7 +48,7 @@ async def maintain_barathons() -> None:
             if cancelled:
                 changes.setdefault(barathon_id, []).extend(cancelled)
         admissions.prune_requests(db)
-        db.commit()
+        web_auth.prune_expired(db)
 
         for barathon_id, cancelled in changes.items():
             await websocket_service.notify_admissions_changed(db, barathon_id, cancelled)

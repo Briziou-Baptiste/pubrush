@@ -47,7 +47,6 @@ export default function AdminDashboard() {
         const data = await api.getUserRegistrationStats(regPeriod);
         setRegData(data);
       } catch (err) {
-        console.error("Error loading registration stats:", err);
       }
     };
     fetchRegStats();
@@ -60,7 +59,6 @@ export default function AdminDashboard() {
         const data = await api.getAppUsageStats(usagePeriod);
         setUsageData(data);
       } catch (err) {
-        console.error("Error loading usage stats:", err);
       }
     };
     fetchUsageStats();

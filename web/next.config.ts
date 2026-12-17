@@ -23,14 +23,10 @@ const nextConfig: NextConfig = {
         source: "/photo-capture",
         headers: privateNoStoreHeaders,
       },
-      {
-        source: "/join",
+      ...["/join/:path*", "/admin/:path*", "/participants/:path*", "/profile", "/delete-account"].map(source => ({
+        source,
         headers: privateNoStoreHeaders,
-      },
-      {
-        source: "/join/:path*",
-        headers: privateNoStoreHeaders,
-      },
+      })),
       {
         source: "/maplibre-gl-worker.js",
         headers: [

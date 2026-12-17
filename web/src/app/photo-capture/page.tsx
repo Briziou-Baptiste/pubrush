@@ -3,7 +3,7 @@
 import React, { useState, useEffect, useRef } from "react";
 import { Camera, CheckCircle2, AlertCircle, RefreshCw, ArrowLeft, Shield, Lock, Clipboard } from "lucide-react";
 
-const API_URL = process.env.NEXT_PUBLIC_API_URL || "https://api.pubrush.com";
+import { WEB_API } from "@/lib/webSession";
 
 type Step = "CODE" | "CAMERA" | "PREVIEW" | "SUCCESS";
 
@@ -90,15 +90,16 @@ export default function PhotoCapturePage() {
     setError(null);
 
     try {
-      const res = await fetch(`${API_URL}/photo-mystery/claim-upload`, {
+      const res = await fetch(`${WEB_API}/photo-mystery/claim-upload`, {
         method: "POST",
+        credentials: "omit",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ code: cleanCode }),
       });
 
       if (!res.ok) {
-        const errorData = await res.json().catch(() => ({}));
-        throw new Error(errorData.detail || "Code expiré ou invalide. Vérifiez le code dans PubRush.");
+        throw new Error(res.status === 429 ? "Trop de tentatives. Réessayez dans un instant."
+          : "Code expiré ou invalide. Vérifiez le code dans PubRush.");
       }
 
       const data = await res.json();
@@ -215,8 +216,9 @@ export default function PhotoCapturePage() {
       const formData = new FormData();
       formData.append("file", blobToSend, "capture.jpg");
 
-      const res = await fetch(`${API_URL}/photo-mystery/upload`, {
+      const res = await fetch(`${WEB_API}/photo-mystery/upload`, {
         method: "POST",
+        credentials: "omit",
         headers: {
           Authorization: `Bearer ${uploadToken}`,
         },
@@ -224,8 +226,7 @@ export default function PhotoCapturePage() {
       });
 
       if (!res.ok) {
-        const errorData = await res.json().catch(() => ({}));
-        throw new Error(errorData.detail || "Échec de l'envoi de la photo.");
+        throw new Error(res.status === 413 ? "La photo est trop volumineuse." : "Échec de l'envoi de la photo.");
       }
 
       // Clear memory references

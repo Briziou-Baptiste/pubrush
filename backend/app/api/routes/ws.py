@@ -5,7 +5,7 @@ from fastapi import APIRouter, Depends, WebSocket
 from sqlalchemy.orm import Session
 from app.db import get_db
 from app.models import BarathonJoinRequest
-from app.security import decode_access_token
+from app.services import web_auth
 from app.services.admission_service import request_state
 from fastapi.websockets import WebSocketDisconnect
 from app.websocket.auth import authenticate_websocket
@@ -16,19 +16,28 @@ from app.services.barathon_service import get_barathon_participant_info
 logger = logging.getLogger(__name__)
 router = APIRouter()
 
+def _web_socket_options(session):
+    if session is None:
+        return {}
+    return {
+        "session_digest": session.digest, "expires_at": session.expires_at,
+        "subprotocol": web_auth.WS_PROTOCOL,
+    }
+
+
 @router.websocket("/ws/me")
 async def ws_me(websocket: WebSocket):
     logger.debug("[WS][ROUTE] /ws/me connection attempt")
 
-    user = await authenticate_websocket(websocket)
-    if not user:
-        logger.debug("[WS][ROUTE] authentication failed")
+    user, session = await authenticate_websocket(websocket, "me")
+    if user is None:
+        await websocket.close(code=1008)
         return
 
     logger.debug("[WS][ROUTE] authenticated user_id=%s", user.id)
 
     try:
-        await ws_manager.connect_user(user.id, websocket)
+        await ws_manager.connect_user(user.id, websocket, **_web_socket_options(session))
         while True:
             data = await ws_manager.receive(websocket)
             if data.get("type") == "PING":
@@ -50,8 +59,9 @@ def _pong(websocket, data, room):
 
 @router.websocket("/ws/barathons/{barathon_id}")
 async def ws_barathon(websocket: WebSocket, barathon_id: int):
-    user = await authenticate_websocket(websocket)
-    if not user:
+    user, session = await authenticate_websocket(websocket, f"barathon:{barathon_id}")
+    if user is None:
+        await websocket.close(code=1008)
         return
 
     b_status, allowed = await get_barathon_participant_info(barathon_id=barathon_id, user_id=user.id)
@@ -64,7 +74,7 @@ async def ws_barathon(websocket: WebSocket, barathon_id: int):
         return
 
     try:
-        await ws_manager.connect_barathon(barathon_id, user.id, websocket)
+        await ws_manager.connect_barathon(barathon_id, user.id, websocket, **_web_socket_options(session))
         if b_status == "started":
             locations = ws_manager.get_barathon_locations(barathon_id)
             if locations:
@@ -130,19 +140,24 @@ async def ws_barathon(websocket: WebSocket, barathon_id: int):
 
 @router.websocket("/ws/admissions/{request_id}")
 async def ws_admission(websocket: WebSocket, request_id: str, db: Session = Depends(get_db)):
-    origin = websocket.headers.get("origin")
-    if origin is not None and origin not in websocket.app.state.allowed_origins:
+    origins = websocket.headers.getlist("origin")
+    allowed_origins = websocket.app.state.allowed_origins | {
+        websocket.app.state.web_origin, websocket.app.state.native_ws_origin,
+    }
+    if origins and (len(origins) != 1 or origins[0] not in allowed_origins):
         await websocket.close(code=1008)
         return
-    ticket = websocket.query_params.get("ticket", "")
-    claims = decode_access_token(ticket, admission_ticket=True) if len(ticket) <= 1024 else None
-    if not claims or claims.get("request_id") != request_id:
+    tickets = websocket.query_params.getlist("ticket")
+    if len(tickets) != 1 or not web_auth.valid_secret(tickets[0]):
         await websocket.close(code=1008)
         return
     request = db.get(BarathonJoinRequest, request_id)
-    allowed = request is not None and request.guest_name is not None and request_state(request) == "pending"
-    db.rollback()
-    if not allowed:
+    if request is None or request.guest_name is None or request_state(request) != "pending":
+        db.rollback()
+        await websocket.close(code=1008)
+        return
+    expires_at = request.expires_at
+    if not web_auth.consume_ticket(db, tickets[0], "admission", admission_id=request_id):
         await websocket.close(code=1008)
         return
     channel = f"admission:{request_id}"
@@ -152,7 +167,7 @@ async def ws_admission(websocket: WebSocket, request_id: str, db: Session = Depe
 
     # Registration happens before the first yield in connect_user, including during accept.
     try:
-        await ws_manager.connect_user(channel, websocket)
+        await ws_manager.connect_user(channel, websocket, expires_at=expires_at)
         while True:
             data = await ws_manager.receive(websocket)
             if isinstance(data, dict) and data.get("type") == "PING":

@@ -5,7 +5,6 @@ import { flushSync } from "react-dom";
 import dynamic from "next/dynamic";
 import Link from "next/link";
 import {
-  AlertCircle,
   Beer,
   CheckCircle2,
   ExternalLink,
@@ -16,11 +15,9 @@ import {
   Map as MapIcon,
   MapPin,
   Navigation,
-  PartyPopper,
   Radio,
   RefreshCw,
   ShieldAlert,
-  Smartphone,
   Sparkles,
   Users,
   WifiOff,
@@ -47,7 +44,6 @@ import {
   isTerminalBarathonStatus,
   isValidCoordinate,
   pruneStaleFriendLocations,
-  sanitizeGuestSessionForStorage,
   sortStops,
 } from "@/lib/barathon/types";
 import {
@@ -69,6 +65,7 @@ import {
   type StopTimerSample,
 } from "@/lib/barathon/stopTimer";
 import StopTimer from "@/components/barathon/StopTimer";
+import { authenticatedSocket, WEB_API } from "@/lib/webSession";
 import type { ConfirmedGuest } from "@/components/admissions/GuestAdmission";
 
 const GuestBarathonMap = dynamic(
@@ -83,36 +80,22 @@ const GuestBarathonMap = dynamic(
   }
 );
 
-const API_BASE_URL =
-  process.env.NEXT_PUBLIC_API_URL || "https://api.pubrush.com";
-
 const FRESHNESS_TICK_INTERVAL_MS = 10_000;
 const MAX_PENDING_LOCATIONS = 100;
 
-function getGuestStorageKey(code: string): string {
-  return `pubrush_guest_${code}`;
-}
-
 function makeSessionKey(session: GuestSession | null): string | null {
   if (!session) return null;
-  return `${session.user_id}:${session.barathon_id}:${session.token}`;
+  return `${session.user_id}:${session.barathon_id}`;
 }
 
 export default function GuestBarathon({ code, initial, onReset }: {
   code: string;
-  initial: ConfirmedGuest | null;
+  initial: ConfirmedGuest;
   onReset: () => void;
 }) {
-  const [preview, setPreview] = useState<BarathonPreviewByCode | null>(initial?.preview ?? null);
-  const [loading, setLoading] = useState(!initial);
-  const [fetchError, setFetchError] = useState<string | null>(null);
-
-  const [usernameInput, setUsernameInput] = useState("");
-  const [joining, setJoining] = useState(false);
-  const [joinError, setJoinError] = useState<string | null>(null);
-
-  const [session, setSession] = useState<GuestSession | null>(initial?.session ?? null);
-  const [stops, setStops] = useState<BarathonStop[]>(initial?.stops ?? []);
+  const [preview, setPreview] = useState(initial.preview);
+  const [session, setSession] = useState(initial.session);
+  const [stops, setStops] = useState(initial.stops);
   const [timerSample, setTimerSample] = useState<{
     epoch: number;
     value: StopTimerSample;
@@ -145,10 +128,8 @@ export default function GuestBarathon({ code, initial, onReset }: {
 
   const wsClientRef = useRef<BarathonWsClient | null>(null);
   const mountedRef = useRef(true);
-  const previewAbortRef = useRef<AbortController | null>(null);
   const reconcileAbortRef = useRef<AbortController | null>(null);
   const roleAbortRef = useRef<AbortController | null>(null);
-  const joinAbortRef = useRef<AbortController | null>(null);
   const inFlightReconcileRef = useRef<{
     seq: number;
     code: string;
@@ -235,15 +216,6 @@ export default function GuestBarathon({ code, initial, onReset }: {
     });
   }, []);
 
-  const clearStoredSession = useCallback((targetCode: string) => {
-    if (!targetCode) return;
-    try {
-      localStorage.removeItem(getGuestStorageKey(targetCode));
-    } catch {
-      // Ignore storage removal errors
-    }
-  }, []);
-
   const abortInFlightReconcileAndRole = useCallback(() => {
     reconcileAbortRef.current?.abort();
     reconcileAbortRef.current = null;
@@ -253,10 +225,6 @@ export default function GuestBarathon({ code, initial, onReset }: {
   }, []);
 
   const abortAllSessionRequests = useCallback(() => {
-    previewAbortRef.current?.abort();
-    previewAbortRef.current = null;
-    joinAbortRef.current?.abort();
-    joinAbortRef.current = null;
     abortInFlightReconcileAndRole();
   }, [abortInFlightReconcileAndRole]);
 
@@ -304,7 +272,7 @@ export default function GuestBarathon({ code, initial, onReset }: {
   );
 
   const lockRevokedState = useCallback(
-    (message: string, targetCode?: string) => {
+    (message: string) => {
       if (terminalLockedRef.current) return;
       revokedRef.current = true;
       sessionEpochRef.current += 1;
@@ -319,10 +287,9 @@ export default function GuestBarathon({ code, initial, onReset }: {
       clearPendingLocations();
       setSharedLocations({});
       setWsStatus("revoked");
-      clearStoredSession(targetCode ?? codeRef.current);
       wsClientRef.current?.stopPermanent("revoked");
     },
-    [abortAllSessionRequests, clearPendingLocations, clearStoredSession]
+    [abortAllSessionRequests, clearPendingLocations]
   );
 
   // Cleanup timers and pending requests on unmount
@@ -341,201 +308,6 @@ export default function GuestBarathon({ code, initial, onReset }: {
     };
   }, [abortAllSessionRequests]);
 
-  // Reset per-code state and restore guest session from localStorage on code change
-  useEffect(() => {
-    abortAllSessionRequests();
-    sessionEpochRef.current += 1;
-    stateVersionRef.current += 1;
-    needsCatchupReconcileRef.current = false;
-    hasOpenedWsOnceRef.current = false;
-    roleFetchedRef.current = false;
-    terminalLockedRef.current = false;
-    revokedRef.current = false;
-    setTerminalLocked(false);
-    setRevokedMessage(null);
-    clearPendingLocations();
-    setSharedLocations({});
-    setWsStatus("idle");
-
-    if (initial) return;
-    if (!code) {
-      setSession(null);
-      return;
-    }
-    try {
-      const saved = localStorage.getItem(getGuestStorageKey(code));
-      if (!saved) {
-        setSession(null);
-        return;
-      }
-      const parsed = JSON.parse(saved) as Partial<GuestSession>;
-      if (
-        typeof parsed?.token === "string" &&
-        parsed.token.length > 0 &&
-        typeof parsed?.username === "string" &&
-        parsed.username.length > 0 &&
-        typeof parsed?.user_id === "number" &&
-        typeof parsed?.barathon_id === "number"
-      ) {
-        const cleanSession = sanitizeGuestSessionForStorage({
-          token: parsed.token,
-          user_id: parsed.user_id,
-          username: parsed.username,
-          barathon_id: parsed.barathon_id,
-          barathon_name: parsed.barathon_name || "",
-          assigned_role: parsed.assigned_role ?? null,
-        });
-        sessionRef.current = cleanSession;
-        sessionKeyRef.current = makeSessionKey(cleanSession);
-        setSession(cleanSession);
-      } else {
-        setSession(null);
-      }
-    } catch {
-      setSession(null);
-    }
-  }, [code, initial, abortAllSessionRequests, clearPendingLocations]);
-
-  // Load public barathon preview by join code (strictly guarded against late/stale responses)
-  const loadPreview = useCallback(
-    async (silent = false) => {
-      if (initial) return;
-      const codeAtStart = codeRef.current;
-      if (!codeAtStart) {
-        setFetchError("Code d'invitation manquant.");
-        setLoading(false);
-        return;
-      }
-      if (terminalLockedRef.current) {
-        if (!silent) setLoading(false);
-        return;
-      }
-
-      previewAbortRef.current?.abort();
-      const controller = new AbortController();
-      previewAbortRef.current = controller;
-      const versionAtStart = stateVersionRef.current;
-
-      try {
-        if (!silent) setLoading(true);
-        const res = await fetchJsonWithTimeout<
-          BarathonPreviewByCode & { detail?: string }
-        >(
-          `${API_BASE_URL}/barathons/by-code/${encodeURIComponent(codeAtStart)}`,
-          { cache: "no-store" },
-          controller,
-          REST_TIMEOUT_MS,
-          { parseErrorBody: true }
-        );
-
-        // Discard if unmounted, code changed, or terminal state locked while request + body were in flight
-        if (
-          !mountedRef.current ||
-          codeRef.current !== codeAtStart ||
-          terminalLockedRef.current
-        ) {
-          return;
-        }
-
-        if (!res.ok || !res.data) {
-          const detailMsg = res.data?.detail;
-          if (res.status === 404) {
-            throw new Error(
-              detailMsg ||
-                "Ce barathon n'existe pas ou ce code d'invitation est invalide."
-            );
-          }
-          throw new Error(
-            detailMsg || "Impossible de charger les informations du barathon."
-          );
-        }
-
-        const data = res.data as BarathonPreviewByCode;
-
-        // Enforce strict per-barathon session isolation
-        const currentSession = sessionRef.current;
-        if (currentSession && currentSession.barathon_id !== data.id) {
-          clearStoredSession(codeAtStart);
-          sessionEpochRef.current += 1;
-          sessionRef.current = null;
-          sessionKeyRef.current = null;
-          setSession(null);
-        }
-
-        // Terminal status is irreversible: a late non-terminal preview can NEVER reopen a closed session.
-        if (terminalLockedRef.current) {
-          return;
-        }
-
-        if (isTerminalBarathonStatus(data.status)) {
-          setPreview(data);
-          setFetchError(null);
-          setLastSyncAt(Date.now());
-          if (sessionRef.current) {
-            lockTerminalState(data.status);
-          }
-          return;
-        }
-
-        // If an authenticated session is already active and business state moved ahead via WS/REST,
-        // only fill missing public metadata (creator_username) without downgrading status.
-        if (
-          sessionRef.current &&
-          previewRef.current &&
-          versionAtStart !== stateVersionRef.current
-        ) {
-          setPreview((prev) =>
-            prev
-              ? {
-                  ...prev,
-                  creator_username:
-                    data.creator_username || prev.creator_username,
-                }
-              : data
-          );
-          return;
-        }
-
-        setPreview((prev) => {
-          if (prev && isTerminalBarathonStatus(prev.status)) {
-            return prev;
-          }
-          return data;
-        });
-        setFetchError(null);
-        setLastSyncAt(Date.now());
-      } catch (err: unknown) {
-        if (isAbortError(err)) {
-          return;
-        }
-        if (
-          mountedRef.current &&
-          !silent &&
-          !previewRef.current &&
-          codeRef.current === codeAtStart
-        ) {
-          setFetchError(
-            err instanceof Error
-              ? err.message
-              : "Impossible de joindre le serveur. Vérifie ta connexion."
-          );
-        }
-      } finally {
-        if (previewAbortRef.current === controller) {
-          previewAbortRef.current = null;
-        }
-        if (mountedRef.current && !silent && codeRef.current === codeAtStart) {
-          setLoading(false);
-        }
-      }
-    },
-    [initial, clearStoredSession, lockTerminalState]
-  );
-
-  useEffect(() => {
-    void loadPreview(false);
-  }, [code, loadPreview]);
-
   // Bounded, coalesced, epoch- & version-guarded authenticated REST reconciliation
   const reconcileBarathonState = useCallback(
     async (
@@ -553,7 +325,7 @@ export default function GuestBarathon({ code, initial, onReset }: {
 
       if (
         !mountedRef.current ||
-        !activeSession?.token ||
+        !activeSession ||
         !sessionKeyAtStart ||
         !targetBarathonId
       ) {
@@ -607,13 +379,8 @@ export default function GuestBarathon({ code, initial, onReset }: {
         try {
           const sent = sampleStopTimerClock();
           const res = await fetchJsonWithTimeout<BarathonDetail>(
-            `${API_BASE_URL}/barathons/${targetBarathonId}`,
-            {
-              headers: {
-                Authorization: `Bearer ${activeSession.token}`,
-              },
-              cache: "no-store",
-            },
+            `${WEB_API}/barathons/${targetBarathonId}`,
+            { credentials: "same-origin", cache: "no-store" },
             controller,
             REST_TIMEOUT_MS,
             { parseSuccessBody: true, parseErrorBody: false }
@@ -641,7 +408,7 @@ export default function GuestBarathon({ code, initial, onReset }: {
               res.status === 404
                 ? "Ce barathon a été supprimé ou n'existe plus."
                 : "Ta session a expiré ou tu as été retiré de ce barathon par l'organisateur.";
-            lockRevokedState(msg, codeAtStart);
+            lockRevokedState(msg);
             return "revoked";
           }
 
@@ -753,20 +520,15 @@ export default function GuestBarathon({ code, initial, onReset }: {
               const roleRes = await fetchJsonWithTimeout<{
                 role?: string | null;
               }>(
-                `${API_BASE_URL}/barathons/${targetBarathonId}/my-role`,
-                {
-                  headers: {
-                    Authorization: `Bearer ${activeSession.token}`,
-                  },
-                  cache: "no-store",
-                },
+                `${WEB_API}/barathons/${targetBarathonId}/my-role`,
+                { credentials: "same-origin", cache: "no-store" },
                 roleController,
                 REST_TIMEOUT_MS,
                 { parseSuccessBody: true, parseErrorBody: false }
               );
 
               // Strict post-await validation AFTER BOTH fetch() AND res.json() complete:
-              // guarantees a revoked/terminated/switched session NEVER rewrites JWT to localStorage.
+              // prevents a stale response from rebuilding a revoked or terminal guest state.
               if (
                 roleController.signal.aborted ||
                 !isSessionContextValidForWrite(sessionCtx)
@@ -787,7 +549,7 @@ export default function GuestBarathon({ code, initial, onReset }: {
                   roleRes.status === 404
                     ? "Ce barathon a été supprimé ou n'existe plus."
                     : "Ta session a expiré ou tu as été retiré de ce barathon par l'organisateur.";
-                lockRevokedState(msg, codeAtStart);
+                lockRevokedState(msg);
                 return "revoked";
               }
 
@@ -798,21 +560,10 @@ export default function GuestBarathon({ code, initial, onReset }: {
                   nextRole !== (activeSession.assigned_role ?? null) &&
                   isSessionContextValidForWrite(sessionCtx)
                 ) {
-                  const updatedSession = sanitizeGuestSessionForStorage({
-                    ...activeSession,
-                    assigned_role: nextRole,
-                  });
+                  const updatedSession = { ...activeSession, assigned_role: nextRole };
                   sessionRef.current = updatedSession;
                   sessionKeyRef.current = makeSessionKey(updatedSession);
                   setSession(updatedSession);
-                  try {
-                    if (!initial || initial.legacy) localStorage.setItem(
-                      getGuestStorageKey(codeAtStart),
-                      JSON.stringify(updatedSession)
-                    );
-                  } catch {
-                    // Ignore storage write errors
-                  }
                 }
               }
             } catch {
@@ -861,7 +612,6 @@ export default function GuestBarathon({ code, initial, onReset }: {
     },
     [
       abortInFlightReconcileAndRole,
-      initial,
       isSessionContextValidForWrite,
       lockRevokedState,
       lockTerminalState,
@@ -873,7 +623,7 @@ export default function GuestBarathon({ code, initial, onReset }: {
   }, [reconcileBarathonState]);
 
   useEffect(() => {
-    if (!session?.token || isTerminal || isRevoked) return;
+    if (!session.user_id || isTerminal || isRevoked) return;
     function invalidateTimer() {
       timerClockEpoch.current += 1;
       setTimerSample(null);
@@ -895,7 +645,7 @@ export default function GuestBarathon({ code, initial, onReset }: {
       window.removeEventListener("pagehide", invalidateTimer);
       window.removeEventListener("pageshow", refreshOnResume);
     };
-  }, [session?.token, isTerminal, isRevoked, reconcileBarathonState]);
+  }, [session.user_id, isTerminal, isRevoked, reconcileBarathonState]);
 
   const timer = timerSample?.epoch === sessionEpochRef.current ? timerSample.value : null;
   useEffect(() => {
@@ -942,7 +692,6 @@ export default function GuestBarathon({ code, initial, onReset }: {
           stateVersionRef.current += 1;
           needsCatchupReconcileRef.current = true;
           abortInFlightReconcileAndRole();
-          previewAbortRef.current?.abort();
           setPreview((prev) =>
             prev && !isTerminalBarathonStatus(prev.status)
               ? { ...prev, status: "started" }
@@ -1180,8 +929,8 @@ export default function GuestBarathon({ code, initial, onReset }: {
     ]
   );
 
-  // Synchronous close hook: cuts GPS, drops "En direct", and invalidates revoked JWT
-  // BEFORE any async REST call runs (guarantees REST failure/hang cannot leak GPS or tokens).
+  // Synchronous close hook: cuts GPS, drops "En direct", and invalidates the revoked session
+  // BEFORE any async REST call runs (guarantees REST failure/hang cannot restart GPS).
   const handleImmediateWsClose = useCallback(
     (info: ImmediateCloseInfo) => {
       if (info.isTerminal || info.code === 1000) {
@@ -1202,13 +951,13 @@ export default function GuestBarathon({ code, initial, onReset }: {
 
   // Initial authenticated REST reconciliation when session & preview are available
   useEffect(() => {
-    if (!session?.token || !preview?.id || isTerminal || isRevoked) return;
+    if (!session.user_id || !preview?.id || isTerminal || isRevoked) return;
     void reconcileBarathonState("open", undefined, session, preview.id);
-  }, [session?.token, preview?.id, isTerminal, isRevoked, reconcileBarathonState]);
+  }, [session.user_id, preview?.id, isTerminal, isRevoked, reconcileBarathonState]);
 
   // Resilient WebSocket lifecycle (strictly one active client; never started if terminal/revoked)
   useEffect(() => {
-    if (!session?.token || !preview?.id) return;
+    if (!session.user_id || !preview?.id) return;
     if (terminalLockedRef.current || isTerminalBarathonStatus(preview.status)) {
       setSharedLocations({});
       setWsStatus("closed_terminal");
@@ -1221,9 +970,7 @@ export default function GuestBarathon({ code, initial, onReset }: {
     }
 
     const client = new BarathonWsClient({
-      apiBaseUrl: API_BASE_URL,
-      barathonId: preview.id,
-      token: session.token,
+      acquireTarget: signal => authenticatedSocket({ scope: "barathon", barathon_id: preview.id }, signal, session.user_id),
       clockTracker: getClockTracker(),
       onMessage: handleWsMessage,
       onImmediateClose: handleImmediateWsClose,
@@ -1279,7 +1026,7 @@ export default function GuestBarathon({ code, initial, onReset }: {
       }
     };
   }, [
-    session?.token,
+    session.user_id,
     preview?.id,
     isTerminal,
     revokedMessage,
@@ -1325,182 +1072,6 @@ export default function GuestBarathon({ code, initial, onReset }: {
     return () => clearTimeout(timer);
   }, [sharedLocations, clearPendingLocations, getClockTracker]);
 
-  // Handle guest join submission
-  async function handleJoinSubmit(e: React.FormEvent) {
-    e.preventDefault();
-    const cleanUsername = usernameInput.trim();
-    if (cleanUsername.length < 2) {
-      setJoinError("Merci d'indiquer un prénom ou pseudo (au moins 2 caractères).");
-      return;
-    }
-
-    const codeAtStart = codeRef.current;
-    joinAbortRef.current?.abort();
-    const controller = new AbortController();
-    joinAbortRef.current = controller;
-
-    try {
-      setJoining(true);
-      setJoinError(null);
-
-      const res = await fetchJsonWithTimeout<{
-        detail?: string;
-        access_token?: string;
-        user?: { id: number; username: string };
-        barathon?: { id: number; name: string; status?: string; stops?: BarathonStop[] };
-      }>(
-        `${API_BASE_URL}/barathons/join-guest`,
-        {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            join_code: codeAtStart,
-            username: cleanUsername,
-          }),
-        },
-        controller,
-        REST_TIMEOUT_MS,
-        { parseSuccessBody: true, parseErrorBody: true }
-      );
-
-      if (
-        !mountedRef.current ||
-        controller.signal.aborted ||
-        codeRef.current !== codeAtStart
-      ) {
-        return;
-      }
-
-      if (!res.ok) {
-        const errDetail = res.data?.detail;
-        const errCode = res.headers?.get?.("X-Error-Code");
-        if (res.status === 409 || errCode === "GUEST_USERNAME_TAKEN") {
-          throw new Error(
-            "Ce pseudo est déjà utilisé dans ce barathon. Choisis-en un autre ou ajoute ton initiale."
-          );
-        }
-        if (res.status === 404) {
-          throw new Error("Code d'invitation invalide ou introuvable.");
-        }
-        if (res.status === 400) {
-          throw new Error(
-            errDetail || "Impossible de rejoindre ce barathon."
-          );
-        }
-        throw new Error(
-          errDetail || "Impossible de rejoindre ce barathon pour le moment."
-        );
-      }
-
-      const joinData = res.data;
-      if (
-        !joinData?.access_token ||
-        !joinData?.user ||
-        !joinData?.barathon
-      ) {
-        throw new Error("Réponse invalide du serveur.");
-      }
-
-      // Abort any older public preview request now that we are authenticated
-      previewAbortRef.current?.abort();
-      previewAbortRef.current = null;
-      sessionEpochRef.current += 1;
-      stateVersionRef.current += 1;
-      needsCatchupReconcileRef.current = false;
-      roleFetchedRef.current = false;
-
-      const newSession = sanitizeGuestSessionForStorage({
-        token: joinData.access_token,
-        user_id: joinData.user.id,
-        username: joinData.user.username,
-        barathon_id: joinData.barathon.id,
-        barathon_name: joinData.barathon.name,
-        assigned_role: null,
-      });
-
-      try {
-        localStorage.setItem(
-          getGuestStorageKey(codeAtStart),
-          JSON.stringify(newSession)
-        );
-      } catch {
-        // Ignore storage write errors (e.g. private browsing quota)
-      }
-
-      const initialStops = sortStops(
-        Array.isArray(joinData.barathon?.stops) ? joinData.barathon.stops : []
-      );
-      stopsRef.current = initialStops;
-      sessionRef.current = newSession;
-      sessionKeyRef.current = makeSessionKey(newSession);
-      revokedRef.current = false;
-      terminalLockedRef.current = false;
-      setStops(initialStops);
-      setRevokedMessage(null);
-      setTerminalLocked(false);
-      setSession(newSession);
-      setLastSyncAt(Date.now());
-      if (joinData.barathon?.status) {
-        setPreview((prev) =>
-          prev
-            ? {
-                ...prev,
-                status: joinData.barathon!.status!,
-                stops_count: initialStops.length || prev.stops_count,
-                participants_count: prev.participants_count + 1,
-              }
-            : prev
-        );
-      }
-      showToast(`Bienvenue dans le barathon, ${newSession.username} ! 🍻`);
-    } catch (err: unknown) {
-      if (isAbortError(err) && !mountedRef.current) {
-        return;
-      }
-      if (mountedRef.current && codeRef.current === codeAtStart) {
-        setJoinError(
-          isAbortError(err)
-            ? "Le serveur met trop de temps à répondre. Vérifie ta connexion et réessaie."
-            : err instanceof Error
-            ? err.message
-            : "Erreur de connexion. Vérifie ton réseau et réessaie."
-        );
-      }
-    } finally {
-      if (joinAbortRef.current === controller) {
-        joinAbortRef.current = null;
-      }
-      if (mountedRef.current) {
-        setJoining(false);
-      }
-    }
-  }
-
-  function handleResetRevokedSession() {
-    if (initial) {
-      onReset();
-      return;
-    }
-    abortAllSessionRequests();
-    clearStoredSession(code);
-    sessionEpochRef.current += 1;
-    stateVersionRef.current += 1;
-    needsCatchupReconcileRef.current = false;
-    hasOpenedWsOnceRef.current = false;
-    roleFetchedRef.current = false;
-    terminalLockedRef.current = false;
-    revokedRef.current = false;
-    setTerminalLocked(false);
-    setRevokedMessage(null);
-    sessionRef.current = null;
-    sessionKeyRef.current = null;
-    setSession(null);
-    clearPendingLocations();
-    setSharedLocations({});
-    setWsStatus("idle");
-    void loadPreview(false);
-  }
-
   const orderedStops = useMemo(() => sortStops(stops), [stops]);
   const currentStop = useMemo(
     () => findCurrentStop(orderedStops),
@@ -1537,51 +1108,6 @@ export default function GuestBarathon({ code, initial, onReset }: {
     () => Object.values(friendsLocations),
     [friendsLocations]
   );
-
-  // Loading state
-  if (loading) {
-    return (
-      <div className="min-h-screen bg-slate-950 flex flex-col items-center justify-center p-4">
-        <div className="w-16 h-16 rounded-2xl bg-amber-500/10 border border-amber-500/20 flex items-center justify-center animate-bounce mb-4">
-          <Beer className="w-8 h-8 text-amber-400" aria-hidden="true" />
-        </div>
-        <p className="text-slate-400 text-sm font-medium animate-pulse">
-          Chargement du barathon…
-        </p>
-      </div>
-    );
-  }
-
-  // Error / Not found state
-  if (fetchError || !preview) {
-    return (
-      <div className="min-h-screen bg-slate-950 flex flex-col items-center justify-center p-6 text-center">
-        <div className="w-16 h-16 rounded-2xl bg-red-500/10 border border-red-500/20 flex items-center justify-center mb-4">
-          <AlertCircle className="w-8 h-8 text-red-400" aria-hidden="true" />
-        </div>
-        <h1 className="text-xl font-bold text-white text-balance mb-2">
-          Barathon introuvable
-        </h1>
-        <p className="text-slate-400 text-sm text-pretty max-w-xs mb-6">
-          {fetchError || "Le code d'invitation n'est pas valide ou a expiré."}
-        </p>
-        <div className="flex flex-wrap items-center justify-center gap-3">
-          <Link
-            href="/join"
-            className="min-h-[44px] px-5 py-2.5 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 text-sm font-bold inline-flex items-center transition"
-          >
-            Saisir un autre code
-          </Link>
-          <Link
-            href="/"
-            className="min-h-[44px] px-5 py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 text-sm font-medium inline-flex items-center transition"
-          >
-            Accueil
-          </Link>
-        </div>
-      </div>
-    );
-  }
 
   const connectionBadge = (() => {
     if (isTerminal) {
@@ -1697,194 +1223,6 @@ export default function GuestBarathon({ code, initial, onReset }: {
 
       {/* Main Content Area */}
       <main className="w-full max-w-md px-4 py-5 flex-1 flex flex-col">
-        {!session ? (
-          /* ==================================================================== */
-          /* STATE A: PRE-JOIN INVITATION                                         */
-          /* ==================================================================== */
-          <div className="flex flex-col gap-5">
-            {/* Header invitation card */}
-            <div className="relative overflow-hidden rounded-3xl bg-gradient-to-b from-slate-900 via-slate-900/90 to-slate-950 border border-slate-800/80 p-6 shadow-2xl">
-              <div className="absolute top-0 right-0 w-36 h-36 bg-amber-500/10 rounded-full blur-2xl pointer-events-none" />
-
-              <div className="flex flex-wrap items-center justify-between gap-2 mb-4">
-                <div className="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-amber-500/10 border border-amber-500/20 text-amber-400 text-xs font-semibold">
-                  <PartyPopper className="w-3.5 h-3.5" aria-hidden="true" />
-                  <span>Invitation à rejoindre</span>
-                </div>
-                <span
-                  className={`text-[11px] font-bold px-2.5 py-1 rounded-full border ${
-                    preview.status === "started"
-                      ? "bg-emerald-500/10 text-emerald-400 border-emerald-500/20"
-                      : isTerminal
-                      ? "bg-slate-800 text-slate-300 border-slate-700"
-                      : "bg-blue-500/10 text-blue-300 border-blue-500/20"
-                  }`}
-                >
-                  {preview.status === "started"
-                    ? "En cours"
-                    : isTerminal
-                    ? "Terminé"
-                    : "Planifié"}
-                </span>
-              </div>
-
-              <h1 className="text-2xl font-black text-white tracking-tight text-balance mb-2">
-                {preview.name}
-              </h1>
-
-              <p className="text-sm text-slate-400 mb-5">
-                Organisé par{" "}
-                <span className="text-amber-400 font-semibold">
-                  {preview.creator_username}
-                </span>
-              </p>
-
-              {/* Quick stats pills */}
-              <div className="grid grid-cols-2 gap-3 pt-3 border-t border-slate-800/80">
-                <div className="flex items-center gap-3 bg-slate-950/60 p-3 rounded-xl border border-slate-800/50">
-                  <div className="w-8 h-8 rounded-lg bg-amber-500/10 flex items-center justify-center text-amber-400">
-                    <Beer className="w-4 h-4" aria-hidden="true" />
-                  </div>
-                  <div>
-                    <div className="text-base font-bold text-white">
-                      {preview.stops_count}
-                    </div>
-                    <div className="text-xs text-slate-400">Bars prévus</div>
-                  </div>
-                </div>
-
-                <div className="flex items-center gap-3 bg-slate-950/60 p-3 rounded-xl border border-slate-800/50">
-                  <div className="w-8 h-8 rounded-lg bg-blue-500/10 flex items-center justify-center text-blue-400">
-                    <Users className="w-4 h-4" aria-hidden="true" />
-                  </div>
-                  <div>
-                    <div className="text-base font-bold text-white">
-                      {preview.participants_count}
-                    </div>
-                    <div className="text-xs text-slate-400">Amis présents</div>
-                  </div>
-                </div>
-              </div>
-            </div>
-
-            {isTerminal ? (
-              <div className="rounded-3xl bg-slate-900/80 border border-slate-800 p-6 text-center">
-                <Flag
-                  className="w-8 h-8 text-amber-400 mx-auto mb-3"
-                  aria-hidden="true"
-                />
-                <h2 className="text-base font-bold text-white mb-1">
-                  Ce barathon est terminé
-                </h2>
-                <p className="text-xs text-slate-400 text-pretty mb-4">
-                  Les inscriptions invitées sont closes pour cette soirée.
-                </p>
-                <Link
-                  href="/join"
-                  className="min-h-[44px] px-4 py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-semibold inline-flex items-center transition"
-                >
-                  Rejoindre un autre barathon
-                </Link>
-              </div>
-            ) : (
-              /* Quick Guest Join Form */
-              <div className="rounded-3xl bg-slate-900/70 border border-slate-800/80 p-6 shadow-xl backdrop-blur-md">
-                <h2 className="text-base font-bold text-white mb-1">
-                  Rejoins la fête en 1 seconde !
-                </h2>
-                <p className="text-xs text-slate-400 text-pretty mb-4">
-                  Aucun compte ni application requis. Indique juste ton prénom ou pseudo pour jouer avec le groupe.
-                </p>
-
-                <form
-                  onSubmit={handleJoinSubmit}
-                  className="flex flex-col gap-3"
-                  noValidate
-                >
-                  <div>
-                    <label
-                      htmlFor="username"
-                      className="block text-xs font-semibold text-slate-300 mb-1.5"
-                    >
-                      Ton prénom ou pseudo
-                    </label>
-                    <input
-                      id="username"
-                      name="username"
-                      type="text"
-                      required
-                      minLength={2}
-                      maxLength={30}
-                      autoComplete="nickname"
-                      placeholder="Ex : Sophie, Thomas, Alex…"
-                      value={usernameInput}
-                      onChange={(e) => {
-                        setUsernameInput(e.target.value);
-                        if (joinError) setJoinError(null);
-                      }}
-                      aria-invalid={joinError ? "true" : "false"}
-                      aria-describedby={joinError ? "join-error" : undefined}
-                      className="w-full min-h-[48px] px-4 py-3 rounded-xl bg-slate-950 border border-slate-700/80 text-white placeholder-slate-500 focus:outline-none focus:border-amber-400 focus:ring-1 focus:ring-amber-400 text-base transition"
-                    />
-                  </div>
-
-                  {joinError && (
-                    <p
-                      id="join-error"
-                      role="alert"
-                      className="text-xs text-red-400 font-medium"
-                    >
-                      {joinError}
-                    </p>
-                  )}
-
-                  <button
-                    type="submit"
-                    disabled={joining || usernameInput.trim().length < 2}
-                    className="w-full min-h-[48px] mt-1 py-3.5 px-4 rounded-xl bg-gradient-to-r from-amber-500 to-amber-600 hover:from-amber-400 hover:to-amber-500 text-slate-950 font-bold text-sm shadow-lg shadow-amber-500/25 transition disabled:opacity-50 disabled:cursor-not-allowed flex items-center justify-center gap-2 cursor-pointer"
-                  >
-                    {joining ? (
-                      <span>Connexion…</span>
-                    ) : (
-                      <>
-                        <span>Rejoindre la fête !</span>
-                        <Beer className="w-4 h-4" aria-hidden="true" />
-                      </>
-                    )}
-                  </button>
-                </form>
-              </div>
-            )}
-
-            {/* Deep link app button for users with the native app installed */}
-            <div className="p-4 rounded-2xl bg-slate-900/40 border border-slate-800/40 flex items-center justify-between gap-3">
-              <div className="flex items-center gap-3 min-w-0">
-                <Smartphone
-                  className="w-5 h-5 text-slate-400 shrink-0"
-                  aria-hidden="true"
-                />
-                <div className="min-w-0">
-                  <div className="text-xs font-semibold text-slate-300">
-                    Tu as l&apos;application mobile ?
-                  </div>
-                  <div className="text-[11px] text-slate-500">
-                    Ouvrir directement dans PubRush
-                  </div>
-                </div>
-              </div>
-
-              <a
-                href={`pubrush://join/${encodeURIComponent(code)}`}
-                className="min-h-[44px] px-3.5 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-amber-400 text-xs font-semibold inline-flex items-center shrink-0 transition"
-              >
-                Ouvrir l&apos;app
-              </a>
-            </div>
-          </div>
-        ) : (
-          /* ==================================================================== */
-          /* STATE B: ACTIVE LIVE COMPANION (POST-JOIN)                           */
-          /* ==================================================================== */
           <div className="flex flex-col gap-4">
             {/* Identity & Barathon Header */}
             <div className="flex items-center justify-between gap-3 bg-slate-900/80 border border-slate-800/80 px-4 py-3 rounded-2xl">
@@ -1937,7 +1275,7 @@ export default function GuestBarathon({ code, initial, onReset }: {
                 <div className="flex flex-wrap gap-2 pt-1">
                   <button
                     type="button"
-                    onClick={handleResetRevokedSession}
+                    onClick={onReset}
                     className="min-h-[44px] px-4 py-2 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 text-xs font-bold cursor-pointer transition"
                   >
                     Rejoindre à nouveau
@@ -2107,8 +1445,8 @@ export default function GuestBarathon({ code, initial, onReset }: {
                     {preview.status === "started" && (
                       <StopTimer
                         key={`${code}:${session.user_id}:${currentStop.id}`}
-                        endpoint={`${API_BASE_URL}/barathons/${preview.id}/stops/${currentStop.id}/timer`}
-                        token={session.token}
+                        endpoint={`${WEB_API}/barathons/${preview.id}/stops/${currentStop.id}/timer`}
+                        userId={session.user_id}
                         snapshot={timer?.snapshot.stop_id === currentStop.id ? timer.snapshot : null}
                         seconds={timerSeconds}
                         canManage={/^(ma[iî]tre du trajet|capitaine)$/i.test(session.assigned_role ?? "")}
@@ -2466,7 +1804,6 @@ export default function GuestBarathon({ code, initial, onReset }: {
               </>
             ) : null}
           </div>
-        )}
       </main>
     </div>
   );

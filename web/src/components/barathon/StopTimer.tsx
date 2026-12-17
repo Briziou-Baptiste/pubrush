@@ -1,10 +1,11 @@
-import { useRef, useState, type FormEvent } from "react";
+import { useEffect, useRef, useState, type FormEvent } from "react";
+import { sessionHeaders } from "@/lib/webSession";
 import { fetchJsonWithTimeout } from "@/lib/barathon/http";
 import type { StopTimerAction, StopTimerSnapshot } from "@/lib/barathon/stopTimer";
 
 type Props = {
   endpoint: string;
-  token: string;
+  userId: number;
   snapshot: StopTimerSnapshot | null;
   seconds: number;
   canManage: boolean;
@@ -13,33 +14,42 @@ type Props = {
 
 const buttonClass = "rounded-lg border border-slate-600 px-3 py-2 text-sm text-slate-100 disabled:opacity-50";
 
-export default function StopTimer({ endpoint, token, snapshot, seconds, canManage, refresh }: Props) {
-  const updating = useRef(false);
+export default function StopTimer({ endpoint, userId, snapshot, seconds, canManage, refresh }: Props) {
+  const updating = useRef<AbortController | null>(null);
+  useEffect(() => () => {
+    updating.current?.abort();
+    updating.current = null;
+  }, []);
   const [pending, setPending] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [duration, setDuration] = useState("");
 
   async function update(action: StopTimerAction, durationSeconds?: number) {
     if (!snapshot || updating.current) return;
-    updating.current = true;
+    const controller = new AbortController();
+    updating.current = controller;
     setPending(true);
     setError(null);
     try {
       const result = await fetchJsonWithTimeout(endpoint, {
         method: "POST",
-        headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+        credentials: "same-origin",
+        cache: "no-store",
+        headers: { ...await sessionHeaders(controller, userId), "Content-Type": "application/json" },
         body: JSON.stringify({ action, version: snapshot.version, duration_seconds: durationSeconds }),
-      }, new AbortController(), undefined, { parseSuccessBody: false });
+      }, controller, undefined, { parseSuccessBody: false });
       if (!result.ok) setError("Le chrono a changé ou l’action a été refusée.");
       else setDuration("");
     } catch {
-      setError("Impossible de confirmer la mise à jour du chrono.");
+      if (updating.current === controller) setError("Impossible de confirmer la mise à jour du chrono.");
     } finally {
       try {
-        await refresh();
+        if (updating.current === controller) await refresh();
       } finally {
-        updating.current = false;
-        setPending(false);
+        if (updating.current === controller) {
+          updating.current = null;
+          setPending(false);
+        }
       }
     }
   }

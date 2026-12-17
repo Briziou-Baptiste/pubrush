@@ -46,6 +46,12 @@ class UserRead(BaseModel):
     }
 
 
+class WebSessionResponse(BaseModel):
+    user: UserRead
+    csrf_token: str
+    expires_at: datetime
+
+
 class TokenResponse(BaseModel):
     access_token: str
     token_type: str = "bearer"

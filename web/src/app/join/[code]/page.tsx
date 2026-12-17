@@ -14,14 +14,12 @@ export default function JoinBarathonPage() {
 
 function JoinEntry({ code }: { code: string }) {
   const [confirmed, setConfirmed] = useState<ConfirmedGuest | null>(null);
-  const [legacy, setLegacy] = useState(false);
-  const onLegacy = useCallback(() => setLegacy(true), []);
   const onReset = useCallback(async () => {
     const controller = new AbortController();
     try { await guestAdmission(code, "forget", controller); } catch { /* Reconciled on entry. */ }
     setConfirmed(null);
   }, [code]);
-  return confirmed || legacy
+  return confirmed
     ? <GuestBarathon code={code} initial={confirmed} onReset={onReset} />
-    : <GuestAdmission code={code} onConfirmed={setConfirmed} onLegacy={onLegacy} />;
+    : <GuestAdmission code={code} onConfirmed={setConfirmed} />;
 }

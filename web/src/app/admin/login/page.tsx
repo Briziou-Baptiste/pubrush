@@ -19,20 +19,11 @@ export default function AdminLogin() {
 
   // Check if already logged in as admin
   useEffect(() => {
-    const token = localStorage.getItem("admin_token");
-    if (token) {
-      api.getMe()
-        .then((user) => {
-          if (user.is_admin) {
-            router.push("/admin");
-          } else {
-            localStorage.removeItem("admin_token");
-          }
-        })
-        .catch(() => {
-          localStorage.removeItem("admin_token");
-        });
-    }
+    let active = true;
+    api.getMe().then(user => {
+      if (active && user.is_admin) router.replace("/admin");
+    }).catch(() => { /* The login form stays available. */ });
+    return () => { active = false; };
   }, [router]);
 
   const handleSubmit = async (e: React.FormEvent) => {
@@ -41,13 +32,9 @@ export default function AdminLogin() {
     setError(null);
 
     try {
-      // 1. Authenticate and retrieve token
-      await api.login(email, password);
-      
-      // 2. Fetch current user to verify is_admin flag
-      const user = await api.getMe();
+      const { user } = await api.login(email, password);
       if (!user.is_admin) {
-        api.logout();
+        await api.logout(user.id);
         setError("Accès refusé. Vous n'avez pas de droits d'administrateur.");
         setLoading(false);
         return;

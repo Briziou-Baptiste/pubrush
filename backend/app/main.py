@@ -29,6 +29,7 @@ setup_logging_filters()
 from app.api.routes.admissions import router as admissions_router
 from app.api.routes.barathons import router as barathons_router
 from app.api.routes.ws import router as ws_router
+from app.api.routes.web_auth import router as web_auth_router
 from app.api.routes.expenses import router as expenses_router
 from app.api.routes.bars import router as bars_router
 from app.api.routes.saved_barathons import router as saved_barathons_router
@@ -36,13 +37,13 @@ from app.api.routes.partner_events import router as partner_events_router
 from app.api.routes.photo_mystery import router as photo_mystery_router
 from app.core.lifespan import lifespan
 from app.core.rate_limiter import InMemoryRateLimiter
-from app.api.deps.auth import get_current_user
+from app.api.deps.auth import auth_limiter, get_account_management_user, get_current_user
 from app.api.deps.barathons import get_barathon_with_access
 from app.db import get_db
 from app.models import Role, User, PasswordResetToken, BarathonParticipantRole, Barathon, BarathonJoinRequest, BarathonParticipant, BarathonStop, PartnerEvent, MapFilter, EventTicket, PartnerEventUser, PartnerEventSpot, AppUsageLog
 from app.schemas import MeResponse, RoleRead, TokenResponse, UserCreate, UserLogin, UserRead, UserPublicRead, PasswordResetRequest, PasswordResetConfirm, PasswordChangeRequest, UserUpdatePayload, UserStatsResponse, PartnerEventRead, MapFilterRead, PartnerEventSpotRead, PartnerEventSpotCreate
 from app.security import create_access_token, decode_access_token, hash_password, verify_password
-from app.services import admission_service as admissions
+from app.services import admission_service as admissions, web_auth
 from app.services.email_service import send_reset_code_email
 from app.services.websocket_service import websocket_service
 from app.websocket.registry import ws_manager
@@ -51,10 +52,12 @@ app = FastAPI(
     title="Pubrush API",
     version="0.1.0",
     lifespan=lifespan,
+    docs_url=None,
+    redoc_url=None,
+    openapi_url=None,
 )
 
 # Rate limiters
-auth_limiter = InMemoryRateLimiter(requests_limit=10, window_seconds=60)
 forgot_limiter = InMemoryRateLimiter(requests_limit=5, window_seconds=60)
 
 
@@ -133,6 +136,13 @@ async def security_headers_middleware(request: Request, call_next):
             status_code=413,
             media_type="application/json",
         )
+    if (
+        web_auth.COOKIE_NAME in request.cookies
+        or request.url.path.startswith("/auth/")
+        or request.url.path.startswith("/admin/")
+        or request.url.path.endswith("/web-session")
+    ):
+        response.headers.update(admissions.NO_STORE)
     response.headers["X-Content-Type-Options"] = "nosniff"
     response.headers["X-Frame-Options"] = "DENY"
     response.headers["X-XSS-Protection"] = "1; mode=block"
@@ -163,6 +173,11 @@ app.add_middleware(
 )
 
 app.state.allowed_origins = frozenset(allowed_origins)
+app.state.web_origin = os.getenv("WEB_AUTH_ORIGIN", "https://pubrush.com")
+app.state.native_ws_origin = os.getenv("NATIVE_WS_ORIGIN", "https://api.pubrush.com")
+if app.state.native_ws_origin == app.state.web_origin:
+    raise RuntimeError("WEB_AUTH_ORIGIN and NATIVE_WS_ORIGIN must be distinct")
+app.include_router(web_auth_router)
 app.include_router(admissions_router)
 app.include_router(barathons_router)
 app.include_router(ws_router)
@@ -225,13 +240,7 @@ def check_username(username: str, db: Session = Depends(get_db)):
 
 @app.post("/login", response_model=TokenResponse, dependencies=[Depends(auth_limiter)])
 def login(payload: UserLogin, db: Session = Depends(get_db)):
-    user = db.scalar(select(User).where(func.lower(User.email) == func.lower(payload.email)))
-
-    if not user or not verify_password(payload.password, user.password_hash):
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Email ou mot de passe incorrect"
-        )
+    user = web_auth.verify_login(db, payload.email, payload.password)
 
     # Record login usage log
     log = AppUsageLog(user_id=user.id, action="login")
@@ -370,6 +379,8 @@ def confirm_password_reset(payload: PasswordResetConfirm, db: Session = Depends(
     user.password_hash = hash_password(payload.new_password)
     
     db.delete(token_entry)
+    db.flush()
+    web_auth.revoke_user_sessions(db, user.id)
     db.commit()
 
     return {"message": "Votre mot de passe a été réinitialisé avec succès."}
@@ -399,7 +410,7 @@ def get_my_role_in_barathon(
 def change_password(
     payload: PasswordChangeRequest,
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(get_account_management_user),
 ):
     if not verify_password(payload.old_password, current_user.password_hash):
         raise HTTPException(
@@ -414,6 +425,8 @@ def change_password(
         )
 
     current_user.password_hash = hash_password(payload.new_password)
+    db.flush()
+    web_auth.revoke_user_sessions(db, current_user.id)
     db.commit()
 
     return {"message": "Votre mot de passe a été modifié avec succès."}
@@ -423,7 +436,7 @@ def change_password(
 def update_profile(
     payload: UserUpdatePayload,
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(get_account_management_user),
 ):
     if payload.username.lower() != current_user.username.lower():
         # Check uniqueness of username case-insensitively
@@ -556,8 +569,9 @@ async def notify_deleted_user_admissions(db: Session, deleted_barathons: dict, c
 
 @app.delete("/me")
 async def delete_my_account(
+    request: Request, response: Response,
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(get_account_management_user),
 ):
     target_user_id = current_user.id
     affected_barathon_ids = {
@@ -592,6 +606,8 @@ async def delete_my_account(
 
     await notify_deleted_user_admissions(db, deleted_barathons, changed_queues)
 
+    if web_auth.COOKIE_NAME in request.cookies:
+        response.delete_cookie(web_auth.COOKIE_NAME, httponly=True, secure=True, samesite="strict")
     return {"message": "Votre compte et toutes vos données associées ont été supprimés conformément au RGPD."}
 
 

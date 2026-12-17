@@ -1,3 +1,4 @@
+import { WebApiError, type SocketTarget } from "../webSession";
 import {
   BarathonWSMessage,
   ClockSample,
@@ -56,9 +57,7 @@ export interface WsMessageMeta {
 }
 
 export interface BarathonWsClientOptions {
-  apiBaseUrl: string;
-  barathonId: number;
-  token: string;
+  acquireTarget: (signal: AbortSignal) => Promise<SocketTarget>;
   onMessage: (message: BarathonWSMessage, meta?: WsMessageMeta) => void;
   onStatusChange: (status: WsConnectionStatus) => void;
   onOpen?: (connectionGen: number) => void;
@@ -77,7 +76,7 @@ export interface BarathonWsClientOptions {
   reconcileTimeoutMs?: number;
   baseReconnectMs?: number;
   maxReconnectMs?: number;
-  webSocketFactory?: (url: string) => WebSocketLike;
+  webSocketFactory?: (url: string, protocols?: string[]) => WebSocketLike;
   randomFn?: () => number;
   windowTarget?: EventTargetLike | null;
   documentTarget?: DocumentLike | null;
@@ -97,16 +96,6 @@ export function computeReconnectDelayMs(
   const exp = Math.min(maxMs, baseMs * Math.pow(2, safeAttempt));
   const jitterFactor = 0.75 + 0.5 * Math.min(1, Math.max(0, randomFn()));
   return Math.round(Math.min(maxMs, Math.max(baseMs, exp * jitterFactor)));
-}
-
-export function buildBarathonWsUrl(
-  apiBaseUrl: string,
-  barathonId: number,
-  token: string
-): string {
-  const trimmedBase = apiBaseUrl.replace(/\/+$/, "");
-  const wsBase = trimmedBase.replace(/^http(s?):\/\//i, "ws$1://");
-  return `${wsBase}/ws/barathons/${barathonId}?token=${encodeURIComponent(token)}`;
 }
 
 function raceWithTimeout<T>(
@@ -154,7 +143,7 @@ function raceWithTimeout<T>(
  * - Heartbeat PING (15s) / PONG timeout (10s) to catch silent 4G/NAT drops.
  * - Bounded exponential backoff with jitter (1s -> 15s) and bounded REST timeouts.
  * - Permanent shutdown on 1000, 1008, terminal barathon status, or 401/403/404 revocation.
- * - Zero logging of JWT tokens or authenticated URLs.
+ * - No credentials or connection details are logged.
  */
 export class BarathonWsClient {
   private readonly options: BarathonWsClientOptions;
@@ -171,6 +160,8 @@ export class BarathonWsClient {
   private readonly clockTracker: MonotonicClockTracker;
 
   private socket: WebSocketLike | null = null;
+  private opening: AbortController | null = null;
+  private retryAfterMs = 0;
   private generation = 0;
   private attempt = 0;
   private disposed = false;
@@ -256,8 +247,7 @@ export class BarathonWsClient {
     return (
       !this.disposed &&
       !this.permanentlyStopped &&
-      this.socket !== null &&
-      this.socket.readyState === WS_READY_STATE_CONNECTING
+      (this.opening !== null || this.socket?.readyState === WS_READY_STATE_CONNECTING)
     );
   }
 
@@ -349,14 +339,16 @@ export class BarathonWsClient {
     return this.navigatorTarget?.onLine === false;
   }
 
-  private createWebSocket(url: string): WebSocketLike {
+  private createWebSocket({ url, protocols }: SocketTarget): WebSocketLike {
     if (this.options.webSocketFactory) {
-      return this.options.webSocketFactory(url);
+      return this.options.webSocketFactory(url, protocols);
     }
-    return new WebSocket(url) as unknown as WebSocketLike;
+    return new WebSocket(url, protocols) as unknown as WebSocketLike;
   }
 
   private teardownCurrentSocket(closeCode?: number, reason?: string): void {
+    this.opening?.abort();
+    this.opening = null;
     const prev = this.socket;
     this.socket = null;
     this.generation += 1;
@@ -381,7 +373,7 @@ export class BarathonWsClient {
     }
   }
 
-  private openSocket(): void {
+  private async openSocket(): Promise<void> {
     if (this.disposed || this.permanentlyStopped) return;
     this.clearReconnectTimer();
 
@@ -396,18 +388,21 @@ export class BarathonWsClient {
     const gen = this.generation;
     this.setStatus(this.attempt === 0 ? "connecting" : "reconnecting");
 
-    const wsUrl = buildBarathonWsUrl(
-      this.options.apiBaseUrl,
-      this.options.barathonId,
-      this.options.token
-    );
-
+    const opening = new AbortController();
+    this.opening = opening;
     let ws: WebSocketLike;
     try {
-      ws = this.createWebSocket(wsUrl);
-    } catch {
-      void this.handleDisconnectAndReconcile(1006, gen);
+      const target = await this.options.acquireTarget(opening.signal);
+      if (opening.signal.aborted || gen !== this.generation) return;
+      ws = this.createWebSocket(target);
+    } catch (failure) {
+      if (gen !== this.generation) return;
+      if (this.opening === opening) this.opening = null;
+      if (failure instanceof WebApiError) this.retryAfterMs = (failure.retryAfter ?? 0) * 1000;
+      void this.handleDisconnectAndReconcile(failure instanceof WebApiError && failure.status === 401 ? 1008 : 1006, gen);
       return;
+    } finally {
+      if (this.opening === opening) this.opening = null;
     }
 
     this.socket = ws;
@@ -617,12 +612,13 @@ export class BarathonWsClient {
     }
 
     this.clearReconnectTimer();
-    const delayMs = computeReconnectDelayMs(
+    const delayMs = Math.max(this.retryAfterMs, computeReconnectDelayMs(
       this.attempt,
       this.randomFn,
       this.baseReconnectMs,
       this.maxReconnectMs
-    );
+    ));
+    this.retryAfterMs = 0;
     this.attempt += 1;
 
     this.reconnectTimer = setTimeout(() => {

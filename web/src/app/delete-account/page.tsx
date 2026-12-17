@@ -61,16 +61,10 @@ export default function DeleteAccountPage() {
   const [copiedTemplate, setCopiedTemplate] = useState(false);
 
   useEffect(() => {
-    const token = localStorage.getItem("pubrush_token");
-    if (token) {
-      api.getMe()
-        .then((user) => {
-          setLoggedInUser(user);
-        })
-        .catch(() => {
-          setLoggedInUser(null);
-        });
-    }
+    let active = true;
+    api.getMe().then(user => { if (active) setLoggedInUser(user.is_guest ? null : user); })
+      .catch(() => { if (active) setLoggedInUser(null); });
+    return () => { active = false; };
   }, []);
 
   const handleAutomatedDelete = async (e: React.FormEvent) => {
@@ -81,16 +75,21 @@ export default function DeleteAccountPage() {
     setError(null);
 
     try {
-      if (!loggedInUser || useCustomAccount) {
+      let accountId = loggedInUser && !loggedInUser.is_guest ? loggedInUser.id : undefined;
+      if (!accountId || useCustomAccount) {
         if (!email.trim() || !password) {
           throw new Error("Veuillez renseigner votre email et mot de passe.");
         }
-        // Authenticate user to verify identity and get valid token
-        await api.login(email.trim(), password);
+        const { user } = await api.login(email.trim(), password);
+        if (user.is_guest) {
+          throw new Error("Une session invité ne peut pas supprimer un compte.");
+        }
+        accountId = user.id;
+        setLoggedInUser(user);
       }
 
       // Call DELETE /me
-      await api.deleteAccount();
+      await api.deleteAccount(accountId);
 
       // Clear local session state
       setLoggedInUser(null);

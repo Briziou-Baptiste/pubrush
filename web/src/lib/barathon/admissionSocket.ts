@@ -1,6 +1,9 @@
+import { WebApiError, type SocketTarget } from "../webSession";
+
 /** A single notification socket with bounded retry and no REST heartbeat. */
 export function listenForAdmissions(options: {
-  url: (signal: AbortSignal) => Promise<string | null>;
+  target: (signal: AbortSignal) => Promise<SocketTarget | null>;
+  onSessionLost?: () => void;
   onSignal: (message?: { type?: string; barathon_id?: number }) => void;
 }) {
   const scope = new AbortController();
@@ -10,6 +13,7 @@ export function listenForAdmissions(options: {
   let deadline: ReturnType<typeof setTimeout> | undefined;
   let failures = 0;
   let connecting = false;
+  let stopped = false;
 
   function disconnect() {
     clearInterval(heartbeat);
@@ -19,27 +23,27 @@ export function listenForAdmissions(options: {
     previous?.close();
   }
 
-  function schedule() {
-    if (scope.signal.aborted || document.hidden || retry !== undefined) return;
+  function schedule(retryAfter?: number) {
+    if (scope.signal.aborted || stopped || document.hidden || retry !== undefined) return;
     const delay = Math.min(30_000, 1000 * 2 ** Math.min(failures++, 5));
     retry = setTimeout(() => {
       retry = undefined;
       void open();
-    }, delay * (0.85 + Math.random() * 0.3));
+    }, Math.max((retryAfter ?? 0) * 1000, delay * (0.85 + Math.random() * 0.3)));
   }
 
   async function open() {
-    if (scope.signal.aborted || document.hidden || socket || connecting) return;
+    if (scope.signal.aborted || stopped || document.hidden || socket || connecting) return;
     connecting = true;
     try {
-      const url = await options.url(scope.signal);
+      const target = await options.target(scope.signal);
       if (scope.signal.aborted || document.hidden) return;
-      if (!url) {
+      if (!target) {
         options.onSignal();
         schedule();
         return;
       }
-      const current = new WebSocket(url);
+      const current = new WebSocket(target.url, target.protocols);
       socket = current;
       deadline = setTimeout(() => current.close(), 10_000);
       current.onopen = () => {
@@ -61,14 +65,26 @@ export function listenForAdmissions(options: {
           else options.onSignal(message);
         } catch { /* Ignore an invalid frame. */ }
       };
-      current.onclose = () => {
+      current.onclose = ({ code }) => {
         if (socket !== current) return;
         disconnect();
+        if (code === 1008 && options.onSessionLost) {
+          stopped = true;
+          options.onSessionLost();
+          return;
+        }
         options.onSignal();
         schedule();
       };
-    } catch {
-      schedule();
+    } catch (failure) {
+      if (failure instanceof WebApiError && failure.status === 401 && options.onSessionLost) {
+        if (!scope.signal.aborted) {
+          stopped = true;
+          options.onSessionLost();
+        }
+      } else {
+        schedule(failure instanceof WebApiError ? failure.retryAfter : undefined);
+      }
     } finally {
       connecting = false;
     }
@@ -87,6 +103,7 @@ export function listenForAdmissions(options: {
 
   document.addEventListener("visibilitychange", resume);
   window.addEventListener("online", resume);
+  window.addEventListener("focus", resume);
   void open();
   return () => {
     scope.abort();
@@ -94,14 +111,6 @@ export function listenForAdmissions(options: {
     disconnect();
     document.removeEventListener("visibilitychange", resume);
     window.removeEventListener("online", resume);
+    window.removeEventListener("focus", resume);
   };
-}
-
-export function admissionsWsUrl(apiBase: string, path: string, parameter: "ticket" | "token", value: string) {
-  const url = new URL(apiBase, window.location.origin);
-  url.pathname = url.pathname.replace(/\/$/, "") + path;
-  url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
-  url.search = "";
-  url.searchParams.set(parameter, value);
-  return url.href;
 }

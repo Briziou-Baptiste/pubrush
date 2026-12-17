@@ -2,17 +2,21 @@
 const assert = require('node:assert/strict');
 const { spawn, execFileSync } = require('node:child_process');
 const { randomBytes } = require('node:crypto');
-const { mkdtempSync, rmSync, openSync, closeSync } = require('node:fs');
+const { mkdtempSync, rmSync, openSync, closeSync, readFileSync } = require('node:fs');
 const { tmpdir } = require('node:os');
 const { join, resolve } = require('node:path');
 const { once } = require('node:events');
 const { createServer } = require('node:net');
+const http = require('node:http');
+const https = require('node:https');
 
 const root = resolve(__dirname, '../..');
 const API = 'http://localhost:18671';
-const WEB = 'http://localhost:18672';
+const NEXT = 'http://127.0.0.1:18672';
+const WEB = 'https://localhost:18673';
 const workspace = mkdtempSync(join(tmpdir(), 'pubrush-admissions-'));
 const children = [];
+let edge;
 let phase = "démarrage isolé";
 const log = openSync(join(workspace, 'services.log'), 'a');
 
@@ -27,6 +31,8 @@ function launch(binary, args, folder, extra = {}) {
 }
 
 async function stop() {
+  edge?.close();
+  edge?.closeAllConnections();
   for (const child of children.reverse()) {
     if (child.exitCode !== null || child.signalCode !== null || !child.pid) continue;
     const finished = once(child, 'exit');
@@ -52,7 +58,7 @@ async function account(username) {
   const identity = await registration.json();
   const response = await request('/login', { data: { email: data.email, password: data.password } });
   assert.equal(response.status, 200);
-  return { id: identity.id, token: (await response.json()).access_token };
+  return { id: identity.id, token: (await response.json()).access_token, email: data.email, password: data.password };
 }
 
 async function barathon(token, mode, label) {
@@ -85,20 +91,70 @@ async function requireFreeLoopbackPort(port) {
   await new Promise((resolve, reject) => listener.close(error => error ? reject(error) : resolve()));
 }
 
+async function loopbackEdge() {
+  const key = join(workspace, 'tls.key');
+  const cert = join(workspace, 'tls.crt');
+  execFileSync('openssl', ['req', '-x509', '-nodes', '-newkey', 'rsa:2048', '-days', '1',
+    '-subj', '/CN=localhost', '-addext', 'subjectAltName=DNS:localhost',
+    '-keyout', key, '-out', cert], { stdio: 'ignore' });
+
+  function upstream(req) {
+    const isApi = req.url.startsWith('/api/');
+    return http.request(isApi ? API : NEXT, {
+      method: req.method,
+      path: isApi ? req.url.slice(4) : req.url,
+      headers: { ...req.headers, 'x-forwarded-host': 'localhost:18673', 'x-forwarded-proto': 'https' },
+    });
+  }
+
+  edge = https.createServer({ key: readFileSync(key), cert: readFileSync(cert) }, (req, res) => {
+    const proxy = upstream(req);
+    proxy.on('response', answer => { res.writeHead(answer.statusCode, answer.headers); answer.pipe(res); });
+    proxy.on('error', () => { if (!res.headersSent) res.writeHead(502); res.end(); });
+    req.pipe(proxy);
+  });
+  edge.on('upgrade', (req, socket, head) => {
+    if (!req.url.startsWith('/api/ws/')) { socket.destroy(); return; }
+    const proxy = upstream(req);
+    proxy.on('response', answer => {
+      socket.end(`HTTP/1.1 ${answer.statusCode} Rejected\r\nConnection: close\r\n\r\n`);
+      answer.resume();
+    });
+    proxy.on('upgrade', (answer, remote, pending) => {
+      socket.write('HTTP/1.1 101 Switching Protocols\r\n');
+      const headers = [];
+      for (let i = 0; i < answer.rawHeaders.length; i += 2) headers.push(`${answer.rawHeaders[i]}: ${answer.rawHeaders[i + 1]}`);
+      socket.write(headers.join('\r\n') + '\r\n\r\n');
+      if (pending.length) socket.write(pending);
+      if (head.length) remote.write(head);
+      socket.on('error', () => remote.destroy());
+      remote.on('error', () => socket.destroy());
+      socket.on('close', () => remote.destroy());
+      remote.on('close', () => socket.destroy());
+      socket.pipe(remote).pipe(socket);
+    });
+    proxy.on('error', () => socket.destroy());
+    proxy.end();
+  });
+  edge.listen(18673, '127.0.0.1');
+  await once(edge, 'listening');
+}
+
 async function main() {
   const { chromium } = require(process.env.PUBRUSH_PLAYWRIGHT_MODULE || 'playwright');
-  await Promise.all([requireFreeLoopbackPort(18671), requireFreeLoopbackPort(18672)]);
+  await Promise.all([requireFreeLoopbackPort(18671), requireFreeLoopbackPort(18672), requireFreeLoopbackPort(18673)]);
   const nonce = randomBytes(32).toString('hex');
   const api = launch(process.env.PUBRUSH_TEST_PYTHON || 'python3', ['-c', [
     'from app.main import app',
     'from app.db import engine, Base',
     'from pathlib import Path',
-    'from sqlalchemy import text',
+    'from sqlalchemy import event, text',
     'import os',
     'nonce = os.environ["PUBRUSH_ADMISSION_TEST_NONCE"]',
     'assert engine.url.database == os.environ["PUBRUSH_ADMISSION_TEST_DB"]',
     'assert Path(engine.url.database).name == "admissions.sqlite"',
     'import uvicorn',
+    'event.listen(engine, "connect", lambda connection, _: connection.execute("PRAGMA foreign_keys=ON"))',
     'Base.metadata.create_all(bind=engine)',
     'with engine.begin() as conn:',
     '    conn.execute(text("CREATE TABLE admission_test_identity (nonce TEXT NOT NULL)"))',
@@ -111,27 +167,39 @@ async function main() {
   ].join('\n')], 'backend', {
     DATABASE_URL: `sqlite:///${join(workspace, 'admissions.sqlite')}`, PYTHON_DOTENV_DISABLED: '1',
     PUBRUSH_ADMISSION_TEST_DB: join(workspace, 'admissions.sqlite'), PUBRUSH_ADMISSION_TEST_NONCE: nonce,
-    ALLOWED_ORIGINS: WEB, PHOTO_MYSTERY_ENABLED: 'false', TESTING: 'true', JWT_SECRET_KEY: randomBytes(48).toString('hex'),
+    ALLOWED_ORIGINS: WEB, WEB_AUTH_ORIGIN: WEB, PHOTO_MYSTERY_ENABLED: 'false', TESTING: 'true', JWT_SECRET_KEY: randomBytes(48).toString('hex'),
   });
   const web = launch(process.execPath, ['node_modules/next/dist/bin/next', 'start', '--hostname', '127.0.0.1', '--port', '18672'], 'web', {
-    NEXT_TELEMETRY_DISABLED: '1', NEXT_PUBLIC_API_URL: API, PUBRUSH_ADMISSION_API_URL: API,
+    NEXT_TELEMETRY_DISABLED: '1', PUBRUSH_ADMISSION_API_URL: API, PUBRUSH_WEB_ORIGIN: WEB,
   });
-  await Promise.all([waitReady(API + '/health'), waitReady(WEB + '/join')]);
+  await Promise.all([waitReady(API + '/health'), waitReady(NEXT + '/join')]);
   const proofResponse = await request('/__admission_test_identity');
   assert.equal(await proofResponse.json(), nonce);
   assert.equal(api.exitCode, null);
   assert.equal(web.exitCode, null);
-  const browser = await chromium.launch({ executablePath: process.env.PUBRUSH_CHROMIUM || undefined, headless: true });
-  const origins = new Set([API, WEB]);
+  await loopbackEdge();
+  const browser = await chromium.launch({
+    executablePath: process.env.PUBRUSH_CHROMIUM || undefined, headless: true,
+    args: ['--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE localhost'],
+  });
   async function context() {
-    const value = await browser.newContext({ serviceWorkers: 'block' });
-    await value.route('**/*', route => origins.has(new URL(route.request().url()).origin) ? route.continue() : route.abort());
-    await value.routeWebSocket('**/*', ws => {
-      if (new URL(ws.url()).host === 'localhost:18671') ws.connectToServer();
-      else ws.close();
-    });
+    const value = await browser.newContext({ serviceWorkers: 'block', ignoreHTTPSErrors: true });
+    await value.route('**/*', route => new URL(route.request().url()).origin === WEB ? route.continue() : route.abort());
     return value;
   }
+  async function webLogin(browserContext, identity) {
+    const response = await browserContext.request.post(WEB + '/api/auth/login', {
+      headers: { Origin: WEB }, data: { email: identity.email, password: identity.password },
+    });
+    assert.equal(response.status(), 200);
+    const payload = await response.json();
+    assert.equal(payload.user.id, identity.id);
+    assert.equal(payload.access_token, undefined);
+    const cookie = (await browserContext.cookies()).find(value => value.name === '__Host-pubrush_session');
+    assert(cookie?.httpOnly && cookie.secure && cookie.sameSite === 'Strict');
+    return payload;
+  }
+
   const guestContext = await context();
   try {
     phase = "compatibilité des routes historiques";
@@ -147,10 +215,23 @@ async function main() {
 
     phase = "délégation organisateur";
     const adminContext = await context();
-    await adminContext.addInitScript(token => localStorage.setItem('pubrush_token', token), organizer.token);
+    await adminContext.addInitScript(() => {
+      localStorage.setItem('pubrush_token', 'obsolete-credential');
+      sessionStorage.setItem('admin_token', 'obsolete-admin-credential');
+    });
+    const organizerSession = await webLogin(adminContext, organizer);
+    assert.equal((await adminContext.request.post(WEB + '/api/auth/ws-ticket', {
+      headers: { Origin: WEB }, data: { scope: 'me' },
+    })).status(), 403, 'The same-origin endpoint still checks CSRF.');
+    const memberAdminPage = await adminContext.request.get(WEB + '/admin', { maxRedirects: 0 });
+    assert.equal(memberAdminPage.status(), 307);
+    assert.equal(memberAdminPage.headers().location, WEB + '/profile');
     const admin = await adminContext.newPage();
     admin.on('dialog', dialog => dialog.accept());
     await admin.goto(WEB + '/participants');
+    await admin.getByLabel('Barathon').waitFor();
+    assert.equal(await admin.evaluate(() => localStorage.getItem('pubrush_token')), null);
+    assert.equal(await admin.evaluate(() => sessionStorage.getItem('admin_token')), null);
     await admin.getByLabel('Barathon').selectOption(String(manual.id));
     await admin.getByRole('button', { name: 'Nommer co-hôte' }).click();
     await admin.getByRole('button', { name: 'Rétrograder' }).waitFor();
@@ -208,16 +289,35 @@ async function main() {
 
     phase = "approbation par co-hôte et reprise de session";
     const delegateContext = await context();
-    await delegateContext.addInitScript(token => localStorage.setItem('pubrush_token', token), delegate.token);
+    await webLogin(delegateContext, delegate);
     const cohost = await delegateContext.newPage();
     await cohost.goto(WEB + '/participants');
     await cohost.getByRole('button', { name: 'Accepter' }).click();
     await guest.bringToFront();
     const identity = guest.getByText('Invité reprise', { exact: true });
     await identity.waitFor();
+    await guest.getByText('En direct', { exact: true }).waitFor();
+    const authenticatedSocketUrl = WEB.replace('https:', 'wss:') + `/api/ws/barathons/${manual.id}`;
+    assert(sockets.includes(authenticatedSocketUrl));
+    const guestCookie = (await guestContext.cookies()).find(value => value.name === '__Host-pubrush_session');
+    assert(guestCookie?.httpOnly && guestCookie.secure);
     await guest.reload();
     await identity.waitFor();
+    await guest.getByText('En direct', { exact: true }).waitFor();
+    assert.equal((await guestContext.cookies()).find(value => value.name === '__Host-pubrush_session')?.value, guestCookie.value);
+    assert(![...urls, ...sockets].some(url => url.includes(guestCookie.value) || /[?&]token=/i.test(url)));
     assert.equal(await guest.evaluate(() => localStorage.length), 0);
+
+    const guestSession = await (await guestContext.request.get(WEB + '/api/auth/session')).json();
+    assert.equal((await guestContext.request.delete(WEB + '/api/me', {
+      headers: { Origin: WEB, 'X-CSRF-Token': guestSession.csrf_token },
+    })).status(), 403);
+    const guestDeletePage = await guestContext.newPage();
+    await guestDeletePage.goto(WEB + '/delete-account');
+    await guestDeletePage.locator('#email').waitFor();
+    assert.equal(await guestDeletePage.getByText(/Connecté en tant que @Invité reprise|@pubrush\.local/i).count(), 0);
+    await guestDeletePage.close();
+    assert.equal((await guestContext.request.get(WEB + '/api/auth/session')).status(), 200);
 
     phase = 'révocation, rétrogradation et rotation';
     const row = admin.getByRole('listitem').filter({ hasText: 'Invité reprise' });
@@ -226,12 +326,52 @@ async function main() {
     await guest.getByText(/retiré de ce barathon|session est expirée|session a expiré|accès.*retiré/i).first().waitFor();
     await guest.reload();
     await guest.getByText(/demande est annulée.*accès a été retiré/i).waitFor();
+    const demotion = admin.waitForResponse(response => response.request().method() === 'PATCH' &&
+      new URL(response.url()).pathname === `/api/barathons/${manual.id}/participants/${delegate.id}/role`);
     await admin.getByRole('button', { name: 'Rétrograder' }).click();
+    assert.equal((await demotion).status(), 200);
+    await cohost.bringToFront();
+    await cohost.getByRole('button', { name: 'Actualiser' }).click();
     await cohost.getByText('Demandes en attente (0)').waitFor({ state: 'hidden' });
+    await admin.bringToFront();
+    await admin.getByRole('button', { name: 'Actualiser' }).click();
     await admin.getByRole('button', { name: 'Régénérer le code' }).click();
     await admin.getByText(`Invitation · ${manual.join_code}`).waitFor({ state: 'hidden' });
     assert.equal((await request(`/barathons/by-code/${manual.join_code}`)).status, 404);
+    const signedOut = await adminContext.request.post(WEB + '/api/auth/logout', {
+      headers: { Origin: WEB, 'X-CSRF-Token': organizerSession.csrf_token },
+    });
+    assert.equal(signedOut.status(), 204);
+    assert.equal((await adminContext.request.get(WEB + '/api/auth/session')).status(), 401);
     await Promise.all([guestContext.close(), delegateContext.close(), adminContext.close()]);
+
+    phase = 'autorisation administrateur et suppression de compte web';
+    const staff = await account('StaffQualif');
+    execFileSync(process.env.PUBRUSH_TEST_PYTHON || 'python3', ['-c', [
+      'import sqlite3, sys',
+      'with sqlite3.connect(sys.argv[1]) as db:',
+      '    db.execute("UPDATE users SET is_admin = 1 WHERE id = ?", (int(sys.argv[2]),))',
+    ].join('\n'), join(workspace, 'admissions.sqlite'), String(staff.id)], { stdio: 'ignore' });
+    const staffContext = await context();
+    const staffSession = await webLogin(staffContext, staff);
+    assert.equal((await staffContext.request.get(WEB + '/admin', { maxRedirects: 0 })).status(), 200);
+    assert.equal((await staffContext.request.get(WEB + '/api/admin/stats')).status(), 200);
+    assert.equal((await staffContext.request.get(WEB + '/delete-account')).status(), 200);
+    assert.equal((await staffContext.request.delete(WEB + '/api/me', { headers: { Origin: WEB } })).status(), 403);
+    const deleted = await staffContext.request.delete(WEB + '/api/me', {
+      headers: { Origin: WEB, 'X-CSRF-Token': staffSession.csrf_token },
+    });
+    assert.equal(deleted.status(), 200);
+    assert.equal((await staffContext.request.get(WEB + '/api/auth/session')).status(), 401);
+    const anonymousAdminPage = await staffContext.request.get(WEB + '/admin', { maxRedirects: 0 });
+    assert.equal(anonymousAdminPage.headers().location, WEB + '/admin/login');
+    assert.equal((await staffContext.request.get(WEB + '/admin/login')).status(), 200);
+    await staffContext.close();
+
+    if (process.env.PUBRUSH_ADMISSIONS_SMOKE === '1') {
+      console.log('PASS session cookie, CSRF, same-origin WSS, reload, revoke, logout, admissions, admin and account deletion.');
+      return;
+    }
 
     phase = 'mesure de quatre demandes et annulation';
     const measured = await barathon(organizer.token, 'manual_approval', 'Mesure salle d’attente');

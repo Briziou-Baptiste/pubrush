@@ -3,9 +3,13 @@ import asyncio
 import logging
 import os
 from fastapi import FastAPI
+from sqlalchemy import select
+from starlette.concurrency import run_in_threadpool
 
 logger = logging.getLogger(__name__)
 
+from app import db as database
+from app.models import WebSession, utc_now
 from app.services.barathon_service import barathon_status_watcher
 from app.services.photo_purge import photo_purge_watcher, reconcile_photo_storage
 from app.websocket.registry import ws_manager
@@ -42,6 +46,31 @@ async def location_expiry_watcher(interval_seconds: int = 15, max_age_seconds: f
         await asyncio.sleep(interval_seconds)
 
 
+def live_web_sessions(digests: set[str]) -> set[str]:
+    with database.SessionLocal() as db:
+        return set(db.scalars(select(WebSession.digest).where(
+            WebSession.digest.in_(digests), WebSession.expires_at > utc_now(),
+        )))
+
+
+async def revalidate_web_sessions():
+    digests = ws_manager.active_web_sessions()
+    if not digests:
+        return
+    try:
+        valid = await run_in_threadpool(live_web_sessions, digests)
+    except Exception:
+        logger.warning("Échec du contrôle des sessions WebSocket.")
+        valid = set()
+    ws_manager.invalidate_web_sessions(digests - valid)
+
+
+async def web_session_watcher():
+    while True:
+        await asyncio.sleep(5)
+        await revalidate_web_sessions()
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     if os.getenv("TESTING", "").lower() == "true":
@@ -59,6 +88,7 @@ async def lifespan(app: FastAPI):
     status_task = asyncio.create_task(barathon_status_watcher())
     expiry_task = asyncio.create_task(location_expiry_watcher())
     photo_purge_task = asyncio.create_task(photo_purge_watcher())
+    web_session_task = asyncio.create_task(web_session_watcher())
     try:
         yield
     finally:
@@ -66,7 +96,8 @@ async def lifespan(app: FastAPI):
         status_task.cancel()
         expiry_task.cancel()
         photo_purge_task.cancel()
-        for t in (status_task, expiry_task, photo_purge_task):
+        web_session_task.cancel()
+        for t in (status_task, expiry_task, photo_purge_task, web_session_task):
             try:
                 await t
             except asyncio.CancelledError:
