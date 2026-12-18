@@ -58,8 +58,7 @@ async function planning({ WEB, context, account, request, webLogin }) {
     await page.getByRole('dialog').waitFor();
     await page.keyboard.press('Escape');
     await page.getByRole('dialog').waitFor({ state: 'hidden' });
-    const focusedAfterStartEsc = await page.evaluate(() => document.activeElement?.textContent?.trim());
-    assert.equal(focusedAfterStartEsc, 'Démarrer le barathon');
+    await page.waitForFunction(() => document.activeElement?.textContent?.trim() === 'Démarrer le barathon');
     // Reschedule via DateTimePicker (+1 day +1 hour = +25h exact)
     await page.getByRole('button', { name: /^Date et heure de début/ }).click();
     await page.locator('td:not([data-outside]) button', { hasText: /^16$/ }).click();
