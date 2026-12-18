@@ -84,6 +84,7 @@ test('the mobile screen resumes the server timer after lock and rejects a late r
     },
     'expo-router': { useLocalSearchParams: () => ({ barathonId: '30' }), useNavigation: () => navigation, router: { replace() {} } },
     '../../../lib/navigation.styles': { navigationControlStyles: {} },
+    '../../../lib/navigation': { replaceRootRoute: (r, route) => r.replace(`/${route.name}`) },
     '../../create_barathon/components/RoutingAttribution': nil,
     '../../create_barathon/services/mapLayout.service': { getMapControlsLayout: () => ({}) },
     '../services/activeBarathon.service': { getBarathonById: async () => data },

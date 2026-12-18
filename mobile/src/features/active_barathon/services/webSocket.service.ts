@@ -72,7 +72,6 @@ function connectChannel(
   disconnectChannel(channel);
   channel.explicitClose = false;
   const sessionId = ++channel.sessionId;
-  const errorLabel = `${label.charAt(0).toUpperCase()}${label.slice(1)} websocket error`;
   const invalidPayloadLabel = `Invalid ${label} websocket payload`;
 
   function doConnect() {
@@ -141,9 +140,10 @@ function connectChannel(
       }
     };
 
-    socket.onerror = (error) => {
+    socket.onerror = () => {
       if (!isCurrent()) return;
-      console.error(errorLabel);
+      // React Native always emits `onclose` after `onerror` for transport drops or rejections.
+      // Avoid console.error (which triggers LogBox overlays and could leak sensitive URLs).
     };
 
     socket.onclose = (event?: { code?: number }) => {

@@ -122,7 +122,7 @@ test('UX-019: Ancien barathon interrompu (Pop) avec 100% des étapes conserve so
 
   h.render(Summary);
   // Execute loadUserDataAndExpenses effect
-  h.effects[1]();
+  h.effects[0]();
   await flush();
 
   const content = textOf(h.render(Summary));
@@ -176,7 +176,7 @@ test('UX-019: Nouveau barathon terminé avec objectif atteint (completed 3/3)', 
   }).default;
 
   h.render(Summary);
-  h.effects[1]();
+  h.effects[0]();
   await flush();
 
   const content = textOf(h.render(Summary));
@@ -217,7 +217,7 @@ test('UX-019: Barathon interrompu avec progression partielle sous le seuil (1/3)
   }).default;
 
   h.render(Summary);
-  h.effects[1]();
+  h.effects[0]();
   await flush();
 
   const content = textOf(h.render(Summary));
@@ -300,7 +300,7 @@ test('UX-019: Bouton retour discret sur bilan du barathon respecte la zone tacti
     canGoBack: () => true,
     goBack: () => { navGoBackCalled = true; },
     reset: () => { navResetCalled = true; },
-    getState: () => ({ index: 0, routes: [{ name: 'barathon-stop-summary' }] }),
+    getState: () => ({ index: 1, routes: [{ name: 'home' }, { name: 'barathon-stop-summary' }] }),
     getCurrentRoute: () => ({ name: 'barathon-stop-summary' }),
     isReady: () => true,
   };
@@ -357,9 +357,9 @@ test('UX-019: Masquage du bouton flottant expo-dev-menu sur le bilan et restaura
   }).default;
 
   h.render(Summary);
-  // Effect 0: summaryHistory, Effect 1: loadUserDataAndExpenses, Effect 2: expo-dev-menu hide
-  assert.equal(h.effects.length >= 3, true);
-  const cleanup = h.effects[2]();
+  // Effect 0: loadUserDataAndExpenses, Effect 1: expo-dev-menu hide
+  assert.equal(h.effects.length >= 2, true);
+  const cleanup = h.effects[1]();
   assert.equal(devMenuVisible, false);
 
   // When unmounted, cleanup restores the tools button
@@ -386,7 +386,7 @@ test('UX-019: Tolérance si expo-dev-menu est indisponible ou lève une exceptio
 
   assert.doesNotThrow(() => {
     h.render(Summary);
-    const cleanup = h.effects[2]();
+    const cleanup = h.effects[1]();
     if (typeof cleanup === 'function') cleanup();
   });
 });

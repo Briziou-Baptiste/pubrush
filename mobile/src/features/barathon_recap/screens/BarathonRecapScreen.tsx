@@ -3,6 +3,7 @@ import type { AdmissionMode } from '../../admissions/api';
 import { useHeaderHeight } from '@react-navigation/elements';
 import { router, useNavigation, useLocalSearchParams, usePreventRemove } from 'expo-router';
 import type { NavigationProp, ParamListBase } from '@react-navigation/native';
+import { navigateAfterCreation } from '../../../lib/navigation';
 import RoutingAttribution from '../../create_barathon/components/RoutingAttribution';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
@@ -88,8 +89,7 @@ export default function BarathonRecapScreen() {
   useEffect(() => {
     if (created) {
       const state = navigation.getState();
-      const home = state.routes.find(route => route.name === 'home');
-      navigation.reset({ ...state, stale: false, index: 1, routes: [home ?? { key: `${state.key}-home-${Date.now()}`, name: 'home' }, { key: `${state.key}-planned-${Date.now()}`, name: 'planned' }] });
+      navigateAfterCreation(router, state?.routes?.[0]?.name);
     }
   }, [created, navigation]);
   const params = useLocalSearchParams<{

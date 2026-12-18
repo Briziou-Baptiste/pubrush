@@ -1,7 +1,8 @@
 "use client";
 
-import React, { useState } from "react";
+import React, { useEffect, useState } from "react";
 import { Header } from "@/components/Brand";
+import { readWebSession, type WebUser } from "@/lib/webSession";
 import Link from "next/link";
 import { 
   Beer, 
@@ -25,6 +26,7 @@ import Footer from "../components/Footer";
 
 export default function Home() {
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const [memberUser, setMemberUser] = useState<WebUser | null>(null);
   const [formSubmitted, setFormSubmitted] = useState(false);
   const [formData, setFormData] = useState({
     name: "",
@@ -33,6 +35,38 @@ export default function Home() {
     message: ""
   });
   const [loading, setLoading] = useState(false);
+
+  useEffect(() => {
+    let active = true;
+    let current: AbortController | undefined;
+
+    const verifySession = () => {
+      current?.abort();
+      const controller = new AbortController();
+      current = controller;
+      void readWebSession(controller)
+        .then((session) => {
+          if (!active || controller !== current) return;
+          setMemberUser(session && !session.user.is_guest ? session.user : null);
+        })
+        .catch(() => {
+          if (!active || controller !== current) return;
+          setMemberUser(null);
+        });
+    };
+
+    const handlePageShow = (event: PageTransitionEvent) => {
+      if (event.persisted) verifySession();
+    };
+
+    verifySession();
+    window.addEventListener("pageshow", handlePageShow);
+    return () => {
+      active = false;
+      current?.abort();
+      window.removeEventListener("pageshow", handlePageShow);
+    };
+  }, []);
 
   const handleInputChange = (e: React.ChangeEvent<HTMLInputElement | HTMLTextAreaElement>) => {
     const { name, value } = e.target;
@@ -86,13 +120,34 @@ export default function Home() {
             >
               Rejoindre un barathon
             </Link>
-            <Link 
-              href="/login" 
-              onClick={() => setMobileMenuOpen(false)}
-              className={styles.mobileNavLink}
-            >
-              Connexion
-            </Link>
+            {memberUser ? (
+              <>
+                <Link
+                  href="/app"
+                  onClick={() => setMobileMenuOpen(false)}
+                  className={styles.mobileNavLink}
+                >
+                  Mon espace
+                </Link>
+                {memberUser.is_admin && (
+                  <Link
+                    href="/admin"
+                    onClick={() => setMobileMenuOpen(false)}
+                    className={styles.mobileNavLink}
+                  >
+                    Administration
+                  </Link>
+                )}
+              </>
+            ) : (
+              <Link 
+                href="/login" 
+                onClick={() => setMobileMenuOpen(false)}
+                className={styles.mobileNavLink}
+              >
+                Connexion
+              </Link>
+            )}
             <a 
               href="#download" 
               onClick={() => setMobileMenuOpen(false)}
@@ -110,9 +165,22 @@ export default function Home() {
             <Link href="/join" className="pr-button pr-invite">
               Rejoindre un barathon
             </Link>
-            <Link href="/login" className="pr-button">
-              Connexion
-            </Link>
+            {memberUser ? (
+              <>
+                <Link href="/app" className="pr-button">
+                  Mon espace
+                </Link>
+                {memberUser.is_admin && (
+                  <Link href="/admin" className="pr-button">
+                    Administration
+                  </Link>
+                )}
+              </>
+            ) : (
+              <Link href="/login" className="pr-button">
+                Connexion
+              </Link>
+            )}
             <a href="#download" className="pr-button pr-primary">
               Télécharger l’app
             </a>

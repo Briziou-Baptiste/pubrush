@@ -18,6 +18,7 @@ export type NavigationRoute = { name: string; params?: object; key?: string };
 export type ExpoRouterLike = {
   canDismiss?: () => boolean;
   dismissAll?: () => void;
+  push?: (href: Href) => void;
   replace: (href: Href) => void;
 };
 
@@ -37,6 +38,21 @@ export function replaceRootRoute(targetRouter: ExpoRouterLike, route: Navigation
     targetRouter.dismissAll?.();
   }
   targetRouter.replace(routeToHref(route));
+}
+
+export function navigateAfterCreation(targetRouter: ExpoRouterLike, rootRouteName?: string) {
+  if (rootRouteName === 'home' && targetRouter.canDismiss?.() && targetRouter.push) {
+    targetRouter.dismissAll?.();
+    targetRouter.push('/planned');
+    return;
+  }
+  replaceRootRoute(targetRouter, { name: 'planned' });
+}
+
+export function canGoBackToSummaryTarget(routes: NavigationRoute[], current: NavigationRoute): boolean {
+  const target = summaryDestination(current.params);
+  const index = routes.findIndex(route => (current.key ? route.key === current.key : route.name === current.name));
+  return index > 0 && routes[index - 1]?.name === target;
 }
 
 export function summaryDestination(params: object = {}): string {

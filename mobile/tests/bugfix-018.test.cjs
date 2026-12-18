@@ -160,7 +160,7 @@ for (const status of ['completed','stopped','failed',undefined]) test(`list and 
     '../../../lib/authStorage':{ getCurrentUser:async () => ({ id:1 }),getAccessToken:async () => 'test-token' },
     '../../../lib/api':{ fetchBarathon:async () => ({ ...item,stops,status }),fetchBarathonExpenses:async () => { throw Error('expense failure'); } },
   }).default;
-  h.render(Summary); h.effects[1](); await flush(); const detailText=textOf(h.render(Summary));
+  h.render(Summary); h.effects[0](); await flush(); const detailText=textOf(h.render(Summary));
   const c=harness(),Card=load('features/barathon_past_planned/components/BarathonCard.tsx',{ ...base(c),'./StartBarathonSlider':'Slider' }).default;
   const cardText=textOf(c.render(() => Card({ item:{ ...item,stops,status },variant:'past',currentUserId:1 })));
   const outcome=getBarathonOutcome(status,stops);
@@ -243,7 +243,7 @@ test('unavailable detail shows incomplete historical data without inventing succ
     '../../../lib/authStorage':{ getCurrentUser:async () => ({ id:1 }),getAccessToken:async () => 'test-token' },
     '../../../lib/api':{ fetchBarathon:async () => { throw Error('unavailable'); },fetchBarathonExpenses:async () => ({ expenses:[],balances:[] }) },
   }).default;
-  h.render(Summary); h.effects[1](); await flush();
+  h.render(Summary); h.effects[0](); await flush();
   const content=textOf(h.render(Summary));
   assert.match(content,/Statut indisponible/); assert.match(content,/Résultat des étapes indisponible/);
   assert.match(content,/Actualisation impossible/); assert.match(content,/Inconnu/);

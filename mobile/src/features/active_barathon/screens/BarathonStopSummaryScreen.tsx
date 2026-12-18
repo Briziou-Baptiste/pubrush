@@ -1,7 +1,5 @@
-import { useNavigation, useLocalSearchParams } from 'expo-router';
+import { useLocalSearchParams } from 'expo-router';
 import { navigationControlStyles } from '../../../lib/navigation.styles';
-import type { NavigationProp, ParamListBase } from '@react-navigation/native';
-import { summaryHistory } from '../../../lib/navigation';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { useEffect, useMemo, useState } from 'react';
 import {
@@ -88,16 +86,6 @@ type Stop = {
 };
 
 export default function BarathonStopSummaryScreen() {
-  const navigation = useNavigation<NavigationProp<ParamListBase>>();
-
-  useEffect(() => {
-    const state = navigation.getState();
-    if (!state) return;
-    const current = state.routes[state.index];
-    const routes = summaryHistory(state.routes, current);
-    if (routes !== state.routes) navigation.reset({ index: routes.length - 1, routes });
-  }, [navigation]);
-
   const params = useLocalSearchParams<{
     barathonId?: string;
     barathonName?: string;

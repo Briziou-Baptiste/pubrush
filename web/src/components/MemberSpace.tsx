@@ -64,7 +64,7 @@ export default function MemberSpace({ children }: { children: (props: MemberProp
 
   return (
     <div className="pr-shell">
-      <Header>
+      <Header brandHref="/app">
         {user && <nav aria-label="Espace personnel" className="flex w-full justify-between gap-1 pb-2 pt-1 md:pt-0 md:w-auto md:pb-0">
           {links.filter(link => link.href !== "/admin" || user.is_admin).map(({ href, label, icon: Icon }) =>
             <Link key={href} href={href} prefetch={false} aria-current={pathname === href ? "page" : undefined}
