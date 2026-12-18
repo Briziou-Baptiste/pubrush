@@ -185,6 +185,7 @@ jobs:
           export PLAYWRIGHT_BROWSERS_PATH="$admissions_test_dir/browsers"
           "$admissions_test_dir/node_modules/.bin/playwright" install --with-deps chromium
           node --test web/tests/invite-admission.test.cjs
+          (cd web && TZ=Europe/Paris node --test tests/datetime-dst.test.cjs)
           npm run build --prefix web
           PUBRUSH_SHOTS="$RUNNER_TEMP/pubrush-active-shots" PUBRUSH_PLAYWRIGHT_MODULE="$admissions_test_dir/node_modules/playwright" PUBRUSH_TEST_PYTHON=python node web/tests/qualify-admissions.cjs
 

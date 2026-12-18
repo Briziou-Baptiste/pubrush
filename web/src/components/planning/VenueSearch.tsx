@@ -1,6 +1,8 @@
 "use client";
 
 import { useEffect, useRef, useState, type FormEvent } from "react";
+import { Search } from "lucide-react";
+import { Button } from "@/components/ui/button";
 import { request } from "@/lib/barathon/member";
 import { WebApiError } from "@/lib/webSession";
 
@@ -31,17 +33,48 @@ export default function VenueSearch({ onSelect, onSessionLost, disabled = false,
       else setError("Recherche indisponible. Réessaie.");
     } finally { if (search.current === controller) setLoading(false); }
   }
-  return <section className="pr-card grid content-start gap-4">
-    <h2 className="text-xl font-bold">Rechercher un bar</h2>
-    <form className="flex flex-wrap gap-2" onSubmit={find}>
-      <input aria-label="Nom ou ville du bar" className="pr-field flex-1" value={query} onChange={event => setQuery(event.target.value)} required minLength={2} />
-      <button className="pr-button" disabled={loading || disabled}>{loading ? "Recherche…" : "Rechercher"}</button>
-    </form>
-    {error && <p role="alert" className="text-rose-300">{error}</p>}
-    {searched && !results.length && <p>Aucun résultat.</p>}
-    <ul className="grid gap-2">{results.map((venue, index) => <li key={index} className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 pb-3">
-      <div><p className="font-bold">{venue.name}</p><p className="text-sm text-slate-400">{[venue.street, venue.city].filter(Boolean).join(", ")}</p></div>
-      <button className="pr-button" disabled={disabled} onClick={() => onSelect(venue)}>{action} {venue.name}</button>
-    </li>)}</ul>
-  </section>;
+  return (
+    <section className="pr-card grid content-start gap-3">
+      <h2 className="text-base font-bold text-white">Rechercher un bar</h2>
+      <form className="flex flex-wrap gap-2" onSubmit={find}>
+        <input
+          aria-label="Nom ou ville du bar"
+          placeholder="Nom ou ville (ex. Paris)…"
+          className="pr-field flex-1"
+          value={query}
+          onChange={event => setQuery(event.target.value)}
+          required
+          minLength={2}
+        />
+        <Button type="submit" disabled={loading || disabled}>
+          <Search size={14} aria-hidden />
+          {loading ? "Recherche…" : "Rechercher"}
+        </Button>
+      </form>
+      {error && <p role="alert" className="text-sm text-rose-300">{error}</p>}
+      {searched && !results.length && <p className="text-sm text-slate-400">Aucun résultat.</p>}
+      {results.length > 0 && (
+        <ul className="divide-y divide-slate-800/80">
+          {results.map((venue, index) => (
+            <li key={index} className="flex items-center justify-between gap-3 py-2.5 first:pt-0 last:pb-0">
+              <div className="min-w-0">
+                <p className="truncate text-sm font-bold text-white">{venue.name}</p>
+                <p className="truncate text-xs text-slate-400">{[venue.street, venue.city].filter(Boolean).join(", ")}</p>
+              </div>
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                disabled={disabled}
+                aria-label={`${action} ${venue.name}`}
+                onClick={() => onSelect(venue)}
+              >
+                {action}
+              </Button>
+            </li>
+          ))}
+        </ul>
+      )}
+    </section>
+  );
 }

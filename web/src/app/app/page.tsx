@@ -2,13 +2,38 @@
 
 import { useEffect, useState } from "react";
 import Link from "next/link";
-import { CalendarDays, ChevronRight, History, KeyRound, MapPin, Radio, Route, Users } from "lucide-react";
+import {
+  CalendarDays,
+  ChevronDown,
+  ChevronRight,
+  ChevronUp,
+  History,
+  KeyRound,
+  MapPin,
+  MoreHorizontal,
+  Plus,
+  Radio,
+  Route,
+  Settings2,
+  Users,
+} from "lucide-react";
 import MemberSpace, { type MemberProps } from "@/components/MemberSpace";
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu";
 import { request, type Summary } from "@/lib/barathon/member";
 import { findCurrentStop, type BarathonDetail } from "@/lib/barathon/types";
+import { formatFrDateTime } from "@/lib/dateTime";
 import { WebApiError } from "@/lib/webSession";
 
 type Lists = { active: BarathonDetail | null; upcoming: Summary[]; past: Summary[] };
+const PAST_PREVIEW_LIMIT = 3;
+
 const errors = {
   active: "Impossible de charger le barathon en cours.",
   upcoming: "Impossible de charger les prochains barathons.",
@@ -39,100 +64,330 @@ function useList<K extends keyof Lists>(kind: K, { user, onSessionLost }: Member
 
   const notice = failed ? (
     <div role="alert" className="flex flex-wrap items-center justify-between gap-3 text-sm text-rose-300">
-      {errors[kind]}
-      <button className="pr-button" onClick={() => { setFailed(false); setRetry(value => value + 1); }}>Réessayer</button>
+      <span>{errors[kind]}</span>
+      <Button size="sm" onClick={() => { setFailed(false); setRetry(value => value + 1); }}>
+        Réessayer
+      </Button>
     </div>
-  ) : data === undefined ? <p role="status">Chargement…</p> : null;
+  ) : data === undefined ? (
+    <p role="status" className="text-sm text-slate-400">Chargement…</p>
+  ) : null;
   return { data, notice };
-}
-
-function dateLabel(value: Summary["start_datetime"]) {
-  if (!value) return "Date à confirmer";
-  // As in the mobile client, naive API timestamps are UTC.
-  const date = new Date(/[zZ]|[+-]\d{2}:?\d{2}$/.test(value) ? value : value + "Z");
-  return Number.isNaN(date.valueOf()) ? "Date à confirmer" : date.toLocaleString("fr-FR", {
-    day: "numeric", month: "short", year: "numeric", hour: "2-digit", minute: "2-digit",
-  });
 }
 
 function participants(id: number) {
   return `/participants?barathon=${id}`;
 }
 
-function Active(props: MemberProps) {
-  const { data: item, notice } = useList("active", props);
+function statusBadge(status: Summary["status"]) {
+  if (status === "completed") return <Badge variant="success">Terminé</Badge>;
+  if (status === "stopped") return <Badge variant="muted">Arrêté</Badge>;
+  if (status === "failed") return <Badge variant="live">Échoué</Badge>;
+  return <Badge variant="muted">Passé</Badge>;
+}
+
+function SpotlightActive({
+  data: item,
+  notice,
+}: {
+  data: BarathonDetail | null | undefined;
+  notice: React.ReactNode;
+}) {
   const stop = item && findCurrentStop(item.stops);
   return (
-    <section className={`pr-card ${item ? "border-rose-500/30 bg-linear-to-r from-rose-500/10 to-violet-500/10" : ""}`}>
-      <h2 className="flex gap-2 items-center font-bold"><Radio size={20} className="text-rose-400" /> En cours</h2>
-      <div className="mt-4">
-        {notice ?? (item ? (
-          <div className="flex flex-wrap items-center justify-between gap-5">
-            <div>
-              <h3 className="text-2xl font-black tracking-tight">{item.name}</h3>
-              <p className="mt-2 flex items-center gap-2 text-sm text-slate-300">
-                <MapPin size={16} className="shrink-0" />
-                {stop ? `Étape en cours · ${stop.name}` : dateLabel(item.start_datetime)}
-              </p>
-            </div>
-            <div className="flex flex-wrap gap-2"><Link href={`/app/active/${item.id}`} className="pr-button pr-primary"><Radio size={17} /> Reprendre le barathon</Link><Link href={participants(item.id)} className="pr-button"><Users size={17} /> Voir les participants</Link></div>
-          </div>
-        ) : <p className="text-slate-400">Aucun barathon en cours.</p>)}
+    <section
+      aria-label="Barathon en cours"
+      className={`pr-card flex flex-col justify-between gap-4 ${
+        item
+          ? "border-rose-500/40 bg-linear-to-br from-rose-500/15 via-slate-900/95 to-violet-600/15"
+          : ""
+      }`}
+    >
+      <div className="flex items-center justify-between gap-2">
+        <span className="inline-flex items-center gap-1.5 text-xs font-bold uppercase tracking-wider text-rose-300">
+          <Radio size={14} className={item ? "text-rose-400" : "text-slate-500"} aria-hidden />
+          En cours
+        </span>
+        {item && <Badge variant="live">Actif</Badge>}
       </div>
+
+      {notice ?? (item ? (
+        <>
+          <div className="min-w-0">
+            <h2 className="truncate text-xl font-black tracking-tight text-white sm:text-2xl">
+              {item.name}
+            </h2>
+            <p className="mt-1.5 flex items-center gap-1.5 text-sm text-slate-300">
+              <MapPin size={15} className="shrink-0 text-rose-400" aria-hidden />
+              <span className="truncate">
+                {stop ? `Étape en cours · ${stop.name}` : formatFrDateTime(item.start_datetime)}
+              </span>
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <Button asChild variant="primary" size="sm">
+              <Link href={`/app/active/${item.id}`}>
+                <Radio size={14} aria-hidden /> Reprendre le barathon
+              </Link>
+            </Button>
+            <Button asChild size="sm">
+              <Link href={participants(item.id)}>
+                <Users size={14} aria-hidden /> Voir les participants
+              </Link>
+            </Button>
+          </div>
+        </>
+      ) : (
+        <p className="text-sm text-slate-400">Aucun barathon en cours.</p>
+      ))}
     </section>
   );
 }
 
-function Events({ kind, ...props }: MemberProps & { kind: "upcoming" | "past" }) {
-  const { data, notice } = useList(kind, props);
-  const past = kind === "past";
-  const Icon = past ? History : CalendarDays;
+function SpotlightNext({
+  item,
+  notice,
+  userId,
+}: {
+  item: Summary | undefined;
+  notice: React.ReactNode;
+  userId: number;
+}) {
+  const isCreator = item?.created_by_user_id === userId;
   return (
-    <section className="pr-card">
-      <h2 className="flex gap-2 items-center text-lg font-bold mb-4">
-        <Icon size={20} className={past ? "text-violet-400" : "text-rose-400"} />
-        {past ? "Passés" : "À venir"}
-      </h2>
-      {notice ?? (!data?.length ? <p className="text-slate-400">{past ? "Aucun barathon passé." : "Aucun barathon prévu."}</p> :
-        <ul className="divide-y divide-slate-800">
-          {data.map(item => (
-            <li key={item.id} className="py-4 first:pt-0 last:pb-0">
-              <p className="text-sm text-slate-400">{dateLabel(item.start_datetime)}</p>
-              <h3 className="my-1 text-lg font-bold">{item.name}</h3>
-              <p className="flex flex-wrap items-center gap-x-4 gap-y-1 text-sm text-slate-300">
-                <span className="inline-flex items-center gap-1.5"><Route size={15} />{item.stops.length} étape{item.stops.length > 1 && "s"}</span>
-                <span className="inline-flex items-center gap-1.5"><Users size={15} />{item.participants_count} participant{item.participants_count > 1 && "s"}</span>
-              </p>
-              {past ? <span className="inline-block mt-3 rounded-lg bg-slate-800 px-2 py-1 text-xs font-semibold text-slate-300">
-                {item.status === "completed" ? "Terminé" : item.status === "stopped" ? "Arrêté" : item.status === "failed" ? "Échoué" : "Passé"}
-              </span> :
-                <Link href={participants(item.id)} className="inline-flex min-h-11 items-center gap-1 text-sm font-bold text-rose-400 hover:underline">
-                  Voir les participants <ChevronRight size={16} />
-                </Link>}
-              {!past && item.created_by_user_id === props.user.id && <Link href={`/app/planned/${item.id}`} className="pr-button ml-2">Gérer le barathon</Link>}
-            </li>
-          ))}
-        </ul>)}
+    <section
+      aria-label="Prochain barathon"
+      className={`pr-card flex flex-col justify-between gap-4 ${
+        item
+          ? "border-violet-500/35 bg-linear-to-br from-violet-500/12 via-slate-900/95 to-slate-900"
+          : ""
+      }`}
+    >
+      <div className="flex items-center justify-between gap-2">
+        <span className="inline-flex items-center gap-1.5 text-xs font-bold uppercase tracking-wider text-violet-300">
+          <CalendarDays size={14} className={item ? "text-violet-400" : "text-slate-500"} aria-hidden />
+          Prochain
+        </span>
+        {item && <Badge variant="upcoming">{formatFrDateTime(item.start_datetime)}</Badge>}
+      </div>
+
+      {notice ?? (item ? (
+        <>
+          <div className="min-w-0">
+            <h2 className="truncate text-xl font-black tracking-tight text-white sm:text-2xl">
+              {item.name}
+            </h2>
+            <p className="mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-sm text-slate-300">
+              <span className="inline-flex items-center gap-1">
+                <Route size={14} className="text-violet-400" aria-hidden />
+                {item.stops.length} étape{item.stops.length > 1 ? "s" : ""}
+              </span>
+              <span className="inline-flex items-center gap-1">
+                <Users size={14} className="text-violet-400" aria-hidden />
+                {item.participants_count} participant{item.participants_count > 1 ? "s" : ""}
+              </span>
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            {isCreator ? (
+              <Button asChild variant="primary" size="sm">
+                <Link href={`/app/planned/${item.id}`}>
+                  <Settings2 size={14} aria-hidden /> Gérer
+                </Link>
+              </Button>
+            ) : null}
+            <Button asChild size="sm">
+              <Link href={participants(item.id)}>
+                <Users size={14} aria-hidden /> Voir les participants
+              </Link>
+            </Button>
+          </div>
+        </>
+      ) : (
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <p className="text-sm text-slate-400">Aucun barathon prévu.</p>
+          <Button asChild size="sm" variant="outline">
+            <Link href="/app/create">
+              <Plus size={14} aria-hidden /> Planifier
+            </Link>
+          </Button>
+        </div>
+      ))}
     </section>
+  );
+}
+
+function EventRowActions({ item, userId }: { item: Summary; userId: number }) {
+  const isCreator = item.created_by_user_id === userId;
+  return (
+    <div className="flex shrink-0 items-center gap-1.5">
+      {isCreator ? (
+        <Button asChild size="sm" variant="outline">
+          <Link href={`/app/planned/${item.id}`}>Gérer</Link>
+        </Button>
+      ) : (
+        <Link
+          href={participants(item.id)}
+          className="inline-flex min-h-8 items-center gap-0.5 rounded-lg px-2 text-xs font-semibold text-rose-300 transition-colors hover:bg-rose-500/10 hover:text-rose-200"
+        >
+          Participants <ChevronRight size={14} aria-hidden />
+        </Link>
+      )}
+      {isCreator && (
+        <DropdownMenu>
+          <DropdownMenuTrigger asChild>
+            <Button variant="ghost" size="icon" className="h-8 w-8" aria-label={`Actions pour ${item.name}`}>
+              <MoreHorizontal size={15} aria-hidden />
+            </Button>
+          </DropdownMenuTrigger>
+          <DropdownMenuContent align="end">
+            <DropdownMenuItem asChild>
+              <Link href={`/app/planned/${item.id}`}>
+                <Settings2 size={14} className="text-slate-400" aria-hidden /> Gérer la planification
+              </Link>
+            </DropdownMenuItem>
+            <DropdownMenuItem asChild>
+              <Link href={participants(item.id)}>
+                <Users size={14} className="text-slate-400" aria-hidden /> Voir les participants
+              </Link>
+            </DropdownMenuItem>
+          </DropdownMenuContent>
+        </DropdownMenu>
+      )}
+    </div>
+  );
+}
+
+function DashboardContent(props: MemberProps) {
+  const active = useList("active", props);
+  const upcoming = useList("upcoming", props);
+  const past = useList("past", props);
+  const [showAllPast, setShowAllPast] = useState(false);
+
+  const nextEvent = upcoming.data?.[0];
+  const otherUpcoming = upcoming.data?.slice(1) ?? [];
+  const pastList = past.data ?? [];
+  const visiblePast = showAllPast ? pastList : pastList.slice(0, PAST_PREVIEW_LIMIT);
+  const hasMorePast = pastList.length > PAST_PREVIEW_LIMIT;
+
+  return (
+    <main className="pr-content grid content-start gap-4 sm:gap-5">
+      <div className="flex flex-wrap items-end justify-between gap-3">
+        <div>
+          <p className="pr-kicker">Salut, {props.user.username}</p>
+          <h1 className="pr-title mt-1">Mes barathons</h1>
+        </div>
+        <div className="flex flex-wrap gap-2">
+          <Button asChild variant="primary" size="sm">
+            <Link href="/app/create">
+              <Plus size={15} aria-hidden /> Créer un barathon
+            </Link>
+          </Button>
+          <Button asChild variant="invite" size="sm">
+            <Link href="/join">
+              <KeyRound size={15} aria-hidden /> Rejoindre en invité
+            </Link>
+          </Button>
+        </div>
+      </div>
+
+      {/* Spotlight row: Active + Next Upcoming */}
+      <div className="grid gap-4 md:grid-cols-2">
+        <SpotlightActive data={active.data} notice={active.notice} />
+        <SpotlightNext item={nextEvent} notice={upcoming.notice} userId={props.user.id} />
+      </div>
+
+      {/* Compact lists row */}
+      <div className="grid items-start gap-4 md:grid-cols-2">
+        <section className="pr-card">
+          <div className="mb-3 flex items-center justify-between gap-2">
+            <h2 className="flex items-center gap-2 text-sm font-bold text-white">
+              <CalendarDays size={16} className="text-rose-400" aria-hidden />
+              Autres à venir
+            </h2>
+            {upcoming.data && upcoming.data.length > 1 && (
+              <Badge>{otherUpcoming.length}</Badge>
+            )}
+          </div>
+          {upcoming.notice ?? (!otherUpcoming.length ? (
+            <p className="text-sm text-slate-400">
+              {nextEvent ? "Aucun autre barathon prévu." : "Aucun barathon prévu."}
+            </p>
+          ) : (
+            <ul className="divide-y divide-slate-800/80">
+              {otherUpcoming.map(item => (
+                <li key={item.id} className="flex items-center justify-between gap-3 py-2.5 first:pt-0 last:pb-0">
+                  <div className="min-w-0">
+                    <p className="truncate text-sm font-bold text-white">{item.name}</p>
+                    <p className="mt-0.5 flex flex-wrap items-center gap-x-2.5 text-xs text-slate-400">
+                      <span>{formatFrDateTime(item.start_datetime)}</span>
+                      <span>{item.stops.length} étape{item.stops.length > 1 ? "s" : ""}</span>
+                      <span>{item.participants_count} pers.</span>
+                    </p>
+                  </div>
+                  <EventRowActions item={item} userId={props.user.id} />
+                </li>
+              ))}
+            </ul>
+          ))}
+        </section>
+
+        <section className="pr-card">
+          <div className="mb-3 flex items-center justify-between gap-2">
+            <h2 className="flex items-center gap-2 text-sm font-bold text-white">
+              <History size={16} className="text-violet-400" aria-hidden />
+              Historique récent
+            </h2>
+            {pastList.length > 0 && <Badge variant="muted">{pastList.length}</Badge>}
+          </div>
+          {past.notice ?? (!pastList.length ? (
+            <p className="text-sm text-slate-400">Aucun barathon passé.</p>
+          ) : (
+            <>
+              <ul className="divide-y divide-slate-800/80">
+                {visiblePast.map(item => (
+                  <li key={item.id} className="flex items-center justify-between gap-3 py-2.5 first:pt-0 last:pb-0">
+                    <div className="min-w-0">
+                      <h3 className="truncate text-sm font-bold text-white">{item.name}</h3>
+                      <p className="mt-0.5 flex flex-wrap items-center gap-x-2.5 text-xs text-slate-400">
+                        <span>{formatFrDateTime(item.start_datetime)}</span>
+                        <span>{item.stops.length} étape{item.stops.length > 1 ? "s" : ""}</span>
+                        <span>{item.participants_count} pers.</span>
+                      </p>
+                    </div>
+                    <div className="shrink-0">{statusBadge(item.status)}</div>
+                  </li>
+                ))}
+              </ul>
+              {hasMorePast && (
+                <div className="mt-3 border-t border-slate-800/80 pt-2.5">
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="sm"
+                    className="w-full justify-center text-rose-300 hover:text-rose-200"
+                    onClick={() => setShowAllPast(value => !value)}
+                  >
+                    {showAllPast ? (
+                      <>
+                        <ChevronUp size={14} aria-hidden /> Réduire
+                      </>
+                    ) : (
+                      <>
+                        <ChevronDown size={14} aria-hidden /> Voir tout ({pastList.length})
+                      </>
+                    )}
+                  </Button>
+                </div>
+              )}
+            </>
+          ))}
+        </section>
+      </div>
+    </main>
   );
 }
 
 export default function Dashboard() {
-  return <MemberSpace>{props => (
-    <main className="pr-content grid content-start gap-5">
-      <div className="flex flex-wrap items-center justify-between gap-4 mb-2">
-        <div>
-          <p className="pr-kicker">Salut, {props.user.username}</p>
-          <h1 className="pr-title mt-2">Mes barathons</h1>
-        </div>
-        <div className="flex flex-wrap gap-2"><Link href="/app/create" className="pr-button pr-primary">Créer un barathon</Link><Link href="/join" className="pr-button pr-invite"><KeyRound size={17} /> Rejoindre en invité</Link></div>
-      </div>
-      <Active {...props} />
-      <div className="grid items-start gap-5 md:grid-cols-2">
-        <Events kind="upcoming" {...props} />
-        <Events kind="past" {...props} />
-      </div>
-
-    </main>
-  )}</MemberSpace>;
+  return <MemberSpace>{props => <DashboardContent {...props} />}</MemberSpace>;
 }

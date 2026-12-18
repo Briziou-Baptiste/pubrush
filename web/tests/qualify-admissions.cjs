@@ -369,6 +369,8 @@ async function main() {
       'with sqlite3.connect(sys.argv[1]) as db:',
       '    db.execute("UPDATE users SET is_admin = 1 WHERE id = ?", (int(sys.argv[2]),))',
     ].join('\n'), join(workspace, 'admissions.sqlite'), String(staff.id)], { stdio: 'ignore' });
+    phase = 'planification et calendrier';
+    await require('./planning.cjs').planning({ WEB, context, account, request, webLogin });
     phase = 'pilotage du barathon actif';
     await require('./active.cjs').active({ WEB, context, account, request, webLogin });
     phase = 'tableau de bord et navigation membre';
