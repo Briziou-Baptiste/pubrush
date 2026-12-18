@@ -46,7 +46,7 @@ test('optimizeStopOrder keeps first stop fixed and shortens zigzag route', () =>
   assert.equal(opt[2].name, 'Far');
 });
 
-test('summarizeRoute distinguishes walking, estimated, mixed, and unavailable modes', () => {
+test('summarizeRoute distinguishes walking, estimated, mixed, partial, and unavailable modes', () => {
   const walkSeg = {
     status: 'walking',
     coordinates: [],
@@ -74,11 +74,52 @@ test('summarizeRoute distinguishes walking, estimated, mixed, and unavailable mo
 
   assert.equal(routing.summarizeRoute([]).mode, 'empty');
   assert.equal(routing.summarizeRoute([walkSeg]).mode, 'walking');
+  assert.equal(routing.summarizeRoute([walkSeg]).isPartial, false);
   assert.equal(routing.summarizeRoute([estSeg]).mode, 'estimated');
+  assert.equal(routing.summarizeRoute([estSeg]).isPartial, false);
   assert.equal(routing.summarizeRoute([walkSeg, estSeg]).mode, 'mixed');
+  assert.equal(routing.summarizeRoute([walkSeg, estSeg]).isPartial, false);
   assert.equal(routing.summarizeRoute([walkSeg, estSeg]).totalDistanceMeters, 780);
   assert.equal(routing.summarizeRoute([walkSeg, estSeg]).totalDurationMinutes, 10);
+  assert.equal(routing.summarizeRoute([walkSeg, unavailSeg]).isPartial, true);
+  assert.equal(routing.summarizeRoute([walkSeg, unavailSeg]).unavailableCount, 1);
   assert.equal(routing.summarizeRoute([unavailSeg]).mode, 'unavailable');
+  assert.equal(routing.summarizeRoute([unavailSeg]).isPartial, false);
+});
+
+test('citySearch distinguishes homonymous communes by geographic ID and administrative context', async () => {
+  const res = await citySearch.searchCities('Saint-Denis', undefined, async () => ({
+    ok: true,
+    json: async () => ({
+      features: [
+        {
+          geometry: { coordinates: [2.3574, 48.9362] },
+          properties: {
+            osm_id: 7444,
+            osm_type: 'R',
+            name: 'Saint-Denis',
+            county: 'Seine-Saint-Denis',
+            state: 'Île-de-France',
+            country: 'France',
+          },
+        },
+        {
+          geometry: { coordinates: [55.4481, -20.8823] },
+          properties: {
+            osm_id: 1859502,
+            osm_type: 'R',
+            name: 'Saint-Denis',
+            county: 'La Réunion',
+            state: 'La Réunion',
+            country: 'France',
+          },
+        },
+      ],
+    }),
+  }));
+  assert.equal(res.cities.length, 2);
+  assert.notEqual(res.cities[0].id, res.cities[1].id);
+  assert.notEqual(citySearch.formatCityContext(res.cities[0]), citySearch.formatCityContext(res.cities[1]));
 });
 
 test('createWalkingRouter handles disabled, walking, NoRoute, and network failure modes', async () => {

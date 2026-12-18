@@ -17,6 +17,7 @@ import { Button } from "@/components/ui/button";
 import {
   DEFAULT_RADIUS_MINUTES,
   filterPopularCities,
+  formatCityContext,
   RADIUS_OPTIONS,
   readPreferredCity,
   searchCities,
@@ -51,6 +52,7 @@ export default function VenueSearch({
   onSessionLost,
   disabled = false,
   action = "Ajouter",
+  disableDuplicates = true,
   selectedStops = [],
   onRemoveVenue,
   viewportCenter = null,
@@ -65,6 +67,7 @@ export default function VenueSearch({
   onSessionLost: () => void;
   disabled?: boolean;
   action?: string;
+  disableDuplicates?: boolean;
   selectedStops?: Array<{ name: string; latitude: number; longitude: number }>;
   onRemoveVenue?: (venue: Venue) => void;
   viewportCenter?: LatLng | null;
@@ -123,14 +126,37 @@ export default function VenueSearch({
     onLocalPositionRef.current = onLocalPositionChange;
   }, [onCityChange, onResultsChange, onLocalPositionChange]);
 
+  function invalidateSearch() {
+    searchControllerRef.current?.abort();
+    searchControllerRef.current = null;
+    searchSeqRef.current += 1;
+    setResults([]);
+    setSearched(false);
+    setSearchMode(null);
+    setProviderNotice("");
+    setError("");
+    setLoading(false);
+  }
+
   function applyCity(next: CityOption | null) {
+    invalidateSearch();
     setInternalCity(next);
     setDraftCityQuery(null);
     writePreferredCity(next);
     onCityChangeRef.current?.(next);
   }
 
-  // Hydrate remembered city preference once on client mount (never personal GPS)
+  function changeAnchor(next: SearchAnchor) {
+    if (next !== anchor) invalidateSearch();
+    setAnchor(next);
+  }
+
+  function changeRadius(nextMinutes: number) {
+    if (nextMinutes !== radiusMinutes) invalidateSearch();
+    setRadiusMinutes(nextMinutes);
+  }
+
+  // Hydrate remembered city preference once on client mount for BOTH controlled (null) and uncontrolled (undefined) usage.
   useEffect(() => {
     if (hydratedCityRef.current) return;
     hydratedCityRef.current = true;
@@ -138,7 +164,7 @@ export default function VenueSearch({
     if (!saved) return;
     queueMicrotask(() => {
       setInternalCity(saved);
-      if (city === undefined) onCityChangeRef.current?.(saved);
+      if (city == null) onCityChangeRef.current?.(saved);
     });
   }, [city]);
 
@@ -298,8 +324,10 @@ export default function VenueSearch({
     try {
       const params = new URLSearchParams({ q: trimmed });
       if (anchorCoords) {
-        params.set("lat", anchorCoords.latitude.toFixed(5));
-        params.set("lon", anchorCoords.longitude.toFixed(5));
+        // Minimize transmitted coordinate precision (~110 m) for privacy and cache reuse.
+        const decimals = anchor === "geolocation" ? 3 : 4;
+        params.set("lat", anchorCoords.latitude.toFixed(decimals));
+        params.set("lon", anchorCoords.longitude.toFixed(decimals));
       }
       const venues = await request<Venue[]>(`/bars/search?${params.toString()}`, controller);
       if (searchSeqRef.current !== seq) return;
@@ -335,9 +363,10 @@ export default function VenueSearch({
 
     const timer = setTimeout(() => controller.abort(), 12_000);
     try {
+      const decimals = anchor === "geolocation" ? 3 : 4;
       const params = new URLSearchParams({
-        lat: anchorCoords.latitude.toFixed(5),
-        lon: anchorCoords.longitude.toFixed(5),
+        lat: anchorCoords.latitude.toFixed(decimals),
+        lon: anchorCoords.longitude.toFixed(decimals),
         max_travel_time_minutes: String(radiusMinutes),
         filter_key: "bar",
       });
@@ -442,15 +471,12 @@ export default function VenueSearch({
             className="absolute left-0 right-0 top-[calc(100%+4px)] z-30 max-h-56 overflow-y-auto rounded-xl border border-slate-700 bg-slate-900 p-1 shadow-xl"
           >
             {cityOptions.map((option, idx) => {
-              const isSelected =
-                activeCity &&
-                activeCity.name === option.name &&
-                activeCity.country === option.country;
+              const isSelected = Boolean(activeCity && activeCity.id === option.id);
               return (
                 <li
-                  key={`${option.name}-${option.country}-${option.latitude}`}
+                  key={option.id}
                   role="option"
-                  aria-selected={Boolean(isSelected)}
+                  aria-selected={isSelected}
                   onMouseDown={(e) => {
                     e.preventDefault();
                     selectCity(option);
@@ -464,7 +490,7 @@ export default function VenueSearch({
                   <div className="min-w-0">
                     <p className="truncate font-semibold">{option.name}</p>
                     <p className="truncate text-[11px] text-slate-400">
-                      {[option.region, option.country].filter(Boolean).join(" · ")}
+                      {formatCityContext(option)}
                     </p>
                   </div>
                   {isSelected && <Check className="size-3.5 shrink-0 text-rose-400" aria-hidden />}
@@ -494,7 +520,7 @@ export default function VenueSearch({
             type="button"
             aria-pressed={anchor === "city"}
             disabled={!activeCity}
-            onClick={() => setAnchor("city")}
+            onClick={() => changeAnchor("city")}
             className={`inline-flex min-h-7 cursor-pointer items-center gap-1 rounded-lg border px-2 text-[11px] font-semibold transition-colors disabled:cursor-not-allowed disabled:opacity-40 ${
               anchor === "city"
                 ? "border-rose-500/60 bg-rose-500/20 text-rose-200"
@@ -507,7 +533,7 @@ export default function VenueSearch({
             type="button"
             aria-pressed={anchor === "viewport"}
             disabled={!viewportCenter}
-            onClick={() => setAnchor("viewport")}
+            onClick={() => changeAnchor("viewport")}
             className={`inline-flex min-h-7 cursor-pointer items-center gap-1 rounded-lg border px-2 text-[11px] font-semibold transition-colors disabled:cursor-not-allowed disabled:opacity-40 ${
               anchor === "viewport"
                 ? "border-rose-500/60 bg-rose-500/20 text-rose-200"
@@ -520,7 +546,7 @@ export default function VenueSearch({
             type="button"
             aria-pressed={anchor === "last_stop"}
             disabled={!lastStop}
-            onClick={() => setAnchor("last_stop")}
+            onClick={() => changeAnchor("last_stop")}
             className={`inline-flex min-h-7 cursor-pointer items-center gap-1 rounded-lg border px-2 text-[11px] font-semibold transition-colors disabled:cursor-not-allowed disabled:opacity-40 ${
               anchor === "last_stop"
                 ? "border-rose-500/60 bg-rose-500/20 text-rose-200"
@@ -533,7 +559,7 @@ export default function VenueSearch({
             type="button"
             aria-pressed={anchor === "geolocation"}
             onClick={() => {
-              if (geoState === "granted" && geoPosition) setAnchor("geolocation");
+              if (geoState === "granted" && geoPosition) changeAnchor("geolocation");
               else setGeoState("consent");
             }}
             className={`inline-flex min-h-7 cursor-pointer items-center gap-1 rounded-lg border px-2 text-[11px] font-semibold transition-colors ${
@@ -555,8 +581,9 @@ export default function VenueSearch({
             className="flex flex-col gap-2 rounded-lg border border-emerald-500/30 bg-emerald-500/10 p-2.5 text-xs text-emerald-100"
           >
             <p>
-              Ta position sert uniquement à rechercher des bars pendant cette session. Elle n’est
-              jamais enregistrée ni stockée.
+              Une position approximative (~110 m) est envoyée uniquement pendant ta recherche à
+              l’API PubRush et aux services OpenStreetMap (Photon / Overpass). Elle n’est jamais
+              enregistrée ni stockée.
             </p>
             <div className="flex flex-wrap gap-2">
               <Button type="button" size="sm" variant="primary" onClick={requestGeolocation}>
@@ -583,7 +610,7 @@ export default function VenueSearch({
                 key={opt.maxTravelTimeMinutes}
                 type="button"
                 aria-pressed={radiusMinutes === opt.maxTravelTimeMinutes}
-                onClick={() => setRadiusMinutes(opt.maxTravelTimeMinutes)}
+                onClick={() => changeRadius(opt.maxTravelTimeMinutes)}
                 className={`min-h-7 cursor-pointer rounded-md px-2 text-[11px] font-semibold transition-colors ${
                   radiusMinutes === opt.maxTravelTimeMinutes
                     ? "bg-slate-700 text-white"
@@ -653,7 +680,8 @@ export default function VenueSearch({
         <ul className="flex max-h-80 flex-col divide-y divide-slate-800/80 overflow-y-auto pr-1">
           {results.map((venue, index) => {
             const key = getVenueKey(venue);
-            const alreadyAdded = selectedStops.some((stop) => isSameVenue(stop, venue));
+            const alreadyAdded =
+              disableDuplicates && selectedStops.some((stop) => isSameVenue(stop, venue));
             const isHighlighted = highlightedKey === key;
             const distMeters = anchorCoords
               ? Math.round(getHaversineDistanceKm(anchorCoords, venue) * 1000)

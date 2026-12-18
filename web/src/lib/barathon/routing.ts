@@ -16,6 +16,7 @@ export type RouteSummary = {
   walkingCount: number;
   straightLineCount: number;
   unavailableCount: number;
+  isPartial: boolean;
   mode: "walking" | "estimated" | "mixed" | "unavailable" | "empty";
 };
 
@@ -130,6 +131,7 @@ export function summarizeRoute(segments: RouteSegment[]): RouteSummary {
       walkingCount: 0,
       straightLineCount: 0,
       unavailableCount: 0,
+      isPartial: false,
       mode: "empty",
     };
   }
@@ -157,12 +159,15 @@ export function summarizeRoute(segments: RouteSegment[]): RouteSummary {
   else if (straightLineCount > 0 && walkingCount === 0 && unavailableCount === 0) mode = "estimated";
   else if (walkingCount > 0 || straightLineCount > 0) mode = "mixed";
 
+  const isPartial = unavailableCount > 0 && (walkingCount > 0 || straightLineCount > 0);
+
   return {
     totalDistanceMeters,
     totalDurationMinutes,
     walkingCount,
     straightLineCount,
     unavailableCount,
+    isPartial,
     mode,
   };
 }
@@ -302,13 +307,22 @@ const defaultRouter = createWalkingRouter({
 export const fetchWalkingRoute = defaultRouter.fetchRoute;
 export const fetchWalkingRoutes = defaultRouter.fetchRoutes;
 
+function totalRouteDistance(order: LatLng[]): number {
+  let sum = 0;
+  for (let i = 0; i < order.length - 1; i += 1) {
+    sum += getHaversineDistanceKm(order[i], order[i + 1]);
+  }
+  return sum;
+}
+
 /**
  * Approximates stop order using straight-line distances (keeps first stop fixed).
- * Reused from mobile routing.service.ts.
+ * Never degrades total distance according to the Haversine metric and preserves all stop properties.
  */
 export function optimizeStopOrder<T extends LatLng>(stops: T[]): T[] {
   if (stops.length <= 2) return stops;
 
+  const originalDistance = totalRouteDistance(stops);
   const n = stops.length;
   const distMatrix: number[][] = Array.from({ length: n }, () => new Array(n).fill(0));
   for (let i = 0; i < n; i++) {
@@ -321,6 +335,7 @@ export function optimizeStopOrder<T extends LatLng>(stops: T[]): T[] {
 
   const firstStop = stops[0];
   const remainingIndices = Array.from({ length: n - 1 }, (_, k) => k + 1);
+  let candidate: T[];
 
   if (remainingIndices.length <= 8) {
     let bestIndices: number[] = remainingIndices;
@@ -346,29 +361,31 @@ export function optimizeStopOrder<T extends LatLng>(stops: T[]): T[] {
     };
 
     permute(remainingIndices);
-    return [firstStop, ...bestIndices.map((idx) => stops[idx])];
-  }
+    candidate = [firstStop, ...bestIndices.map((idx) => stops[idx])];
+  } else {
+    const unvisited = [...remainingIndices];
+    const resultIndices = [0];
+    let currentIdx = 0;
 
-  const unvisited = [...remainingIndices];
-  const resultIndices = [0];
-  let currentIdx = 0;
+    while (unvisited.length > 0) {
+      let nearestPos = 0;
+      let nearestDist = Infinity;
 
-  while (unvisited.length > 0) {
-    let nearestPos = 0;
-    let nearestDist = Infinity;
-
-    for (let i = 0; i < unvisited.length; i++) {
-      const targetIdx = unvisited[i];
-      const dist = distMatrix[currentIdx][targetIdx];
-      if (dist < nearestDist) {
-        nearestDist = dist;
-        nearestPos = i;
+      for (let i = 0; i < unvisited.length; i++) {
+        const targetIdx = unvisited[i];
+        const dist = distMatrix[currentIdx][targetIdx];
+        if (dist < nearestDist) {
+          nearestDist = dist;
+          nearestPos = i;
+        }
       }
+
+      currentIdx = unvisited.splice(nearestPos, 1)[0];
+      resultIndices.push(currentIdx);
     }
 
-    currentIdx = unvisited.splice(nearestPos, 1)[0];
-    resultIndices.push(currentIdx);
+    candidate = resultIndices.map((idx) => stops[idx]);
   }
 
-  return resultIndices.map((idx) => stops[idx]);
+  return totalRouteDistance(candidate) < originalDistance - 1e-9 ? candidate : stops;
 }

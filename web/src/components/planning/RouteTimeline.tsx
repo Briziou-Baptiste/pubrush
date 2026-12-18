@@ -106,26 +106,33 @@ export default function RouteTimeline({
         <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-800 bg-slate-950/70 px-3 py-2 text-xs">
           <div className="flex flex-wrap items-center gap-2 text-slate-200">
             <Footprints className="size-3.5 shrink-0 text-rose-400" aria-hidden />
-            <span className="font-bold tabular-nums">
-              {formatDistance(summary.totalDistanceMeters)}
-            </span>
-            <span className="text-slate-500">·</span>
-            <span className="font-bold tabular-nums">
-              {summary.mode === "unavailable"
-                ? "Durée indisponible"
-                : `${formatWalkingMinutes(summary.totalDurationMinutes)} de marche`}
-            </span>
+            {summary.mode === "unavailable" ? (
+              <span className="font-bold">Distance et durée indisponibles</span>
+            ) : (
+              <>
+                <span className="font-bold tabular-nums">
+                  {summary.isPartial ? "Partiel · " : ""}
+                  {formatDistance(summary.totalDistanceMeters)}
+                </span>
+                <span className="text-slate-500">·</span>
+                <span className="font-bold tabular-nums">
+                  {formatWalkingMinutes(summary.totalDurationMinutes)} de marche
+                </span>
+              </>
+            )}
             <Badge
               variant={summary.mode === "walking" ? "upcoming" : "muted"}
               className="text-[10px]"
             >
               {summary.mode === "walking"
                 ? "Piéton réel"
-                : summary.mode === "mixed"
-                  ? "Mixte réel / estimé"
-                  : summary.mode === "unavailable"
-                    ? "Indisponible"
-                    : "Estimation (vol d’oiseau)"}
+                : summary.isPartial
+                  ? `Partiel (${summary.unavailableCount} indisponible${summary.unavailableCount > 1 ? "s" : ""})`
+                  : summary.mode === "mixed"
+                    ? "Mixte réel / estimé"
+                    : summary.mode === "unavailable"
+                      ? "Indisponible"
+                      : "Estimation (vol d’oiseau)"}
             </Badge>
           </div>
           {mode === "edit" && onOptimize && stops.length >= 3 && (

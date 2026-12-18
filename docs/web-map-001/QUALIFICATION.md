@@ -48,3 +48,15 @@
 - `06-mobile-menu-390.png`
 - `07-create-step1-mobile-search-390.png`
 - `08-create-step1-mobile-map-390.png`
+- `09-planned-42-openfreemap-real.png` (fond réel OpenFreeMap Dark + attributions)
+
+## 4. Correctif C1
+
+- `web/tests/planning.cjs` : sélecteur `Nom du bar` aligné sans affaiblir les assertions existantes.
+- `.github/workflows/deploy.yml` : ajout obligatoire de `(cd web && node --test tests/map-routing.test.cjs)` dans la CI standard.
+- `web/src/components/planning/VenueSearch.tsx` : invalidation immédiate des requêtes/résultats au changement de ville/rayon/ancrage, restauration de préférence de ville en mode contrôlé et non contrôlé, minimisation GPS à 3 décimales (~110 m), disclosure explicite des transmissions externes, `disableDuplicates={false}` en mode remplacement.
+- `web/src/lib/barathon/citySearch.ts` : identifiant géographique (`id`) et contexte administratif (`county`, `region`, `country`) pour distinguer les communes homonymes.
+- `web/src/lib/barathon/routing.ts` & `RouteTimeline.tsx` : `isPartial` explicite (aucun total partiel présenté comme complet), `optimizeStopOrder` garanti non dégradant (Haversine) et préservant départ/propriétés.
+- `web/src/components/planning/PlanningMap.tsx` : stabilisation des marqueurs/popups/focus (mutation CSS en place au surlignage) et légendes distinctes (réel / estimé / indisponible).
+- `backend/app/api/routes/bars.py` & `backend/app/core/logging_filter.py` : bornes de paramètres (`q <= 120`, `lat/lon` appairés et finis, `max_travel_time_minutes <= 30`), cache `NEARBY_CACHE` thread-safe avec TTL indépendant du routage réel (les échecs de routage quand activé restent non cachés), sémaphore de concurrence + rate limit global, redaction des coordonnées dans les logs Uvicorn/applicatifs.
+- `docs/web-map-001/traefik-delta.md` : `openrouteservice` documenté comme candidat futur (non intégré, aucune inscription/facturation).

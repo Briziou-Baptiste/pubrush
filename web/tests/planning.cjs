@@ -31,7 +31,7 @@ async function planning({ WEB, context, account, request, webLogin }) {
       { name: 'Le Second', city: 'Tours', latitude: 47.4, longitude: 0.7, stop_type: 'bar' },
     ];
     await page.route('**/api/bars/search?*', route => route.fulfill({ json: venues }));
-    await page.getByLabel('Nom ou ville du bar').fill('Tours');
+    await page.getByLabel('Nom du bar').fill('Tours');
     await page.getByRole('button', { name: 'Rechercher' }).click();
     for (const venue of venues) await page.getByRole('button', { name: 'Ajouter ' + venue.name }).click();
     await page.getByRole('button', { name: 'Monter Le Second' }).click();
@@ -72,12 +72,12 @@ async function planning({ WEB, context, account, request, webLogin }) {
     assert.equal(Date.parse(updated.end_datetime) - Date.parse(detail.end_datetime), 25 * 3600000);
     if (process.env.PUBRUSH_SHOTS) await page.screenshot({path: join(process.env.PUBRUSH_SHOTS, 'pubrush-planification-390.png'), fullPage: true});
     await page.getByRole('button', { name: 'Remplacer Le Second' }).click();
-    await page.getByLabel('Nom ou ville du bar').fill('Tours');
+    await page.getByLabel('Nom du bar').fill('Tours');
     await page.getByRole('button', { name: 'Rechercher' }).click();
     await page.getByRole('button', { name: 'Choisir Le Premier' }).click();
     await page.getByText('Parcours modifié.').waitFor();
     await page.getByRole('button', { name: 'Ajouter une étape' }).click();
-    await page.getByLabel('Nom ou ville du bar').fill('Tours');
+    await page.getByLabel('Nom du bar').fill('Tours');
     await page.getByRole('button', { name: 'Rechercher' }).click();
     await page.getByRole('button', { name: 'Ajouter Le Second' }).click();
     await page.getByText('Parcours modifié.').waitFor();

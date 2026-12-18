@@ -46,7 +46,7 @@ def test_tito_full_chain_counts_and_compatible_list(http, client, user_auth_head
     query = parse_qs(http.call_args.kwargs['data_encoded'].decode())['data'][0]
     assert 'out center;' in query and 'out center 50' not in query
     assert '(around:960,43.6100825,1.4429057)' in query
-    assert len(bars.NEARBY_CACHE) == 0
+    assert len(bars.NEARBY_CACHE) == 1
     diagnostic = '\n'.join(r.message for r in caplog.records if r.message.startswith('places.'))
     for forbidden in ['43.6100825', '1.4429057', 'Tito', 'Bearer', 'testuser']:
         assert forbidden not in diagnostic

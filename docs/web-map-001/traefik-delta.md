@@ -28,5 +28,14 @@ Ajout de `Path(\`/api/bars/nearby\`)` à côté de `Path(\`/api/bars/search\`)` 
 
 ## 3. Garantie RGPD & Non-persistance GPS
 
-- **Position GPS personnelle** : demandée uniquement après consentement explicite (`Autoriser pour cette session`), conservée exclusivement en mémoire vive (`useState`), **jamais** persistée dans `localStorage`, `sessionStorage`, cookies ou base de données.
+- **Position GPS personnelle** : demandée uniquement après consentement explicite (`Autoriser pour cette session`), minimisée à **3 décimales (~110 m)** lors des transmissions vers l’API PubRush et OpenStreetMap (Photon / Overpass), conservée exclusivement en mémoire vive (`useState`), **jamais** persistée dans `localStorage`, `sessionStorage`, cookies ou base de données.
+- **Journaux** : `accessLogs: false` et `tracing: false` sur Traefik (`pubrush-web-recette.yaml`) ; `SensitiveDataFilter` redacte `lat`, `lon`, `lng`, `latitude`, `longitude` dans les query strings et champs JSON des journaux Uvicorn et applicatifs.
 - **Préférence de ville** : seule la ville choisie explicitement par l’utilisateur est mémorisée dans `localStorage` (`pubrush:preferred-city:v1`).
+
+## 4. Candidat futur pour le routage piéton : openrouteservice (hors périmètre C1)
+
+Pour une mission ultérieure visant des itinéraires piétons réels activés en production sans dépendre de l’instance de démonstration OSRM/FOSSGIS :
+
+- **Candidat** : `openrouteservice` (profil `foot-walking`).
+- **Statut dans C1** : **non intégré**, aucune inscription, aucune clé API et aucune facturation.
+- **Critères d’évaluation futurs** : quotas du palier gratuit vs auto-hébergement Docker/VPS partagé (RAM/CPU), attribution obligatoire OpenStreetMap / openrouteservice, respect du SLA, et maintien du mode secours Haversine.

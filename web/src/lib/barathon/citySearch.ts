@@ -1,5 +1,7 @@
 export type CityOption = {
+  id: string;
   name: string;
+  county?: string;
   region?: string;
   country: string;
   latitude: number;
@@ -23,22 +25,22 @@ export const DEFAULT_RADIUS_MINUTES = 10;
 
 // Instant offline/degraded fallback catalog of major French cities.
 export const POPULAR_CITIES: CityOption[] = [
-  { name: "Paris", region: "Île-de-France", country: "France", latitude: 48.8566, longitude: 2.3522 },
-  { name: "Lyon", region: "Auvergne-Rhône-Alpes", country: "France", latitude: 45.764, longitude: 4.8357 },
-  { name: "Marseille", region: "Provence-Alpes-Côte d’Azur", country: "France", latitude: 43.2965, longitude: 5.3698 },
-  { name: "Toulouse", region: "Occitanie", country: "France", latitude: 43.6047, longitude: 1.4442 },
-  { name: "Bordeaux", region: "Nouvelle-Aquitaine", country: "France", latitude: 44.8378, longitude: -0.5792 },
-  { name: "Lille", region: "Hauts-de-France", country: "France", latitude: 50.6292, longitude: 3.0573 },
-  { name: "Nantes", region: "Pays de la Loire", country: "France", latitude: 47.2184, longitude: -1.5536 },
-  { name: "Strasbourg", region: "Grand Est", country: "France", latitude: 48.5734, longitude: 7.7521 },
-  { name: "Montpellier", region: "Occitanie", country: "France", latitude: 43.6108, longitude: 3.8767 },
-  { name: "Nice", region: "Provence-Alpes-Côte d’Azur", country: "France", latitude: 43.7102, longitude: 7.262 },
-  { name: "Rennes", region: "Bretagne", country: "France", latitude: 48.1173, longitude: -1.6778 },
-  { name: "Grenoble", region: "Auvergne-Rhône-Alpes", country: "France", latitude: 45.1885, longitude: 5.7245 },
-  { name: "Angers", region: "Pays de la Loire", country: "France", latitude: 47.4784, longitude: -0.5632 },
-  { name: "Dijon", region: "Bourgogne-Franche-Comté", country: "France", latitude: 47.322, longitude: 5.0415 },
-  { name: "Reims", region: "Grand Est", country: "France", latitude: 49.2583, longitude: 4.0317 },
-  { name: "Tours", region: "Centre-Val de Loire", country: "France", latitude: 47.3941, longitude: 0.6848 },
+  { id: "fr:paris:idf", name: "Paris", region: "Île-de-France", country: "France", latitude: 48.8566, longitude: 2.3522 },
+  { id: "fr:lyon:ara", name: "Lyon", region: "Auvergne-Rhône-Alpes", country: "France", latitude: 45.764, longitude: 4.8357 },
+  { id: "fr:marseille:paca", name: "Marseille", region: "Provence-Alpes-Côte d’Azur", country: "France", latitude: 43.2965, longitude: 5.3698 },
+  { id: "fr:toulouse:occ", name: "Toulouse", region: "Occitanie", country: "France", latitude: 43.6047, longitude: 1.4442 },
+  { id: "fr:bordeaux:naq", name: "Bordeaux", region: "Nouvelle-Aquitaine", country: "France", latitude: 44.8378, longitude: -0.5792 },
+  { id: "fr:lille:hdf", name: "Lille", region: "Hauts-de-France", country: "France", latitude: 50.6292, longitude: 3.0573 },
+  { id: "fr:nantes:pdl", name: "Nantes", region: "Pays de la Loire", country: "France", latitude: 47.2184, longitude: -1.5536 },
+  { id: "fr:strasbourg:ges", name: "Strasbourg", region: "Grand Est", country: "France", latitude: 48.5734, longitude: 7.7521 },
+  { id: "fr:montpellier:occ", name: "Montpellier", region: "Occitanie", country: "France", latitude: 43.6108, longitude: 3.8767 },
+  { id: "fr:nice:paca", name: "Nice", region: "Provence-Alpes-Côte d’Azur", country: "France", latitude: 43.7102, longitude: 7.262 },
+  { id: "fr:rennes:bre", name: "Rennes", region: "Bretagne", country: "France", latitude: 48.1173, longitude: -1.6778 },
+  { id: "fr:grenoble:ara", name: "Grenoble", region: "Auvergne-Rhône-Alpes", country: "France", latitude: 45.1885, longitude: 5.7245 },
+  { id: "fr:angers:pdl", name: "Angers", region: "Pays de la Loire", country: "France", latitude: 47.4784, longitude: -0.5632 },
+  { id: "fr:dijon:bfc", name: "Dijon", region: "Bourgogne-Franche-Comté", country: "France", latitude: 47.322, longitude: 5.0415 },
+  { id: "fr:reims:ges", name: "Reims", region: "Grand Est", country: "France", latitude: 49.2583, longitude: 4.0317 },
+  { id: "fr:tours:cvl", name: "Tours", region: "Centre-Val de Loire", country: "France", latitude: 47.3941, longitude: 0.6848 },
 ];
 
 export const PREFERRED_CITY_STORAGE_KEY = "pubrush:preferred-city:v1";
@@ -49,6 +51,21 @@ function normalizeText(value: string): string {
     .normalize("NFD")
     .replace(/[\u0300-\u036f]/g, "")
     .trim();
+}
+
+export function buildCityId(city: Pick<CityOption, "name" | "county" | "region" | "country" | "latitude" | "longitude">): string {
+  return [
+    normalizeText(city.name),
+    normalizeText(city.county || ""),
+    normalizeText(city.region || ""),
+    normalizeText(city.country),
+    city.latitude.toFixed(2),
+    city.longitude.toFixed(2),
+  ].join(":");
+}
+
+export function formatCityContext(city: Pick<CityOption, "county" | "region" | "country">): string {
+  return [city.county, city.region, city.country].filter(Boolean).join(" · ");
 }
 
 export function isValidCity(value: unknown): value is CityOption {
@@ -77,7 +94,11 @@ export function readPreferredCity(): CityOption | null {
     const raw = window.localStorage.getItem(PREFERRED_CITY_STORAGE_KEY);
     if (!raw) return null;
     const parsed = JSON.parse(raw) as unknown;
-    return isValidCity(parsed) ? parsed : null;
+    if (!isValidCity(parsed)) return null;
+    return {
+      ...parsed,
+      id: typeof parsed.id === "string" && parsed.id.trim() ? parsed.id : buildCityId(parsed),
+    };
   } catch {
     return null;
   }
@@ -97,7 +118,9 @@ export function writePreferredCity(city: CityOption | null): void {
     window.localStorage.setItem(
       PREFERRED_CITY_STORAGE_KEY,
       JSON.stringify({
+        id: city.id || buildCityId(city),
         name: city.name.trim(),
+        county: city.county?.trim() || undefined,
         region: city.region?.trim() || undefined,
         country: city.country.trim(),
         latitude: city.latitude,
@@ -125,7 +148,10 @@ export function filterPopularCities(query: string, limit = 6): CityOption[] {
 type PhotonFeature = {
   geometry?: { coordinates?: [number, number] };
   properties?: {
+    osm_id?: number | string;
+    osm_type?: string;
     name?: string;
+    county?: string;
     state?: string;
     country?: string;
     city?: string;
@@ -175,7 +201,8 @@ export async function searchCities(
     const seen = new Set<string>();
 
     const push = (city: CityOption) => {
-      const key = `${normalizeText(city.name)}:${normalizeText(city.country)}`;
+      // Distinguish homonymous cities by administrative context & approximate position (never collapse distinct regions).
+      const key = `${normalizeText(city.name)}:${normalizeText(city.county || "")}:${normalizeText(city.region || "")}:${normalizeText(city.country)}`;
       if (seen.has(key)) return;
       seen.add(key);
       merged.push(city);
@@ -187,13 +214,27 @@ export async function searchCities(
       if (!coords || coords.length < 2 || !props?.name) continue;
       const [lon, lat] = coords;
       if (!Number.isFinite(lat) || !Number.isFinite(lon)) continue;
-      push({
+      const rawOsmId =
+        props.osm_id != null && props.osm_type ? `osm:${props.osm_type}:${props.osm_id}` : null;
+      const candidate: CityOption = {
+        id:
+          rawOsmId ||
+          buildCityId({
+            name: props.name,
+            county: props.county,
+            region: props.state,
+            country: props.country || "France",
+            latitude: lat,
+            longitude: lon,
+          }),
         name: props.name,
+        county: props.county,
         region: props.state,
         country: props.country || "France",
         latitude: lat,
         longitude: lon,
-      });
+      };
+      push(candidate);
     }
 
     for (const city of localMatches) {

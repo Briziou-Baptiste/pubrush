@@ -134,6 +134,8 @@ export default function PlanningMap({
   const mapRef = useRef<MapLibreMap | null>(null);
   const stopMarkersRef = useRef<MapLibreMarker[]>([]);
   const candidateMarkersRef = useRef<MapLibreMarker[]>([]);
+  const stopMarkerElsRef = useRef<Array<{ keys: string[]; el: HTMLButtonElement; badge: HTMLSpanElement }>>([]);
+  const candidateMarkerElsRef = useRef<Array<{ key: string; el: HTMLButtonElement; badge: HTMLSpanElement }>>([]);
   const selfMarkersRef = useRef<MapLibreMarker[]>([]);
   const styleLoadedRef = useRef(false);
   const viewportTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -174,6 +176,14 @@ export default function PlanningMap({
 
   const hasWalkingRoute = useMemo(
     () => segments.some((seg) => seg.status === "walking"),
+    [segments],
+  );
+  const hasEstimatedRoute = useMemo(
+    () => segments.some((seg) => seg.status === "straight_line") || (segments.length === 0 && validStops.length >= 2),
+    [segments, validStops.length],
+  );
+  const hasUnavailableRoute = useMemo(
+    () => segments.some((seg) => seg.status === "unavailable"),
     [segments],
   );
 
@@ -366,29 +376,32 @@ export default function PlanningMap({
     if (!mapReady || !maplibre || !map) return;
 
     clearMarkers(stopMarkersRef.current);
+    stopMarkerElsRef.current = [];
 
     validStops.forEach((stop, index) => {
       const key = getVenueKey(stop);
-      const isHighlighted = highlightedKey === key || highlightedKey === `stop:${stop.id}`;
-      const size = isHighlighted ? 36 : 30;
+      const stopKey = `stop:${stop.id}`;
 
       const el = document.createElement("button");
       el.type = "button";
       el.className = "pubrush-planning-stop";
       el.setAttribute("aria-label", `Étape ${index + 1} : ${stop.name}`);
-      el.style.zIndex = isHighlighted ? "12" : "6";
+      el.style.zIndex = "6";
       el.style.cursor = "pointer";
       el.style.background = "transparent";
       el.style.border = "none";
       el.style.padding = "0";
-      el.innerHTML = `<span style="width:${size}px;height:${size}px;border-radius:9999px;background:linear-gradient(135deg,#e11d48,#7c3aed);color:#ffffff;border:2.5px solid ${
-        isHighlighted ? "#fef08a" : "#f8fafc"
-      };display:flex;align-items:center;justify-content:center;font-weight:800;font-size:${
-        isHighlighted ? 14 : 12
-      }px;box-shadow:0 4px 16px rgba(0,0,0,0.55);transition:transform 120ms ease;">${index + 1}</span>`;
+      const badge = document.createElement("span");
+      badge.textContent = String(index + 1);
+      badge.style.cssText =
+        "width:30px;height:30px;border-radius:9999px;background:linear-gradient(135deg,#e11d48,#7c3aed);color:#ffffff;border:2.5px solid #f8fafc;display:flex;align-items:center;justify-content:center;font-weight:800;font-size:12px;box-shadow:0 4px 16px rgba(0,0,0,0.55);transition:transform 120ms ease,border-color 120ms ease;";
+      el.appendChild(badge);
+      stopMarkerElsRef.current.push({ keys: [key, stopKey], el, badge });
 
       el.addEventListener("mouseenter", () => onHighlightRef.current?.(key));
       el.addEventListener("mouseleave", () => onHighlightRef.current?.(null));
+      el.addEventListener("focus", () => onHighlightRef.current?.(key));
+      el.addEventListener("blur", () => onHighlightRef.current?.(null));
 
       const popupContent = document.createElement("div");
       popupContent.style.cssText =
@@ -464,42 +477,40 @@ export default function PlanningMap({
         map.fitBounds(bounds, { padding: 56, maxZoom: 15.5, duration: 300 });
       }
     }
-  }, [mapReady, validStops, highlightedKey, editable, focusCenter]);
+  }, [mapReady, validStops, editable, focusCenter]);
 
-  // Update candidate bar markers (distinct from numbered stops)
+  // Update candidate bar markers (distinct from numbered stops, never recreated on highlight)
   useEffect(() => {
     const maplibre = maplibreRef.current;
     const map = mapRef.current;
     if (!mapReady || !maplibre || !map) return;
 
     clearMarkers(candidateMarkersRef.current);
+    candidateMarkerElsRef.current = [];
 
     validCandidates.forEach((venue) => {
       const key = getVenueKey(venue);
-      const isHighlighted = highlightedKey === key;
-      const size = isHighlighted ? 28 : 22;
 
       const el = document.createElement("button");
       el.type = "button";
       el.className = "pubrush-planning-candidate";
       el.setAttribute("aria-label", `Bar trouvé : ${venue.name}`);
-      el.style.zIndex = isHighlighted ? "10" : "3";
+      el.style.zIndex = "3";
       el.style.cursor = "pointer";
       el.style.background = "transparent";
       el.style.border = "none";
       el.style.padding = "0";
-      el.innerHTML = `<span style="width:${size}px;height:${size}px;border-radius:9999px;background:${
-        isHighlighted ? "#f43f5e" : "#0f172a"
-      };color:${
-        isHighlighted ? "#ffffff" : "#fda4af"
-      };border:2px solid ${
-        isHighlighted ? "#ffffff" : "#fb7185"
-      };display:flex;align-items:center;justify-content:center;font-weight:800;font-size:${
-        isHighlighted ? 14 : 13
-      }px;box-shadow:0 3px 10px rgba(0,0,0,0.45);">+</span>`;
+      const badge = document.createElement("span");
+      badge.textContent = "+";
+      badge.style.cssText =
+        "width:22px;height:22px;border-radius:9999px;background:#0f172a;color:#fda4af;border:2px solid #fb7185;display:flex;align-items:center;justify-content:center;font-weight:800;font-size:13px;box-shadow:0 3px 10px rgba(0,0,0,0.45);transition:transform 120ms ease,background-color 120ms ease,border-color 120ms ease;";
+      el.appendChild(badge);
+      candidateMarkerElsRef.current.push({ key, el, badge });
 
       el.addEventListener("mouseenter", () => onHighlightRef.current?.(key));
       el.addEventListener("mouseleave", () => onHighlightRef.current?.(null));
+      el.addEventListener("focus", () => onHighlightRef.current?.(key));
+      el.addEventListener("blur", () => onHighlightRef.current?.(null));
 
       const popupContent = document.createElement("div");
       popupContent.style.cssText =
@@ -542,7 +553,25 @@ export default function PlanningMap({
         .addTo(map);
       candidateMarkersRef.current.push(marker);
     });
-  }, [mapReady, validCandidates, highlightedKey]);
+  }, [mapReady, validCandidates]);
+
+  // Mutate marker styles in place on highlight to preserve open popups and keyboard focus.
+  useEffect(() => {
+    for (const item of stopMarkerElsRef.current) {
+      const active = highlightedKey !== null && item.keys.includes(highlightedKey);
+      item.el.style.zIndex = active ? "12" : "6";
+      item.badge.style.transform = active ? "scale(1.18)" : "scale(1)";
+      item.badge.style.borderColor = active ? "#fef08a" : "#f8fafc";
+    }
+    for (const item of candidateMarkerElsRef.current) {
+      const active = highlightedKey !== null && item.key === highlightedKey;
+      item.el.style.zIndex = active ? "10" : "3";
+      item.badge.style.transform = active ? "scale(1.22)" : "scale(1)";
+      item.badge.style.backgroundColor = active ? "#f43f5e" : "#0f172a";
+      item.badge.style.color = active ? "#ffffff" : "#fda4af";
+      item.badge.style.borderColor = active ? "#ffffff" : "#fb7185";
+    }
+  }, [highlightedKey, validStops, validCandidates]);
 
   // Render optional opt-in local GPS position (RAM only)
   useEffect(() => {
@@ -676,15 +705,22 @@ export default function PlanningMap({
               Bar trouvé
             </span>
           )}
-          {hasWalkingRoute ? (
+          {hasWalkingRoute && (
             <span className="inline-flex items-center gap-1.5">
               <span className="inline-block h-0.5 w-3.5 bg-rose-500" />
               Itinéraire piéton
             </span>
-          ) : (
+          )}
+          {hasEstimatedRoute && (
             <span className="inline-flex items-center gap-1.5">
               <span className="inline-block h-0.5 w-3.5 border-t-2 border-dashed border-amber-400" />
               Estimation (vol d’oiseau)
+            </span>
+          )}
+          {hasUnavailableRoute && (
+            <span className="inline-flex items-center gap-1.5">
+              <span className="inline-block h-0.5 w-3.5 border-t-2 border-dotted border-slate-500" />
+              Segment indisponible
             </span>
           )}
           {localPosition && (

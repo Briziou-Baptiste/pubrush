@@ -564,6 +564,7 @@ function Planned({ id, user, onSessionLost }: MemberProps & { id: string }) {
               <VenueSearch
                 onSessionLost={onSessionLost}
                 disabled={busy}
+                disableDuplicates={targetStop === "add"}
                 selectedStops={orderedStops}
                 action={targetStop === "add" ? "Ajouter" : "Choisir"}
                 onSelect={changeStop}
