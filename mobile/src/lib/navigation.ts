@@ -11,8 +11,33 @@ export const navigationTitles: Record<string, string> = {
   'partner-event-map': "Carte de l’événement", 'barathon-stop-summary': 'Bilan du barathon',
 };
 
+import type { Href } from 'expo-router';
+
 type Params = Record<string, unknown>;
 export type NavigationRoute = { name: string; params?: object; key?: string };
+export type ExpoRouterLike = {
+  canDismiss?: () => boolean;
+  dismissAll?: () => void;
+  replace: (href: Href) => void;
+};
+
+export function routeToHref(route: NavigationRoute): Href {
+  const pathname = route.name === 'join/index' ? '/join' : `/${route.name}`;
+  if (!route.params) return pathname as Href;
+  const params = Object.fromEntries(
+    Object.entries(route.params as Params)
+      .filter(([, value]) => value !== undefined && value !== null)
+      .map(([key, value]) => [key, String(value)])
+  );
+  return (Object.keys(params).length > 0 ? { pathname, params } : pathname) as Href;
+}
+
+export function replaceRootRoute(targetRouter: ExpoRouterLike, route: NavigationRoute) {
+  if (targetRouter.canDismiss?.()) {
+    targetRouter.dismissAll?.();
+  }
+  targetRouter.replace(routeToHref(route));
+}
 
 export function summaryDestination(params: object = {}): string {
   const source = (params as Params).source;

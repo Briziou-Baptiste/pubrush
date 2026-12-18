@@ -1,5 +1,6 @@
 import * as SecureStore from 'expo-secure-store';
 import { router } from 'expo-router';
+import { replaceRootRoute } from '../../../lib/navigation';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
@@ -117,7 +118,7 @@ export default function HomeScreen() {
   async function handleLogout() {
     await clearSession();
     setMenuVisible(false);
-    router.replace('/login');
+    replaceRootRoute(router, { name: 'login' });
   }
 
   function navigateTo(path: '/planned' | '/past' | '/create-barathon' | '/profile' | '/saved-barathons' | '/events') {

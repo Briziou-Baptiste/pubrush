@@ -1,7 +1,7 @@
 import { useUnsavedNavigation } from '../../../hooks/useUnsavedNavigation';
 import { useHeaderHeight } from '@react-navigation/elements';
-import { useNavigation, Link } from 'expo-router';
-import type { NavigationProp, ParamListBase } from '@react-navigation/native';
+import { Link, router } from 'expo-router';
+import { replaceRootRoute } from '../../../lib/navigation';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import * as WebBrowser from 'expo-web-browser';
 import { useEffect, useMemo, useState } from 'react';
@@ -25,7 +25,6 @@ import { Ionicons } from '@expo/vector-icons';
 
 export default function RegisterScreen() {
   const headerHeight = useHeaderHeight();
-  const navigation = useNavigation<NavigationProp<ParamListBase>>();
   const [email, setEmail] = useState('');
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
@@ -35,9 +34,9 @@ export default function RegisterScreen() {
   useUnsavedNavigation(!authenticated && Boolean(email || username || password), !authenticated && loading);
   useEffect(() => {
     if (authenticated) {
-      navigation.reset({ index: 0, routes: [{ name: 'home' }] });
+      replaceRootRoute(router, { name: 'home' });
     }
-  }, [authenticated, navigation]);
+  }, [authenticated]);
   const [usernameIsTaken, setUsernameIsTaken] = useState<boolean | null>(null);
 
   const normalizedEmail = useMemo(() => email.trim().toLowerCase(), [email]);

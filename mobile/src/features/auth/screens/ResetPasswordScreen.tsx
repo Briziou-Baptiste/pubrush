@@ -1,8 +1,8 @@
 import { useUnsavedNavigation } from '../../../hooks/useUnsavedNavigation';
 import { useHeaderHeight } from '@react-navigation/elements';
-import type { NavigationProp, ParamListBase } from '@react-navigation/native';
 import { SafeAreaView } from 'react-native-safe-area-context';
-import { useLocalSearchParams, useNavigation } from 'expo-router';
+import { router, useLocalSearchParams } from 'expo-router';
+import { replaceRootRoute } from '../../../lib/navigation';
 import { useState } from 'react';
 import {
   Alert,
@@ -21,7 +21,6 @@ import { Ionicons } from '@expo/vector-icons';
 
 export default function ResetPasswordScreen() {
   const headerHeight = useHeaderHeight();
-  const navigation = useNavigation<NavigationProp<ParamListBase>>();
   const params = useLocalSearchParams<{ email?: string }>();
   const initialEmail = params.email ?? '';
 
@@ -76,7 +75,7 @@ export default function ResetPasswordScreen() {
         {
           text: 'Se connecter',
           onPress: () => {
-            navigation.reset({ index: 0, routes: [{ name: 'login' }] });
+            replaceRootRoute(router, { name: 'login' });
           },
         },
       ]);

@@ -1,9 +1,8 @@
-import { CommonActions } from '@react-navigation/native';
 import { getAccessToken, subscribeToAuthChanges } from '../lib/authStorage';
 import { Stack, router, useNavigationContainerRef, usePathname } from 'expo-router';
 import { BackHandler, Pressable } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
-import { fallbackRoute, navigationTitles, NavigationRoute } from '../lib/navigation';
+import { fallbackRoute, navigationTitles, NavigationRoute, routeToHref } from '../lib/navigation';
 import { useEffect, useState } from 'react';
 
 import {
@@ -18,18 +17,18 @@ const API_BASE_URL = process.env.EXPO_PUBLIC_API_URL || 'https://api.pubrush.com
 export default function RootLayout() {
   const navigationRef = useNavigationContainerRef();
   const pathname = usePathname();
+  const [token, setToken] = useState<string | null>(null);
   useEffect(() => {
     const listener = BackHandler.addEventListener('hardwareBackPress', () => {
       if (!navigationRef.isReady() || navigationRef.canGoBack()) return false;
       const route = navigationRef.getCurrentRoute() as NavigationRoute | undefined;
       if (!route || !navigationTitles[route.name]) return false;
-      navigationRef.dispatch(CommonActions.reset({ index: 0, routes: [fallbackRoute(route.name, route.params)] }));
+      const destination = route.name === 'join/index' && !token ? { name: 'login' } : fallbackRoute(route.name, route.params);
+      router.replace(routeToHref(destination));
       return true;
     });
     return () => listener.remove();
-  }, [navigationRef, pathname]);
-
-  const [token, setToken] = useState<string | null>(null);
+  }, [navigationRef, pathname, token]);
 
   const canWarmLocation = !!pathname && pathname !== '/' && pathname !== '/join' && !pathname.startsWith('/join/');
   useEffect(() => {
@@ -128,7 +127,10 @@ export default function RootLayout() {
             accessibilityLabel="Retour"
             onPress={() => {
               if (navigation.canGoBack()) navigation.goBack();
-              else navigation.reset({ index: 0, routes: [fallbackRoute(route.name, route.params)] });
+              else {
+                const destination = route.name === 'join/index' && !token ? { name: 'login' } : fallbackRoute(route.name, route.params);
+                router.replace(routeToHref(destination));
+              }
             }}
             hitSlop={isSummary ? { top: 8, bottom: 8, left: 8, right: 8 } : undefined}
             style={({ pressed }) => (
