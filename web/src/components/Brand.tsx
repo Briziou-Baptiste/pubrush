@@ -2,10 +2,10 @@ import Image from "next/image";
 import Link from "next/link";
 import type { ReactNode } from "react";
 
-export function Brand({ compact = false }: { compact?: boolean }) {
+export function Brand({ compact = false, href = "/" }: { compact?: boolean; href?: string }) {
   const size = compact ? 28 : 38;
   return (
-    <Link href="/" className="inline-flex min-h-11 shrink-0 items-center gap-2.5">
+    <Link href={href} className="inline-flex min-h-11 shrink-0 items-center gap-2.5">
       <Image src="/logo_artistic.png" alt="" width={size} height={size} className="rounded-xl object-contain" />
       <span className={`font-black tracking-tight text-white ${compact ? "text-lg" : "text-2xl"}`}>
         Pub<span className="text-rose-500">Rush</span>
@@ -14,11 +14,11 @@ export function Brand({ compact = false }: { compact?: boolean }) {
   );
 }
 
-export function Header({ children, menu }: { children: ReactNode; menu?: ReactNode }) {
+export function Header({ children, menu, brandHref = "/" }: { children: ReactNode; menu?: ReactNode; brandHref?: string }) {
   return (
     <header className="pr-header">
       <div className="pr-bar">
-        <Brand />
+        <Brand href={brandHref} />
         {children}
       </div>
       {menu}

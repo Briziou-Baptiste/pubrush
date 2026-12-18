@@ -188,6 +188,15 @@ test('webSocket.service stops reconnecting on close code 1008 and forwards close
   });
 
   assert.equal(sockets.length, 1);
+  const errors = [];
+  const origConsoleError = console.error;
+  console.error = (...args) => errors.push(args);
+  try {
+    sockets[0].onerror(new Error('transport interrupted'));
+  } finally {
+    console.error = origConsoleError;
+  }
+  assert.equal(errors.length, 0, 'socket.onerror must not call console.error (prevents Expo Go LogBox noise and URL leaks)');
   sockets[0].onclose({ code: 1008 });
   assert.deepEqual(closes, [1008]);
   assert.equal(scheduled.length, 0, 'Must NOT schedule reconnect after 1008 revocation');
@@ -474,6 +483,7 @@ test('ActiveBarathonScreen handles timer expiration (00:00) without closing and 
       router: { replace: (val) => navigations.push(val) },
     },
     '../../../lib/navigation.styles': { navigationControlStyles: {} },
+    '../../../lib/navigation': { replaceRootRoute: (r, route) => r.replace(`/${route.name}`) },
     '../../create_barathon/components/RoutingAttribution': nil,
     '../../create_barathon/services/mapLayout.service': { getMapControlsLayout: () => ({}) },
     '../services/activeBarathon.service': {

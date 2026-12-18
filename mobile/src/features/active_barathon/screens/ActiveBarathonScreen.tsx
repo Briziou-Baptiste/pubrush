@@ -33,6 +33,7 @@ import { PhotoMysterySnapshot } from '../types/photoMystery.types';
 import { fetchPhotoMysteryState } from '../services/photoMysteryService';
 import { reconcilePhotoMysteryState } from '../utils/photoMysteryState';
 import { fetchMyRoleInBarathon, fetchBarathon, fetchBarathonRoles, AssignedBarathonRole, API_BASE_URL } from '../../../lib/api';
+import { replaceRootRoute } from '../../../lib/navigation';
 import { getAccessToken, getCurrentUserId } from '../../../lib/authStorage';
 import { connectBarathonSocket, disconnectBarathonSocket, sendBarathonLocation, subscribeUserSocket, WSMessage } from '../services/webSocket.service';
 import {
@@ -50,7 +51,9 @@ export default function ActiveBarathonScreen() {
     const state = navigation.getState();
     if (!state || state.index === 0) return;
     const current = state.routes[state.index];
-    if (current.name === 'active-barathon') navigation.reset({ index: 0, routes: [{ key: current.key, name: current.name, params: current.params }] });
+    if (current.name === 'active-barathon') {
+      replaceRootRoute(router, { name: 'active-barathon', params: current.params });
+    }
   }, [navigation]);
   const insets = useSafeAreaInsets();
   const { height: screenHeight } = useWindowDimensions();

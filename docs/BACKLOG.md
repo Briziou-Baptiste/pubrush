@@ -25,7 +25,10 @@
 
 ## 3. Vagues Suivantes (Post-sécurisation)
 1. **Vague 1 — Soirée & Accessibilité :** Mode Soirée/Nuit OLED, WCAG AA et navigation piétonne multi-apps (`UX-NIGHT-NAV-001` / `IMP-03` + `IMP-04a`, sans `PMTiles`).
-2. **Vague 2 — Parité Web & Boucle Virale :** Organisateur Web (`IMP-11`), PWA installable (`IMP-10`), Rattrapage Express & statuts (`IMP-06`), Dépenses Web 2.0 (`IMP-05`), Photo Mystère Web (`IMP-13`), Pings/Micro-votes WS (`IMP-08`), Souvenirs 9:16 J+1 (`IMP-12`) et Retour en sécurité (`IMP-07`).
+2. **Vague 2 — Parité Web & Boucle Virale :**
+   - **`WEB-UX-001`** *(consigné, non implémenté)* : modernisation des composants, tableau de bord compact, historique synthétique, calendriers, sélecteurs horaires, menus, formulaires, navigation et ergonomie responsive.
+   - **`WEB-MAP-001`** *(consigné, non implémenté)* : parité avec la recherche géographique mobile, bars à proximité, carte interactive pendant la création, réorganisation du parcours et estimation des trajets (en réutilisant les composants et API existants).
+   - Organisateur Web (`IMP-11`), PWA installable (`IMP-10`), Rattrapage Express & statuts (`IMP-06`), Dépenses Web 2.0 (`IMP-05`), Photo Mystère Web (`IMP-13`), Pings/Micro-votes WS (`IMP-08`), Souvenirs 9:16 J+1 (`IMP-12`) et Retour en sécurité (`IMP-07`).
 3. **Qualité continue :** nettoyage ESLint (`react-hooks/set-state-in-effect` mobile ; `&apos;` / `any` admin web).
 
 ## 4. Backlog Long Terme

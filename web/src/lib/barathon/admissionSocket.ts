@@ -20,7 +20,22 @@ export function listenForAdmissions(options: {
     clearTimeout(deadline);
     const previous = socket;
     socket = null;
-    previous?.close();
+    if (!previous) return;
+    previous.onmessage = null;
+    previous.onclose = null;
+    previous.onerror = () => {};
+    if (previous.readyState === WebSocket.CONNECTING) {
+      // Defer close until handshake opens so browsers do not emit a spurious
+      // "WebSocket is closed before the connection is established" console error.
+      previous.onopen = () => {
+        try { previous.close(1000); } catch { /* Already closed. */ }
+      };
+      return;
+    }
+    previous.onopen = null;
+    if (previous.readyState === WebSocket.OPEN) {
+      try { previous.close(1000); } catch { /* Already closed. */ }
+    }
   }
 
   function schedule(retryAfter?: number) {
@@ -64,6 +79,9 @@ export function listenForAdmissions(options: {
           if (message?.type === "PONG") clearTimeout(deadline);
           else options.onSignal(message);
         } catch { /* Ignore an invalid frame. */ }
+      };
+      current.onerror = () => {
+        // Browsers always emit `onclose` after `onerror`; never log raw error events.
       };
       current.onclose = ({ code }) => {
         if (socket !== current) return;

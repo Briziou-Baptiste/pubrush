@@ -2,7 +2,7 @@ import { getAccessToken, subscribeToAuthChanges } from '../lib/authStorage';
 import { Stack, router, useNavigationContainerRef, usePathname } from 'expo-router';
 import { BackHandler, Pressable } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
-import { fallbackRoute, navigationTitles, NavigationRoute, routeToHref } from '../lib/navigation';
+import { canGoBackToSummaryTarget, fallbackRoute, navigationTitles, NavigationRoute, replaceRootRoute, routeToHref } from '../lib/navigation';
 import { useEffect, useState } from 'react';
 
 import {
@@ -20,9 +20,16 @@ export default function RootLayout() {
   const [token, setToken] = useState<string | null>(null);
   useEffect(() => {
     const listener = BackHandler.addEventListener('hardwareBackPress', () => {
-      if (!navigationRef.isReady() || navigationRef.canGoBack()) return false;
+      if (!navigationRef.isReady()) return false;
       const route = navigationRef.getCurrentRoute() as NavigationRoute | undefined;
       if (!route || !navigationTitles[route.name]) return false;
+      const stateRoutes = navigationRef.getState?.()?.routes as NavigationRoute[] | undefined;
+      if (route.name === 'barathon-stop-summary') {
+        if (navigationRef.canGoBack() && (!stateRoutes || canGoBackToSummaryTarget(stateRoutes, route))) return false;
+        replaceRootRoute(router, fallbackRoute(route.name, route.params));
+        return true;
+      }
+      if (navigationRef.canGoBack()) return false;
       const destination = route.name === 'join/index' && !token ? { name: 'login' } : fallbackRoute(route.name, route.params);
       router.replace(routeToHref(destination));
       return true;
@@ -75,16 +82,16 @@ export default function RootLayout() {
       token,
       onMessage: (message: WSMessage) => {
           if (message.type === 'BARATHON_STARTED' && message.barathon_id) {
-            router.replace({
-              pathname: '/active-barathon',
+            replaceRootRoute(router, {
+              name: 'active-barathon',
               params: { barathonId: String(message.barathon_id) },
             });
             return;
           }
 
         if (message.type === 'BARATHON_STOPPED' || message.type === 'BARATHON_FINISHED') {
-          router.replace({
-            pathname: '/barathon-stop-summary',
+          replaceRootRoute(router, {
+            name: 'barathon-stop-summary',
             params: {
               barathonId: String(message.barathon_id),
               source: 'active',
@@ -126,6 +133,15 @@ export default function RootLayout() {
             accessibilityRole="button"
             accessibilityLabel="Retour"
             onPress={() => {
+              if (isSummary) {
+                const stateRoutes = navigation.getState?.()?.routes as NavigationRoute[] | undefined;
+                if (navigation.canGoBack() && (!stateRoutes || canGoBackToSummaryTarget(stateRoutes, route as NavigationRoute))) {
+                  navigation.goBack();
+                } else {
+                  replaceRootRoute(router, fallbackRoute(route.name, route.params));
+                }
+                return;
+              }
               if (navigation.canGoBack()) navigation.goBack();
               else {
                 const destination = route.name === 'join/index' && !token ? { name: 'login' } : fallbackRoute(route.name, route.params);

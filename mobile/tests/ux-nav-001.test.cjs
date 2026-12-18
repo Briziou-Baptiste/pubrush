@@ -83,6 +83,10 @@ function stack(routes, sdk58 = false) {
     const router = {
       canDismiss: () => state.routes.length > 1,
       dismissAll: () => dispatch(StackActions.popToTop()),
+      push: href => {
+        const target = toRoute(href);
+        dispatch(StackActions.push(target.name, target.params));
+      },
       replace: href => {
         const target = toRoute(href);
         dispatch(StackActions.replace(target.name, target.params));
@@ -196,21 +200,27 @@ test('direct recap → map → configuration restores bars, schedule and entered
   assert.equal(policy.draftParentUpdate([{ name: 'create-barathon-map', key: 'direct' }], 'direct', '[]'), null);
 });
 
-test('summary after active session, history or deep link returns to its list and never setup/active', () => {
+test('summary after active session, history or deep link returns to its list and never setup/active without RESET', () => {
   for (const source of ['active', 'past', undefined]) {
     const nav = stack([{ name: 'home' }, { name: 'start-barathon-roles' },
-      { name: 'barathon-stop-summary', params: { source, barathonId: '42' } }]);
-    const current = nav.getCurrentRoute();
-    const routes = policy.summaryHistory(nav.getState().routes, current);
-    nav.reset({ index: routes.length - 1, routes });
-    assert.equal(nav.getCurrentRoute().key, current.key);
-    const normal = nav.getState().routes;
-    assert.equal(policy.summaryHistory(normal, nav.getCurrentRoute()), normal);
+      { name: 'barathon-stop-summary', params: { source, barathonId: '42' } }], true);
     const ui = layout(nav);
     ui.options().headerLeft().props.onPress();
     assert.equal(nav.getCurrentRoute().name, policy.summaryDestination({ source }));
     assert.equal(nav.getState().routes.some(r => ['start-barathon-roles','active-barathon'].includes(r.name)), false);
+    assert.equal(nav.actions.some(a => a.type === 'RESET'), false);
+    ui.cleanup();
   }
+  // Normal navigation from past preserves native goBack to past
+  const fromPast = stack([{ name: 'home' }, { name: 'past' },
+    { name: 'barathon-stop-summary', params: { source: 'past', barathonId: '42' } }], true);
+  const uiPast = layout(fromPast);
+  assert.equal(uiPast.androidBack(), false);
+  uiPast.options().headerLeft().props.onPress();
+  assert.equal(fromPast.getCurrentRoute().name, 'past');
+  assert.deepEqual(fromPast.getState().routes.map(r => r.name), ['home', 'past']);
+  assert.equal(fromPast.actions.some(a => a.type === 'RESET'), false);
+  uiPast.cleanup();
 });
 
 test('normal history keeps Android/native gesture handling; home/login/active have no artificial return', () => {
@@ -403,4 +413,54 @@ test('index restores a persisted user session and sends an anonymous launch to l
     await Promise.resolve();
     assert.deepEqual(paths, [token ? '/home' : '/login']);
   }
+});
+
+test('STABILITY-001: navigateAfterCreation clears creation wizard stack on SDK 58 without RESET', () => {
+  const fromHome = stack([
+    { name: 'home' },
+    { name: 'create-barathon' },
+    { name: 'create-barathon-map' },
+    { name: 'create-barathon-recap' },
+  ], true);
+  policy.navigateAfterCreation(fromHome.router, fromHome.getState().routes[0].name);
+  assert.deepEqual(fromHome.getState().routes.map(r => r.name), ['home', 'planned']);
+  assert.equal(fromHome.actions.some(a => a.type === 'RESET'), false);
+
+  const cold = stack([{ name: 'create-barathon-recap' }], true);
+  policy.navigateAfterCreation(cold.router, cold.getState().routes[0].name);
+  assert.deepEqual(cold.getState().routes.map(r => r.name), ['planned']);
+  assert.equal(cold.actions.some(a => a.type === 'RESET'), false);
+});
+
+test('STABILITY-001: replaceRootRoute strips active-barathon stack on SDK 58 without RESET', () => {
+  const nav = stack([
+    { name: 'home' },
+    { name: 'planned' },
+    { name: 'start-barathon-roles' },
+    { name: 'active-barathon', params: { barathonId: '33' } },
+  ], true);
+  const current = nav.getCurrentRoute();
+  policy.replaceRootRoute(nav.router, { name: 'active-barathon', params: current.params });
+  assert.deepEqual(nav.getState().routes.map(r => r.name), ['active-barathon']);
+  assert.equal(nav.getCurrentRoute().params.barathonId, '33');
+  assert.equal(nav.canGoBack(), false);
+  assert.equal(nav.actions.some(a => a.type === 'RESET'), false);
+});
+
+test('STABILITY-001: mobile/src contains zero residual navigation.reset or CommonActions.reset calls', () => {
+  const offenders = [];
+  function walk(dir) {
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) walk(full);
+      else if (/\.(ts|tsx|js|jsx)$/.test(entry.name)) {
+        const content = fs.readFileSync(full, 'utf8');
+        if (/\b(?:navigation|CommonActions)\.reset\s*\(/.test(content)) {
+          offenders.push(path.relative(src, full));
+        }
+      }
+    }
+  }
+  walk(src);
+  assert.deepEqual(offenders, []);
 });
