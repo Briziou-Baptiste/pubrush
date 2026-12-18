@@ -48,7 +48,7 @@ export default function AdminLayout({
           expiry = setTimeout(verify, session.recheckInMs);
         } else {
           setVerifiedPath(null);
-          router.replace(user ? "/profile" : "/admin/login");
+          router.replace(user && !user.is_guest ? "/app" : "/admin/login");
         }
       }).catch(() => {
         if (request !== controller) return;
@@ -153,9 +153,9 @@ export default function AdminLayout({
 
         {/* Bottom Actions */}
         <div className={styles.bottomActions}>
-          <Link href="/" className={styles.bottomLink}>
+          <Link href="/app" className={styles.bottomLink}>
             <ArrowLeft className="w-4.5 h-4.5" />
-            Retour au site
+            Mon espace
           </Link>
           <button 
             onClick={handleLogout}
@@ -247,9 +247,9 @@ export default function AdminLayout({
 
             {/* Mobile Bottom Actions */}
             <div className={styles.bottomActions}>
-              <Link href="/" onClick={() => setSidebarOpen(false)} className={styles.bottomLink}>
+              <Link href="/app" onClick={() => setSidebarOpen(false)} className={styles.bottomLink}>
                 <ArrowLeft className="w-4.5 h-4.5" />
-                Retour au site
+                Mon espace
               </Link>
               <button 
                 onClick={() => {

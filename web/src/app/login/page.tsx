@@ -2,12 +2,11 @@
 
 import React, { useState, useEffect } from "react";
 import { useRouter } from "next/navigation";
-import Link from "next/link";
-import Image from "next/image";
-import { Mail, Lock, ShieldAlert, ArrowLeft, User, Sparkles, Eye, EyeOff } from "lucide-react";
+import Footer from "@/components/Footer";
+import { PublicForm } from "@/components/Brand";
+import { Mail, Lock, ShieldAlert, User, Sparkles, Eye, EyeOff } from "lucide-react";
 import { api } from "../admin/api";
 import styles from "./login.module.css";
-import Footer from "../../components/Footer";
 
 export default function LoginRegister() {
   const router = useRouter();
@@ -31,7 +30,7 @@ export default function LoginRegister() {
   useEffect(() => {
     let active = true;
     api.getMe().then(user => {
-      if (active && !user.is_guest) router.replace(user.is_admin ? "/admin" : "/profile");
+      if (active && !user.is_guest) router.replace("/app");
     }).catch(() => { /* Guests and signed-out users can use the form. */ });
     return () => { active = false; };
   }, [router]);
@@ -42,15 +41,11 @@ export default function LoginRegister() {
     setError(null);
 
     try {
-      const { user } = await api.login(loginEmail, loginPassword);
-      if (user.is_admin) {
-        router.push("/admin");
-      } else {
-        router.push("/profile");
-      }
-    } catch (err: any) {
+      await api.login(loginEmail, loginPassword);
+      router.replace("/app");
+    } catch (err) {
       setLoading(false);
-      setError(err.message || "Erreur de connexion. Veuillez vérifier vos identifiants.");
+      setError(err instanceof Error ? err.message : "Erreur de connexion. Veuillez vérifier vos identifiants.");
     }
   };
 
@@ -66,40 +61,17 @@ export default function LoginRegister() {
       // 2. Auto-login after registration
       await api.login(regEmail, regPassword);
       
-      // 3. Route to profile
-      router.push("/profile");
-    } catch (err: any) {
+      router.replace("/app");
+    } catch (err) {
       setLoading(false);
-      setError(err.message || "Erreur lors de l'inscription. L'email ou le nom d'utilisateur est peut-être déjà pris.");
+      setError(err instanceof Error ? err.message : "Erreur lors de l'inscription. L'email ou le nom d'utilisateur est peut-être déjà pris.");
     }
   };
 
   return (
-    <div className={styles.pageContainer}>
-      {/* Background neon glows */}
-      <div className={styles.glowTop} />
-      <div className={styles.glowBottom} />
-
-      {/* Back button */}
-      <div className={styles.backButton}>
-        <Link href="/" className={styles.backLink}>
-          <ArrowLeft className="w-4 h-4" />
-          Retour au site
-        </Link>
-      </div>
-
-      <div className={styles.contentContainer}>
-        <div className={styles.wrapper}>
-        {/* Logo and title */}
-        <div className={styles.header}>
-          <Image src="/logo_artistic.png" alt="PubRush Logo" width={56} height={56} className={styles.logo} />
-          <h1 className={styles.title}>Espace PubRush</h1>
-          <p className={styles.subtitle}>Rejoignez l'aventure barathon</p>
-        </div>
-
-        {/* Form Card wrapper */}
-        <div className={styles.card}>
-          
+    <PublicForm login footer={<Footer />}>
+      <p className="pr-kicker">Espace personnel</p>
+      <h1 className="pr-title mt-2 mb-6">{activeTab === "login" ? "Connexion" : "Inscription"}</h1>
           {/* Tabs header */}
           <div className={styles.tabs}>
             <button
@@ -107,6 +79,8 @@ export default function LoginRegister() {
                 setActiveTab("login");
                 setError(null);
               }}
+              aria-pressed={activeTab === "login"}
+              disabled={loading}
               className={`${styles.tabBtn} ${
                 activeTab === "login" 
                   ? styles.tabBtnActive 
@@ -120,6 +94,8 @@ export default function LoginRegister() {
                 setActiveTab("register");
                 setError(null);
               }}
+              aria-pressed={activeTab === "register"}
+              disabled={loading}
               className={`${styles.tabBtn} ${
                 activeTab === "register" 
                   ? styles.tabBtnActive 
@@ -131,7 +107,7 @@ export default function LoginRegister() {
           </div>
 
           {error && (
-            <div className={styles.errorCard}>
+            <div role="alert" className={styles.errorCard}>
               <ShieldAlert className="w-4 h-4 shrink-0 mt-0.5" />
               <span>{error}</span>
             </div>
@@ -153,7 +129,7 @@ export default function LoginRegister() {
                   value={loginEmail}
                   onChange={(e) => setLoginEmail(e.target.value)}
                   placeholder="nom@email.com"
-                  className={styles.input}
+                  className="pr-field"
                 />
               </div>
 
@@ -169,7 +145,7 @@ export default function LoginRegister() {
                     value={loginPassword}
                     onChange={(e) => setLoginPassword(e.target.value)}
                     placeholder="••••••••••••"
-                    className={`${styles.input} ${styles.passwordInput}`}
+                    className="pr-field pr-12"
                   />
                   <button
                     type="button"
@@ -185,7 +161,7 @@ export default function LoginRegister() {
               <button
                 type="submit"
                 disabled={loading}
-                className={styles.submitBtn}
+                className="pr-button pr-primary w-full"
               >
                 {loading ? (
                   <span className={styles.spinner} />
@@ -204,7 +180,7 @@ export default function LoginRegister() {
             <form onSubmit={handleRegister} className={styles.form}>
               <div>
                 <label htmlFor="regUsername" className={styles.label}>
-                  <User className="w-3.5 h-3.5" /> Nom d'utilisateur
+                  <User className="w-3.5 h-3.5" /> Nom d’utilisateur
                 </label>
                 <input
                   type="text"
@@ -214,7 +190,7 @@ export default function LoginRegister() {
                   value={regUsername}
                   onChange={(e) => setRegUsername(e.target.value)}
                   placeholder="ex: barathon_fan"
-                  className={styles.input}
+                  className="pr-field"
                 />
               </div>
 
@@ -229,7 +205,7 @@ export default function LoginRegister() {
                   value={regEmail}
                   onChange={(e) => setRegEmail(e.target.value)}
                   placeholder="ex: moncompte@email.com"
-                  className={styles.input}
+                  className="pr-field"
                 />
               </div>
 
@@ -246,7 +222,7 @@ export default function LoginRegister() {
                     value={regPassword}
                     onChange={(e) => setRegPassword(e.target.value)}
                     placeholder="••••••••••••"
-                    className={`${styles.input} ${styles.passwordInput}`}
+                    className="pr-field pr-12"
                   />
                   <button
                     type="button"
@@ -262,7 +238,7 @@ export default function LoginRegister() {
               <button
                 type="submit"
                 disabled={loading}
-                className={styles.submitBtn}
+                className="pr-button pr-primary w-full"
               >
                 {loading ? (
                   <span className={styles.spinner} />
@@ -275,11 +251,6 @@ export default function LoginRegister() {
               </button>
             </form>
           )}
-
-        </div>
-      </div>
-      </div>
-      <Footer />
-    </div>
+    </PublicForm>
   );
 }

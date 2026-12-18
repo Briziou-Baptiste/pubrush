@@ -1,7 +1,7 @@
 "use client";
 
 import React, { useState } from "react";
-import Image from "next/image";
+import { Header } from "@/components/Brand";
 import Link from "next/link";
 import { 
   Beer, 
@@ -17,8 +17,6 @@ import {
   Calendar,
   Menu,
   X,
-  Search,
-  UtensilsCrossed,
   ArrowDown,
   KeyRound
 } from "lucide-react";
@@ -58,48 +56,7 @@ export default function Home() {
       <div className={styles.glowBottom} />
 
       {/* Navigation */}
-      <nav className={styles.navbar}>
-        <div className={styles.navContainer}>
-          <Link href="/" className={styles.brandLink}>
-            <Image 
-              src="/logo_artistic.png" 
-              alt="PubRush Logo" 
-              width={38} 
-              height={38} 
-              className="rounded-xl object-contain"
-            />
-            <span className={styles.brandText}>
-              Pub<span className={styles.brandHighlight}>Rush</span>
-            </span>
-          </Link>
-
-          {/* Desktop Links */}
-          <div className={styles.desktopLinks}>
-            <a href="#features" className={styles.navLink}>Fonctionnalités</a>
-            <a href="#events" className={styles.navLink}>Événements</a>
-            <a href="#contact" className={styles.navLink}>Contact</a>
-            <Link href="/join" className={styles.navBtnJoin}>
-              Rejoindre un barathon
-            </Link>
-            <Link href="/login" className={styles.navBtnLogin}>
-              Connexion
-            </Link>
-            <a href="#download" className={styles.navBtnDownload}>
-              Télécharger l'app
-            </a>
-          </div>
-
-          {/* Burger Menu Button */}
-          <button 
-            onClick={() => setMobileMenuOpen(!mobileMenuOpen)}
-            className={styles.burgerBtn}
-          >
-            {mobileMenuOpen ? <X className="w-6 h-6" /> : <Menu className="w-6 h-6" />}
-          </button>
-        </div>
-
-        {/* Mobile Navigation Dropdown */}
-        {mobileMenuOpen && (
+      <Header menu={mobileMenuOpen && (
           <div className={styles.mobileDropdown}>
             <a 
               href="#features" 
@@ -141,11 +98,34 @@ export default function Home() {
               onClick={() => setMobileMenuOpen(false)}
               className={styles.mobileNavBtnDownload}
             >
-              Télécharger l'app
+              Télécharger l’app
             </a>
           </div>
-        )}
-      </nav>
+        )}>
+          {/* Desktop Links */}
+          <div className={styles.desktopLinks}>
+            <a href="#features" className={styles.navLink}>Fonctionnalités</a>
+            <a href="#events" className={styles.navLink}>Événements</a>
+            <a href="#contact" className={styles.navLink}>Contact</a>
+            <Link href="/join" className="pr-button pr-invite">
+              Rejoindre un barathon
+            </Link>
+            <Link href="/login" className="pr-button">
+              Connexion
+            </Link>
+            <a href="#download" className="pr-button pr-primary">
+              Télécharger l’app
+            </a>
+          </div>
+
+          {/* Burger Menu Button */}
+          <button
+            onClick={() => setMobileMenuOpen(!mobileMenuOpen)}
+            aria-expanded={mobileMenuOpen} aria-label="Menu" className={styles.burgerBtn}
+          >
+            {mobileMenuOpen ? <X className="w-6 h-6" /> : <Menu className="w-6 h-6" />}
+          </button>
+      </Header>
 
       {/* Hero Section */}
       <section id="hero" className={styles.heroSection}>
@@ -394,7 +374,7 @@ export default function Home() {
               Tout ce dont vous avez besoin pour une soirée mémorable
             </p>
             <p className={styles.sectionDesc}>
-              Plus besoin d'improviser ou de courir après les comptes de chacun. PubRush regroupe toutes les fonctionnalités clés.
+              Plus besoin d’improviser ou de courir après les comptes de chacun. PubRush regroupe toutes les fonctionnalités clés.
             </p>
           </div>
 
@@ -406,7 +386,7 @@ export default function Home() {
               </div>
               <h3 className={styles.featureTitle}>Barathon sur-mesure</h3>
               <p className={styles.featureDesc}>
-                Configurez votre parcours, l'heure de départ, le temps par bar et attribuez des rôles originaux à vos amis.
+                Configurez votre parcours, l’heure de départ, le temps par bar et attribuez des rôles originaux à vos amis.
               </p>
             </div>
 
@@ -460,7 +440,7 @@ export default function Home() {
               Rejoignez des événements officiels
             </h2>
             <p className={styles.eventsDesc}>
-              Explorez le nouvel onglet **Événements** directement dans l'application mobile. Suivez des barathons thématiques organisés dans votre ville, découvrez des partenariats locaux, et cumulez des points ou débloquez des promotions exclusives. 
+              Explorez le nouvel onglet <strong>Événements</strong> directement dans l’application mobile. Suivez des barathons thématiques organisés dans votre ville, découvrez des partenariats locaux, et cumulez des points ou débloquez des promotions exclusives.
             </p>
             
             <ul className={styles.eventsList}>
@@ -515,7 +495,7 @@ export default function Home() {
               
               <div className={styles.promoAlert}>
                 <Sparkles className="w-4 h-4 text-rose-400 shrink-0" />
-                <span className={styles.promoAlertText}>Installez l'application pour scanner les codes et rejoindre un barathon actif.</span>
+                <span className={styles.promoAlertText}>Installez l’application pour scanner les codes et rejoindre un barathon actif.</span>
               </div>
             </div>
           </div>
@@ -534,7 +514,7 @@ export default function Home() {
                 Une question ? Contactez-nous
               </p>
               <p className={styles.eventsDesc}>
-                Vous rencontrez un problème sur l'application mobile, vous êtes gérant d'établissement et souhaitez devenir partenaire, ou vous voulez simplement nous faire un retour ? Remplissez ce formulaire et notre équipe vous répondra sous 24h.
+                Vous rencontrez un problème sur l’application mobile, vous êtes gérant d’établissement et souhaitez devenir partenaire, ou vous voulez simplement nous faire un retour ? Remplissez ce formulaire et notre équipe vous répondra sous 24h.
               </p>
               
               <div className={styles.contactInfoList}>
@@ -578,7 +558,7 @@ export default function Home() {
                   </div>
                   <h3 className={styles.successTitle}>Message envoyé !</h3>
                   <p className={styles.successDesc}>
-                    Merci pour votre message. Notre équipe d'animation et de support reviendra vers vous au plus vite.
+                    Merci pour votre message. Notre équipe d’animation et de support reviendra vers vous au plus vite.
                   </p>
                   <button 
                     onClick={() => setFormSubmitted(false)}
@@ -601,7 +581,7 @@ export default function Home() {
                       value={formData.name}
                       onChange={handleInputChange}
                       placeholder="Jean Dupont"
-                      className={styles.formInput}
+                      className="pr-field"
                     />
                   </div>
 
@@ -617,7 +597,7 @@ export default function Home() {
                       value={formData.email}
                       onChange={handleInputChange}
                       placeholder="jean.dupont@email.com"
-                      className={styles.formInput}
+                      className="pr-field"
                     />
                   </div>
 
@@ -633,7 +613,7 @@ export default function Home() {
                       value={formData.subject}
                       onChange={handleInputChange}
                       placeholder="Demande de partenariat / Support technique"
-                      className={styles.formInput}
+                      className="pr-field"
                     />
                   </div>
 
@@ -649,14 +629,14 @@ export default function Home() {
                       value={formData.message}
                       onChange={handleInputChange}
                       placeholder="Décrivez votre demande en quelques lignes..."
-                      className={styles.formTextarea}
+                      className="pr-field resize-none"
                     />
                   </div>
 
                   <button 
                     type="submit" 
                     disabled={loading}
-                    className={styles.formSubmit}
+                    className="pr-button pr-primary w-full"
                   >
                     {loading ? (
                       <span className={styles.spinner} />

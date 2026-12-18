@@ -19,7 +19,7 @@ export async function proxy(request: NextRequest) {
     if (response.ok) {
       const session = await response.json() as WebSession;
       if (session.user.is_admin && !session.user.is_guest) return NextResponse.next();
-      return redirect("/profile");
+      return redirect(session.user.is_guest ? "/admin/login" : "/app");
     }
   } catch { /* Treat an unavailable identity check as a temporary error. */ }
   return new NextResponse("Vérification de la session indisponible.", {

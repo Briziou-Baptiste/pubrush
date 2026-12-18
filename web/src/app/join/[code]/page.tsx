@@ -1,6 +1,9 @@
 "use client";
 
-import { useCallback, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
+import Link from "next/link";
+import { PublicForm } from "@/components/Brand";
+import { readWebSession } from "@/lib/webSession";
 import { useParams } from "next/navigation";
 import { normalizeJoinCode } from "@/lib/barathon/types";
 import GuestBarathon from "@/components/barathon/GuestBarathon";
@@ -13,13 +16,58 @@ export default function JoinBarathonPage() {
 }
 
 function JoinEntry({ code }: { code: string }) {
+  // An approved admission can immediately replace the browser's member cookie.
+  const [entry, setEntry] = useState<"checking" | "member" | "guest" | "error">("checking");
+  const [allowMemberReplace, setAllowMemberReplace] = useState(false);
   const [confirmed, setConfirmed] = useState<ConfirmedGuest | null>(null);
+  useEffect(() => {
+    let current = true;
+    const controller = new AbortController();
+    readWebSession(controller).then(session => {
+      if (current) setEntry(session && !session.user.is_guest ? "member" : "guest");
+    }).catch(() => { if (current) setEntry("error"); });
+    return () => { current = false; controller.abort(); };
+  }, []);
+
+  useEffect(() => {
+    if (entry !== "guest" || allowMemberReplace || confirmed) return;
+    let active: AbortController | undefined;
+    function check() {
+      active?.abort();
+      const controller = new AbortController();
+      active = controller;
+      void readWebSession(controller).then(session => {
+        if (active === controller && session && !session.user.is_guest) setEntry("member");
+      }).catch(() => { /* Re-checked before creating or replacing the session. */ });
+    }
+    window.addEventListener("focus", check);
+    return () => {
+      active?.abort();
+      window.removeEventListener("focus", check);
+    };
+  }, [entry, allowMemberReplace, confirmed]);
+
+  const onMemberSession = useCallback(() => setEntry("member"), []);
   const onReset = useCallback(async () => {
     const controller = new AbortController();
     try { await guestAdmission(code, "forget", controller); } catch { /* Reconciled on entry. */ }
+    setAllowMemberReplace(false);
     setConfirmed(null);
   }, [code]);
+  if (entry === "checking") return <PublicForm><p role="status">Vérification de la session…</p></PublicForm>;
+  if (entry === "error") return <PublicForm>
+    <p role="alert">Impossible de vérifier ta session.</p>
+    <button className="pr-button mt-4" onClick={() => window.location.reload()}>Réessayer</button>
+  </PublicForm>;
+  if (entry === "member") return <PublicForm>
+    <h1 className="text-2xl font-bold">Rejoindre en invité ?</h1>
+    <p className="my-5 text-slate-300">Une fois admis, tu quitteras ta session membre dans ce navigateur. Cette participation ne sera pas liée à ton compte.</p>
+    <div className="grid gap-3">
+      <Link href="/app" className="pr-button pr-primary">Retour à mon espace</Link>
+      <button className="pr-button pr-invite" onClick={() => { setAllowMemberReplace(true); setEntry("guest"); }}>Continuer en invité</button>
+    </div>
+  </PublicForm>;
   return confirmed
     ? <GuestBarathon code={code} initial={confirmed} onReset={onReset} />
-    : <GuestAdmission code={code} onConfirmed={setConfirmed} />;
+    : <GuestAdmission code={code} onConfirmed={setConfirmed} allowMemberReplace={allowMemberReplace} onMemberSession={onMemberSession} />;
 }

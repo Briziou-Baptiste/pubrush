@@ -1,6 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
+import { PublicForm } from "@/components/Brand";
 import Link from "next/link";
 import { listenForAdmissions } from "@/lib/barathon/admissionSocket";
 import { fetchJsonWithTimeout } from "@/lib/barathon/http";
@@ -41,9 +42,16 @@ async function confirmGuest(issued: WebSession, id: number, controller: AbortCon
   };
 }
 
-export default function GuestAdmission({ code, onConfirmed }: {
+export default function GuestAdmission({
+  code,
+  onConfirmed,
+  allowMemberReplace = false,
+  onMemberSession,
+}: {
   code: string;
   onConfirmed: (value: ConfirmedGuest) => void;
+  allowMemberReplace?: boolean;
+  onMemberSession?: () => void;
 }) {
   const [mode, setMode] = useState<Mode | null>(null);
   const [state, setState] = useState<State | null>(null);
@@ -54,6 +62,16 @@ export default function GuestAdmission({ code, onConfirmed }: {
   const active = useRef<AbortController | null>(null);
   const dirty = useRef(false);
   const requestId = useRef<string | undefined>(undefined);
+
+  const hasUnconfirmedMemberSession = useCallback(async (controller: AbortController) => {
+    if (allowMemberReplace || !onMemberSession) return false;
+    const session = await readWebSession(controller);
+    if (session && !session.user.is_guest) {
+      onMemberSession();
+      return true;
+    }
+    return false;
+  }, [allowMemberReplace, onMemberSession]);
 
   const run = useCallback(async (action: "status" | "prepare" | "cancel" | "forget", name?: string) => {
     if (active.current) {
@@ -71,6 +89,7 @@ export default function GuestAdmission({ code, onConfirmed }: {
     try {
       do {
         dirty.current = false;
+        if (action === "prepare" && await hasUnconfirmedMemberSession(controller)) return;
         if (action === "prepare" || action === "forget") {
           const changed = await guestAdmission(code, action, controller, { username: name });
           if (!changed.ok) throw new Error("Impossible de préparer la demande. Réessaie.");
@@ -105,6 +124,7 @@ export default function GuestAdmission({ code, onConfirmed }: {
           requestId.current = current.id;
           setState(current);
           if (current.status === "approved" && current.id && current.barathon_id) {
+            if (await hasUnconfirmedMemberSession(controller)) return;
             const session = await guestAdmission<WebSession>(code, "web-session", controller, { id: current.id });
             if (lifetime.signal.aborted) return;
             if (session.status === 409 || session.status === 404) {
@@ -137,7 +157,7 @@ export default function GuestAdmission({ code, onConfirmed }: {
         }
       }
     }
-  }, [code, onConfirmed]);
+  }, [code, onConfirmed, hasUnconfirmedMemberSession]);
 
   useEffect(() => {
     const lifetime = new AbortController();
@@ -175,8 +195,8 @@ export default function GuestAdmission({ code, onConfirmed }: {
   }, [code, pendingId, run]);
 
   return (
-    <main className="min-h-screen bg-slate-950 text-slate-100 px-5 py-16">
-      <section className="mx-auto max-w-md rounded-3xl border border-slate-800 bg-slate-900 p-6">
+    <PublicForm>
+        <p className="pr-kicker mb-2">Accès invité</p>
         <h1 className="text-xl font-bold mb-4">{pendingId ? "Demande en attente" : "Rejoindre un barathon"}</h1>
         {pendingId && <p role="status">L’organisateur ou un co-hôte doit confirmer ton accès.</p>}
         {state?.status === "rejected" && <p role="status">Ta demande a été refusée.</p>}
@@ -190,21 +210,20 @@ export default function GuestAdmission({ code, onConfirmed }: {
           }}>
             <label htmlFor="username">Ton prénom ou pseudo</label>
             <input id="username" required minLength={2} maxLength={30} value={username}
-              onChange={(event) => setUsername(event.target.value)} className="rounded-lg bg-slate-800 px-3 py-2" />
-            <button type="submit" className="rounded-lg bg-amber-400 px-4 py-3 font-semibold text-slate-950 disabled:opacity-50" disabled={busy}>
+              onChange={(event) => setUsername(event.target.value)} className="pr-field" />
+            <button type="submit" className="pr-button pr-continue" disabled={busy}>
               {mode === "manual_approval" ? "Demander à rejoindre" : "Rejoindre le barathon"}
             </button>
           </form>
         )}
         <div className="mt-5 flex flex-wrap gap-4 text-sm">
-          {pendingId && <button disabled={busy} onClick={() => void run("cancel")}>Annuler ma demande</button>}
-          {(pendingId || error) && <button disabled={busy} onClick={() => void run("status")}>Actualiser</button>}
+          {pendingId && <button className="pr-button" disabled={busy} onClick={() => void run("cancel")}>Annuler ma demande</button>}
+          {(pendingId || error) && <button className="pr-button" disabled={busy} onClick={() => void run("status")}>Actualiser</button>}
           {(state?.status === "cancelled" || state?.status === "rejected") &&
-            <button disabled={busy} onClick={() => void run("forget")}>Saisir une nouvelle demande</button>}
-          <Link href="/join" className="text-amber-400">Saisir un autre code</Link>
-          <a href={`pubrush://join/${encodeURIComponent(code)}`} className="text-amber-400">Ouvrir l’app</a>
+            <button className="pr-button" disabled={busy} onClick={() => void run("forget")}>Saisir une nouvelle demande</button>}
+          <Link href="/join" className="inline-flex min-h-11 items-center text-amber-300">Saisir un autre code</Link>
+          <a href={`pubrush://join/${encodeURIComponent(code)}`} className="inline-flex min-h-11 items-center text-amber-300">Ouvrir l’app</a>
         </div>
-      </section>
-    </main>
+    </PublicForm>
   );
 }

@@ -61,11 +61,12 @@ async function account(username) {
   return { id: identity.id, token: (await response.json()).access_token, email: data.email, password: data.password };
 }
 
-async function barathon(token, mode, label) {
+async function barathon(token, mode, label, days = 0) {
+  const start = Date.now() + days * 86_400_000;
   const response = await request('/barathons', {
     token, data: {
-      name: label, invitation_mode: mode, start_datetime: new Date().toISOString(),
-      end_datetime: new Date(Date.now() + 3600000).toISOString(),
+      name: label, invitation_mode: mode, start_datetime: new Date(start).toISOString(),
+      end_datetime: new Date(start + 3600000).toISOString(),
       travel_time_between_bars_minutes: 4, max_time_in_bar_minutes: 20,
       stops: [{ name: 'Étape privée', latitude: 43.6, longitude: 1.44, stop_order: 1 }],
     },
@@ -225,7 +226,7 @@ async function main() {
     })).status(), 403, 'The same-origin endpoint still checks CSRF.');
     const memberAdminPage = await adminContext.request.get(WEB + '/admin', { maxRedirects: 0 });
     assert.equal(memberAdminPage.status(), 307);
-    assert.equal(memberAdminPage.headers().location, WEB + '/profile');
+    assert.equal(memberAdminPage.headers().location, WEB + '/app');
     const admin = await adminContext.newPage();
     admin.on('dialog', dialog => dialog.accept());
     await admin.goto(WEB + '/participants');
@@ -316,6 +317,8 @@ async function main() {
     await guestDeletePage.goto(WEB + '/delete-account');
     await guestDeletePage.locator('#email').waitFor();
     assert.equal(await guestDeletePage.getByText(/Connecté en tant que @Invité reprise|@pubrush\.local/i).count(), 0);
+    await guestDeletePage.goto(WEB + '/app');
+    await guestDeletePage.waitForURL(WEB + '/login');
     await guestDeletePage.close();
     assert.equal((await guestContext.request.get(WEB + '/api/auth/session')).status(), 200);
 
@@ -352,6 +355,9 @@ async function main() {
       'with sqlite3.connect(sys.argv[1]) as db:',
       '    db.execute("UPDATE users SET is_admin = 1 WHERE id = ?", (int(sys.argv[2]),))',
     ].join('\n'), join(workspace, 'admissions.sqlite'), String(staff.id)], { stdio: 'ignore' });
+    phase = 'tableau de bord et navigation membre';
+    await require('./member-space.cjs').memberSpace({ WEB, context, account, barathon, request, staff });
+    phase = 'autorisation administrateur et suppression de compte web';
     const staffContext = await context();
     const staffSession = await webLogin(staffContext, staff);
     assert.equal((await staffContext.request.get(WEB + '/admin', { maxRedirects: 0 })).status(), 200);
