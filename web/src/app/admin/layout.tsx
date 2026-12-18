@@ -48,7 +48,7 @@ export default function AdminLayout({
           expiry = setTimeout(verify, session.recheckInMs);
         } else {
           setVerifiedPath(null);
-          router.replace(user ? "/profile" : "/admin/login");
+          router.replace(user && !user.is_guest ? "/app" : "/admin/login");
         }
       }).catch(() => {
         if (request !== controller) return;

@@ -226,7 +226,7 @@ async function main() {
     })).status(), 403, 'The same-origin endpoint still checks CSRF.');
     const memberAdminPage = await adminContext.request.get(WEB + '/admin', { maxRedirects: 0 });
     assert.equal(memberAdminPage.status(), 307);
-    assert.equal(memberAdminPage.headers().location, WEB + '/profile');
+    assert.equal(memberAdminPage.headers().location, WEB + '/app');
     const admin = await adminContext.newPage();
     admin.on('dialog', dialog => dialog.accept());
     await admin.goto(WEB + '/participants');

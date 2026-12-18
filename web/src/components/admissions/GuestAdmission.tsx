@@ -42,9 +42,16 @@ async function confirmGuest(issued: WebSession, id: number, controller: AbortCon
   };
 }
 
-export default function GuestAdmission({ code, onConfirmed }: {
+export default function GuestAdmission({
+  code,
+  onConfirmed,
+  allowMemberReplace = false,
+  onMemberSession,
+}: {
   code: string;
   onConfirmed: (value: ConfirmedGuest) => void;
+  allowMemberReplace?: boolean;
+  onMemberSession?: () => void;
 }) {
   const [mode, setMode] = useState<Mode | null>(null);
   const [state, setState] = useState<State | null>(null);
@@ -55,6 +62,16 @@ export default function GuestAdmission({ code, onConfirmed }: {
   const active = useRef<AbortController | null>(null);
   const dirty = useRef(false);
   const requestId = useRef<string | undefined>(undefined);
+
+  const hasUnconfirmedMemberSession = useCallback(async (controller: AbortController) => {
+    if (allowMemberReplace || !onMemberSession) return false;
+    const session = await readWebSession(controller);
+    if (session && !session.user.is_guest) {
+      onMemberSession();
+      return true;
+    }
+    return false;
+  }, [allowMemberReplace, onMemberSession]);
 
   const run = useCallback(async (action: "status" | "prepare" | "cancel" | "forget", name?: string) => {
     if (active.current) {
@@ -72,6 +89,7 @@ export default function GuestAdmission({ code, onConfirmed }: {
     try {
       do {
         dirty.current = false;
+        if (action === "prepare" && await hasUnconfirmedMemberSession(controller)) return;
         if (action === "prepare" || action === "forget") {
           const changed = await guestAdmission(code, action, controller, { username: name });
           if (!changed.ok) throw new Error("Impossible de préparer la demande. Réessaie.");
@@ -106,6 +124,7 @@ export default function GuestAdmission({ code, onConfirmed }: {
           requestId.current = current.id;
           setState(current);
           if (current.status === "approved" && current.id && current.barathon_id) {
+            if (await hasUnconfirmedMemberSession(controller)) return;
             const session = await guestAdmission<WebSession>(code, "web-session", controller, { id: current.id });
             if (lifetime.signal.aborted) return;
             if (session.status === 409 || session.status === 404) {
@@ -138,7 +157,7 @@ export default function GuestAdmission({ code, onConfirmed }: {
         }
       }
     }
-  }, [code, onConfirmed]);
+  }, [code, onConfirmed, hasUnconfirmedMemberSession]);
 
   useEffect(() => {
     const lifetime = new AbortController();

@@ -18,6 +18,8 @@ export default function JoinBarathonPage() {
 function JoinEntry({ code }: { code: string }) {
   // An approved admission can immediately replace the browser's member cookie.
   const [entry, setEntry] = useState<"checking" | "member" | "guest" | "error">("checking");
+  const [allowMemberReplace, setAllowMemberReplace] = useState(false);
+  const [confirmed, setConfirmed] = useState<ConfirmedGuest | null>(null);
   useEffect(() => {
     let current = true;
     const controller = new AbortController();
@@ -27,10 +29,29 @@ function JoinEntry({ code }: { code: string }) {
     return () => { current = false; controller.abort(); };
   }, []);
 
-  const [confirmed, setConfirmed] = useState<ConfirmedGuest | null>(null);
+  useEffect(() => {
+    if (entry !== "guest" || allowMemberReplace || confirmed) return;
+    let active: AbortController | undefined;
+    function check() {
+      active?.abort();
+      const controller = new AbortController();
+      active = controller;
+      void readWebSession(controller).then(session => {
+        if (active === controller && session && !session.user.is_guest) setEntry("member");
+      }).catch(() => { /* Re-checked before creating or replacing the session. */ });
+    }
+    window.addEventListener("focus", check);
+    return () => {
+      active?.abort();
+      window.removeEventListener("focus", check);
+    };
+  }, [entry, allowMemberReplace, confirmed]);
+
+  const onMemberSession = useCallback(() => setEntry("member"), []);
   const onReset = useCallback(async () => {
     const controller = new AbortController();
     try { await guestAdmission(code, "forget", controller); } catch { /* Reconciled on entry. */ }
+    setAllowMemberReplace(false);
     setConfirmed(null);
   }, [code]);
   if (entry === "checking") return <PublicForm><p role="status">Vérification de la session…</p></PublicForm>;
@@ -43,10 +64,10 @@ function JoinEntry({ code }: { code: string }) {
     <p className="my-5 text-slate-300">Une fois admis, tu quitteras ta session membre dans ce navigateur. Cette participation ne sera pas liée à ton compte.</p>
     <div className="grid gap-3">
       <Link href="/app" className="pr-button pr-primary">Retour à mon espace</Link>
-      <button className="pr-button pr-invite" onClick={() => setEntry("guest")}>Continuer en invité</button>
+      <button className="pr-button pr-invite" onClick={() => { setAllowMemberReplace(true); setEntry("guest"); }}>Continuer en invité</button>
     </div>
   </PublicForm>;
   return confirmed
     ? <GuestBarathon code={code} initial={confirmed} onReset={onReset} />
-    : <GuestAdmission code={code} onConfirmed={setConfirmed} />;
+    : <GuestAdmission code={code} onConfirmed={setConfirmed} allowMemberReplace={allowMemberReplace} onMemberSession={onMemberSession} />;
 }

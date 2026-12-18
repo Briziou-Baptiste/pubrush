@@ -105,6 +105,33 @@ async function memberSpace({ WEB, context, account, barathon, request, staff }) 
     await page.setViewportSize({ width: 1280, height: 900 });
     await link('Mon espace').click();
     await heading('Mes barathons').waitFor();
+
+    // Cross-tab conflict: member login in tab B while tab A already opened /join/<code> signed out.
+    const conflictContext = await context();
+    try {
+      const tabA = await conflictContext.newPage();
+      const tabB = await conflictContext.newPage();
+      tabA.setDefaultTimeout(8000);
+      tabB.setDefaultTimeout(8000);
+      await tabA.goto(WEB + '/join/' + upcoming.join_code);
+      await tabA.locator('#username').waitFor();
+      await tabB.goto(WEB + '/login');
+      await tabB.locator('#email').fill(member.email);
+      await tabB.locator('#password').fill(member.password);
+      await tabB.locator('button[type=submit]').click();
+      await tabB.waitForURL(WEB + '/app');
+      await tabA.locator('#username').fill('ConflitOnglet');
+      await tabA.getByRole('button', { name: 'Demander à rejoindre' }).click();
+      await tabA.getByRole('heading', { name: 'Rejoindre en invité ?' }).waitFor();
+      const stillMember = await (await conflictContext.request.get(WEB + '/api/auth/session')).json();
+      assert.equal(stillMember.user.id, member.id);
+      assert.equal(stillMember.user.is_guest, false);
+      await tabA.getByRole('link', { name: 'Retour à mon espace' }).click();
+      await tabA.waitForURL(WEB + '/app');
+    } finally {
+      await conflictContext.close();
+    }
+
     console.log('PASS member dashboard, responsive navigation, partial failure, logout and explicit administration.');
   } finally {
     await isolated.close();
