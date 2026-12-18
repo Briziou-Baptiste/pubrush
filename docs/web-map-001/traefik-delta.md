@@ -48,3 +48,9 @@ Lorsque le budget d’un fournisseur est atteint :
 
 - **Statut dans C2** : **non intégré**, aucune inscription, aucune clé API et aucune facturation.
 - **Critères d’évaluation ultérieurs** : quotas gratuits vs auto-hébergement Docker (RAM/CPU sur VPS partagé), attribution obligatoire OpenStreetMap / openrouteservice, repli Haversine explicite.
+
+## 5. Complément C3
+
+Les budgets quotidiens sont des réservations atomiques PostgreSQL, commises avant l'appel et conservées lors d'un redémarrage. La clé contient uniquement le fournisseur et le jour UTC ; le compteur est un entier. Si la réservation échoue, l'appel est refusé. Overpass partage le limiteur RAM C2 mais utilise deux budgets durables distincts : primaire français 700/jour (sous la limite indicative de 1 000/jour par projet) et miroir allemand 100/jour (objectif prudent pour un usage régulier, d'après les conditions déjà examinées). Les réponses 3xx ne sont pas suivies automatiquement. Les autres plafonds restent ceux de C2.
+
+Le cache des recherches et bars proches est réservé aux villes publiques dont les coordonnées à quatre décimales correspondent exactement à une réponse de ville du proxy encore en cache. Les origines GPS, viewport, stop, non vérifiées et inconnues ne lisent ni n'écrivent ces caches, y compris si elles coïncident avec une recherche publique précédente. GPS et viewport sont transmis à trois décimales. Les autres garanties et limites de rétention externe de C2 continuent de s'appliquer.

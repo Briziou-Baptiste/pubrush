@@ -2,7 +2,7 @@ import pytest
 import json
 from unittest.mock import patch, MagicMock
 
-@patch("urllib.request.urlopen")
+@patch("urllib.request.OpenerDirector.open")
 def test_search_bars_photon_fallback(mock_urlopen, client, user_auth_headers):
     # 1. Setup mock response for Photon API call
     mock_response = MagicMock()
@@ -36,7 +36,7 @@ def test_search_bars_photon_fallback(mock_urlopen, client, user_auth_headers):
     assert results[0]["longitude"] == 2.3412
     assert results[0]["stop_type"] == "bar"
 
-@patch("urllib.request.urlopen")
+@patch("urllib.request.OpenerDirector.open")
 def test_get_nearby_bars_overpass(mock_urlopen, client, user_auth_headers, monkeypatch):
     monkeypatch.setenv("WALKING_ROUTING_ENABLED", "true")
     monkeypatch.setenv("ENVIRONMENT", "test")

@@ -12,9 +12,10 @@ from datetime import datetime, timezone
 from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
 from pydantic import BaseModel
 from typing import Optional
-from sqlalchemy import select
+from sqlalchemy import select, text
 from sqlalchemy.orm import Session
 
+from app import db as database
 from app.db import get_db
 from app.api.deps.auth import get_current_user
 from app.models import User, MapFilter
@@ -106,6 +107,11 @@ class ExpiringCache:
                     del self._cache[k]
             self._cache[key] = (value, now + self.ttl_seconds)
 
+    def values(self):
+        with self._lock:
+            self._purge_unlocked(self._time_fn())
+            return [value for value, _ in self._cache.values()]
+
     def __contains__(self, key):
         return self.get(key) is not None
 
@@ -170,34 +176,36 @@ class ProviderBudget:
         self._semaphore = BoundedSemaphore(max_concurrent)
         self._lock = Lock()
         self._timestamps: list[float] = []
-        self._day_key = self._day_fn()
-        self._day_count = 0
 
     def reset(self) -> None:
         with self._lock:
             self._timestamps.clear()
-            self._day_key = self._day_fn()
-            self._day_count = 0
 
-    def try_acquire(self) -> tuple[bool, str]:
-        now = self._mono_fn()
-        today = self._day_fn()
+    def try_acquire(self, *, daily_key=None, daily_limit=None) -> tuple[bool, str]:
         with self._lock:
-            if today != self._day_key:
-                self._day_key = today
-                self._day_count = 0
+            now = self._mono_fn()
             cutoff = now - self.rate_window_seconds
             while self._timestamps and self._timestamps[0] < cutoff:
                 self._timestamps.pop(0)
-            if self._day_count >= self.daily_budget:
-                return False, "daily_budget_exhausted"
             if len(self._timestamps) >= self.rate_per_window:
                 return False, "provider_rate_limited"
             if not self._semaphore.acquire(blocking=False):
                 return False, "provider_busy"
             self._timestamps.append(now)
-            self._day_count += 1
-            return True, "ok"
+
+        try:
+            if reserve_provider_daily_call(
+                daily_key or self.name, self._day_fn(),
+                self.daily_budget if daily_limit is None else daily_limit,
+            ):
+                return True, "ok"
+            reason = "daily_budget_exhausted"
+        except Exception:
+            # Never include connection details, request data, or credentials in logs.
+            logging.getLogger("uvicorn.error").warning("Places provider budget reservation unavailable.")
+            reason = "budget_unavailable"
+        self.release()
+        return False, reason
 
     def release(self) -> None:
         try:
@@ -205,6 +213,22 @@ class ProviderBudget:
         except ValueError:
             pass
 
+
+def reserve_provider_daily_call(provider: str, utc_day: str, limit: int) -> bool:
+    """Commit one reservation before any network call, even across processes and restarts."""
+    with database.engine.begin() as connection:
+        if connection.dialect.name == "postgresql":
+            connection.execute(text("SET LOCAL lock_timeout = '2s'"))
+            connection.execute(text("SET LOCAL statement_timeout = '3s'"))
+        reserved = connection.execute(text("""
+            INSERT INTO places_provider_daily_budgets (provider, utc_day, reservations)
+            SELECT :provider, :utc_day, 1 WHERE :limit > 0
+            ON CONFLICT (provider, utc_day) DO UPDATE
+                SET reservations = places_provider_daily_budgets.reservations + 1
+                WHERE places_provider_daily_budgets.reservations < :limit
+            RETURNING reservations
+        """), {"provider": provider, "utc_day": utc_day, "limit": limit}).scalar_one_or_none()
+    return reserved is not None
 
 # Conservative per-provider budgets sized for public OSM services & shared VPS.
 PROVIDER_BUDGETS: dict[str, ProviderBudget] = {
@@ -226,19 +250,21 @@ PROVIDER_BUDGETS: dict[str, ProviderBudget] = {
     ),
 }
 
-ALLOWED_SAFE_COORD_SOURCES = frozenset({"city", "viewport", "stop"})
+OVERPASS_MIRROR_BUDGETS = (("overpass_fr", 700), ("overpass_de", 100))
 MAX_SEARCH_QUERY_LEN = 120
 MAX_NEARBY_MINUTES = 30
 MAX_FILTER_KEY_LEN = 50
 
 
 def _is_cacheable_coord_source(lat: Optional[float], lon: Optional[float], coord_source: Optional[str]) -> bool:
-    """Conservative privacy policy: never cache personal GPS or uncertain provenance."""
-    if lat is None and lon is None:
-        return True
-    if not coord_source:
+    """Only a canonical public city previously returned by our proxy may anchor a cache."""
+    if lat is None or lon is None or coord_source != "city":
         return False
-    return coord_source.strip().lower() in ALLOWED_SAFE_COORD_SOURCES
+    # Compare against public coordinates from the provider, not a client assertion.
+    return any(
+        lat == float(f"{city.latitude:.4f}") and lon == float(f"{city.longitude:.4f}")
+        for cities in CITY_CACHE.values() for city in cities
+    )
 
 
 def _validate_coords(lat: Optional[float], lon: Optional[float]) -> tuple[Optional[float], Optional[float]]:
@@ -269,6 +295,12 @@ def _normalize_city_text(value: str) -> str:
 router = APIRouter(prefix="/bars", tags=["bars"])
 
 
+class NoPlacesRedirect(urllib.request.HTTPRedirectHandler):
+    # A network redirect would issue another unreserved request. Let the normal fallback handle it.
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
 def _http_get_json(url: str, data_encoded: bytes = None, headers: dict = None, timeout: int = 5) -> dict:
     req_headers = {"User-Agent": "PubRush-FastAPI/1.0"}
     if headers:
@@ -280,7 +312,8 @@ def _http_get_json(url: str, data_encoded: bytes = None, headers: dict = None, t
     else:
         ssl_context = ssl.create_default_context()
 
-    with urllib.request.urlopen(req, timeout=timeout, context=ssl_context) as response:
+    opener = urllib.request.build_opener(NoPlacesRedirect(), urllib.request.HTTPSHandler(context=ssl_context))
+    with opener.open(req, timeout=timeout) as response:
         return json.loads(response.read().decode("utf-8"))
 
 @router.get("/cities", response_model=list[CitySearchResult])
@@ -395,9 +428,9 @@ def search_bars(
         return []
 
     cacheable = _is_cacheable_coord_source(lat, lon, coord_source)
-    # Round coordinates to 3 decimal places (~110 meters of precision) to hit caches during autocomplete searches
-    lat_key = round(lat, 3) if lat is not None else None
-    lon_key = round(lon, 3) if lon is not None else None
+    # Keys use only verified public city coordinates (four decimals).
+    lat_key = round(lat, 4) if lat is not None else None
+    lon_key = round(lon, 4) if lon is not None else None
     cache_key = (query_str.lower(), lat_key, lon_key, filter_key)
 
     if cacheable:
@@ -718,8 +751,8 @@ def get_nearby_bars(
         return _nearby_response(NearbyResults(), response)
 
     cacheable = _is_cacheable_coord_source(lat, lon, coord_source)
-    # Round coordinates to 3 decimal places (~110m) to match privacy minimization and improve cache hit rate.
-    cache_key = (round(lat, 3), round(lon, 3), max_travel_time_minutes, filter_key,
+    # Keys use only verified public city coordinates (four decimals).
+    cache_key = (round(lat, 4), round(lon, 4), max_travel_time_minutes, filter_key,
                  _walking_routing_enabled(), WALKING_BASE_URL)
     if cacheable:
         cached = NEARBY_CACHE.get(cache_key)
@@ -838,9 +871,12 @@ def search_overpass_nearby(lat: float, lon: float, radius: int, osm_query: Optio
         remaining = deadline - time.monotonic()
         if remaining <= 1.0:
             break
-        ok, budget_reason = overpass_budget.try_acquire()
+        mirror_key, mirror_limit = OVERPASS_MIRROR_BUDGETS[idx]
+        ok, budget_reason = overpass_budget.try_acquire(daily_key=mirror_key, daily_limit=mirror_limit)
         if not ok:
             failure = budget_reason
+            if budget_reason == "daily_budget_exhausted":
+                continue
             break
         # Primary mirror gets adequate time to respond (up to 5.5s); backup mirror gets up to 2.5s.
         # Reserves remaining time for the bounded Photon fallback.

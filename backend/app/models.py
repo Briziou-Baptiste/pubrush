@@ -574,3 +574,11 @@ class WsTicket(Base):
         ForeignKey("barathon_join_requests.id", ondelete="CASCADE"), index=True,
     )
     expires_at: Mapped[datetime] = mapped_column(DateTime, index=True)
+
+
+class PlacesProviderDailyBudget(Base):
+    __tablename__ = "places_provider_daily_budgets"
+
+    provider: Mapped[str] = mapped_column(String(32), primary_key=True)
+    utc_day: Mapped[str] = mapped_column(String(10), primary_key=True)
+    reservations: Mapped[int] = mapped_column(Integer, nullable=False)

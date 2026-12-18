@@ -141,6 +141,7 @@ export default function VenueSearch({
     setProviderNotice("");
     setError("");
     setLoading(false);
+    setLoadingContextKey(null);
   }
 
   function applyCity(next: CityOption | null) {
@@ -208,7 +209,7 @@ export default function VenueSearch({
 
   // Effective search identity centralizing cancellation & stale-response protection across all inputs.
   const searchContextKey = useMemo(() => {
-    const coordDecimals = coordSource === "gps" ? 3 : 4;
+    const coordDecimals = coordSource === "gps" || coordSource === "viewport" ? 3 : 4;
     const coordKey = anchorCoords
       ? `${anchorCoords.latitude.toFixed(coordDecimals)},${anchorCoords.longitude.toFixed(coordDecimals)}`
       : "none";
@@ -241,6 +242,14 @@ export default function VenueSearch({
       searchControllerRef.current?.abort();
       searchControllerRef.current = null;
       searchSeqRef.current += 1;
+      setLoading(false);
+      setLoadingContextKey(null);
+      setResults([]);
+      setResultsContextKey(null);
+      setSearched(false);
+      setSearchMode(null);
+      setProviderNotice("");
+      setError("");
     }
   }, [searchContextKey]);
 
@@ -380,7 +389,7 @@ export default function VenueSearch({
       const params = new URLSearchParams({ q: trimmed });
       if (anchorCoords && coordSource) {
         // Minimize transmitted coordinate precision (~110 m) for personal GPS privacy.
-        const decimals = coordSource === "gps" ? 3 : 4;
+        const decimals = coordSource === "gps" || coordSource === "viewport" ? 3 : 4;
         params.set("lat", anchorCoords.latitude.toFixed(decimals));
         params.set("lon", anchorCoords.longitude.toFixed(decimals));
         params.set("coord_source", coordSource);
@@ -399,12 +408,15 @@ export default function VenueSearch({
     } catch (err) {
       if (
         searchSeqRef.current !== seq ||
-        currentContextKeyRef.current !== requestContextKey ||
-        controller.signal.aborted
+        currentContextKeyRef.current !== requestContextKey
       ) {
         return;
       }
-      if (err instanceof DOMException && err.name === "AbortError") return;
+      if (controller.signal.aborted || (err instanceof DOMException && err.name === "AbortError")) {
+        setResultsContextKey(requestContextKey);
+        setError("Délai dépassé pour la recherche. Réessaie.");
+        return;
+      }
       if (err instanceof WebApiError && err.status === 401) onSessionLost();
       else if (err instanceof WebApiError && err.status === 429) {
         setResultsContextKey(requestContextKey);
@@ -416,6 +428,7 @@ export default function VenueSearch({
     } finally {
       if (searchSeqRef.current === seq && currentContextKeyRef.current === requestContextKey) {
         setLoading(false);
+        setLoadingContextKey(null);
       }
     }
   }
@@ -442,7 +455,7 @@ export default function VenueSearch({
 
     const timer = setTimeout(() => controller.abort(), 12_000);
     try {
-      const decimals = coordSource === "gps" ? 3 : 4;
+      const decimals = coordSource === "gps" || coordSource === "viewport" ? 3 : 4;
       const params = new URLSearchParams({
         lat: anchorCoords.latitude.toFixed(decimals),
         lon: anchorCoords.longitude.toFixed(decimals),
@@ -520,6 +533,7 @@ export default function VenueSearch({
       clearTimeout(timer);
       if (searchSeqRef.current === seq && currentContextKeyRef.current === requestContextKey) {
         setLoading(false);
+        setLoadingContextKey(null);
       }
     }
   }

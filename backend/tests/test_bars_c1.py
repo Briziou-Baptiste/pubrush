@@ -5,10 +5,13 @@ from fastapi import HTTPException, Response
 from app.api.routes import bars
 from app.core.logging_filter import SensitiveDataFilter
 from app.schemas import BarSearchResult
+from app.models import PlacesProviderDailyBudget
+from sqlalchemy import select
+from datetime import datetime, timezone
 
 
 @pytest.fixture(autouse=True)
-def reset_places_state():
+def reset_places_state(db_session):
     bars.NEARBY_CACHE.clear()
     bars.SEARCH_CACHE.clear()
     bars.CITY_CACHE.clear()
@@ -59,6 +62,7 @@ def test_validate_coords_rejects_partial_or_out_of_range():
 
 def test_nearby_cache_works_without_walking_routing_for_safe_provenance():
     sample = _sample_bar()
+    bars.CITY_CACHE.set(("Paris",), [bars.CitySearchResult(id="osm:R:1", name="Paris", country="France", latitude=48.8501, longitude=2.3771)])
     with (
         patch.object(bars, "_walking_routing_enabled", return_value=False),
         patch.object(bars, "search_overpass_nearby", return_value=sample) as mock_overpass,
@@ -73,18 +77,23 @@ def test_nearby_cache_works_without_walking_routing_for_safe_provenance():
         assert mock_overpass.call_count == 1
         assert len(bars.NEARBY_CACHE) == 1
 
-        # Same 3-decimal bucket with safe provenance hits cache
+        # The verified public origin hits cache; a viewport never does.
         resp2 = Response()
         res2 = bars.get_nearby_bars(
-            lat=48.8502, lon=2.3772, max_travel_time_minutes=10,
-            filter_key="bar", coord_source="viewport", response=resp2,
+            lat=48.8501, lon=2.3771, max_travel_time_minutes=10,
+            filter_key="bar", coord_source="city", response=resp2,
             db=MagicMock(), current_user=MagicMock(),
         )
         assert len(res2) == 1
         assert mock_overpass.call_count == 1
+        bars.get_nearby_bars(lat=48.8501, lon=2.3771, max_travel_time_minutes=10,
+                            filter_key="bar", coord_source="viewport", db=MagicMock(),
+                            response=Response(), current_user=MagicMock())
+        assert mock_overpass.call_count == 2
+        assert len(bars.NEARBY_CACHE) == 1
 
 
-@pytest.mark.parametrize("coord_source", ["gps", "unknown", None, "legacy_invalid"])
+@pytest.mark.parametrize("coord_source", ["gps", "viewport", "unknown", None, "legacy_invalid", "city", "stop"])
 def test_gps_and_unknown_provenance_are_never_cached(coord_source):
     sample = _sample_bar()
     with (
@@ -145,22 +154,24 @@ def test_provider_budget_daily_limit_and_rollover():
     assert ok4 is True
 
 
-def test_overpass_fallback_charges_each_actual_external_call():
+def test_overpass_fallback_charges_each_actual_external_call(db_session):
     overpass = bars.PROVIDER_BUDGETS["overpass"]
     photon = bars.PROVIDER_BUDGETS["photon"]
     with patch.object(bars, "_http_get_json", side_effect=[TimeoutError(), TimeoutError(), {"features": []}]):
         res = bars.search_overpass_nearby(48.856, 2.352, 800, filter_key="bar")
     assert res.provider == "photon"
     assert res.limited is True
-    assert overpass._day_count == 2  # 1 primary + 1 backup
-    assert photon._day_count == 1    # 1 fallback call
+    counts = dict(db_session.execute(select(PlacesProviderDailyBudget.provider, PlacesProviderDailyBudget.reservations)).all())
+    assert counts == {"overpass_fr": 1, "overpass_de": 1, "photon": 1}
 
 
-def test_overpass_exhausted_budget_degrades_gracefully():
+def test_overpass_exhausted_budget_degrades_gracefully(db_session):
     overpass = bars.PROVIDER_BUDGETS["overpass"]
     photon = bars.PROVIDER_BUDGETS["photon"]
-    overpass._day_count = overpass.daily_budget
-    photon._day_count = photon.daily_budget
+    day = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    db_session.add_all([PlacesProviderDailyBudget(provider=name, utc_day=day, reservations=limit)
+                        for name, limit in (*bars.OVERPASS_MIRROR_BUDGETS, ("photon", photon.daily_budget))])
+    db_session.commit()
     with patch.object(bars, "_http_get_json") as mock_http:
         res = bars.search_overpass_nearby(48.856, 2.352, 800, filter_key="bar")
     assert mock_http.call_count == 0
@@ -192,9 +203,10 @@ def test_cities_proxy_preserves_distinct_osm_ids_and_caches():
     assert len(res2) == 2
 
 
-def test_cities_proxy_returns_429_when_photon_budget_exhausted():
+def test_cities_proxy_returns_429_when_photon_budget_exhausted(db_session):
     photon = bars.PROVIDER_BUDGETS["photon"]
-    photon._day_count = photon.daily_budget
+    db_session.add(PlacesProviderDailyBudget(provider="photon", utc_day=datetime.now(timezone.utc).strftime("%Y-%m-%d"), reservations=photon.daily_budget))
+    db_session.commit()
     with pytest.raises(HTTPException) as exc:
         bars.search_cities_proxy(q="Paris", current_user=MagicMock())
     assert exc.value.status_code == 429
@@ -213,3 +225,55 @@ def test_sensitive_data_filter_redacts_coordinates():
     assert "48.8566" not in redacted_js
     assert "2.3522" not in redacted_js
     assert '"name": "ok"' in redacted_js
+
+
+def test_budget_exhaustion_survives_new_instance(db_session):
+    settings = dict(max_concurrent=1, rate_per_window=10, rate_window_seconds=10,
+                    daily_budget=1, timeout_seconds=4, day_fn=lambda: "2026-12-18")
+    first = bars.ProviderBudget("photon", **settings)
+    assert first.try_acquire() == (True, "ok")
+    first.release()
+    assert first.try_acquire() == (False, "daily_budget_exhausted")
+    recreated = bars.ProviderBudget("photon", **settings)
+    assert recreated.try_acquire() == (False, "daily_budget_exhausted")
+
+
+def test_text_search_does_not_cache_viewport_or_unverified_origin(db_session):
+    for source in ("gps", "viewport", "unknown", "city", "stop", None):
+        with patch.object(bars, "search_photon", return_value=_sample_bar()) as provider:
+            for _ in range(2):
+                bars.search_bars(q="synthetic", lat=48.849, lon=2.377, filter_key=None,
+                                 coord_source=source, db=db_session, current_user=MagicMock())
+            assert provider.call_count == 2
+            assert len(bars.SEARCH_CACHE) == 0
+
+
+def test_persistence_failure_prevents_all_external_calls():
+    with patch.object(bars, "reserve_provider_daily_call", side_effect=RuntimeError("synthetic DB failure")), \
+         patch.object(bars, "_http_get_json") as http:
+        with pytest.raises(HTTPException) as exc:
+            bars.search_cities_proxy(q="Paris", current_user=MagicMock())
+        assert exc.value.status_code == 429
+        with pytest.raises(HTTPException) as exc:
+            bars.search_photon("bar", 48.856, 2.352)
+        assert exc.value.status_code == 429
+        nearby = bars.search_overpass_nearby(48.856, 2.352, 800, filter_key="bar")
+        assert nearby.provider == "none" and nearby.limited
+        http.assert_not_called()
+    # The failure releases the concurrency lease.
+    with patch.object(bars, "_http_get_json", return_value={"features": []}) as http:
+        bars.search_cities_proxy(q="Paris", current_user=MagicMock())
+        http.assert_called_once()
+
+
+def test_overpass_mirror_budgets_are_independent(db_session):
+    day = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    primary, secondary = bars.OVERPASS_MIRROR_BUDGETS
+    db_session.add(PlacesProviderDailyBudget(provider=primary[0], utc_day=day, reservations=primary[1]))
+    db_session.commit()
+    with patch.object(bars, "_http_get_json", return_value={"elements": []}) as http:
+        bars.search_overpass_nearby(48.856, 2.352, 800, filter_key="bar")
+        http.assert_called_once()
+        assert "overpass-api.de" in http.call_args.args[0]
+    counts = dict(db_session.execute(select(PlacesProviderDailyBudget.provider, PlacesProviderDailyBudget.reservations)).all())
+    assert counts == {primary[0]: primary[1], secondary[0]: 1}

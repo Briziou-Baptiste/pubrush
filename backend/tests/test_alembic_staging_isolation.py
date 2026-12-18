@@ -151,7 +151,7 @@ def test_staging_launcher_migrates_postgres_with_hostile_pghostaddr(tmp_path):
     engine = create_engine(target, connect_args={"hostaddr": "127.0.0.1"})
     try:
         with engine.connect() as connection:
-            assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "d7b31825ec42"
+            assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "c3f19e8a7b62"
             assert connection.execute(text("SELECT count(*) FROM barathon_participants")).scalar_one() >= 2
     finally:
         engine.dispose()
@@ -162,4 +162,4 @@ def test_alembic_script_directory_head_matches_web_auth():
     cfg = Config(str(BACKEND_DIR / "alembic.ini"))
     cfg.set_main_option("script_location", str(BACKEND_DIR / "alembic"))
     script_dir = ScriptDirectory.from_config(cfg)
-    assert script_dir.get_heads() == ["d7b31825ec42"]
+    assert script_dir.get_heads() == ["c3f19e8a7b62"]

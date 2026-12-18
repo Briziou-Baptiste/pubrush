@@ -4,16 +4,18 @@ from app.api.routes import bars
 from app.schemas import BarSearchResult
 
 @pytest.fixture(autouse=True)
-def clean_routing_cache(monkeypatch):
+def clean_routing_cache(monkeypatch, db_session):
     monkeypatch.setenv("WALKING_ROUTING_ENABLED", "true")
     monkeypatch.setenv("ENVIRONMENT", "test")
     bars._walking_next_request_at = 0
     bars._reset_all_provider_budgets()
     bars.NEARBY_CACHE.clear()
+    bars.CITY_CACHE.clear()
     yield
     bars._walking_next_request_at = 0
     bars._reset_all_provider_budgets()
     bars.NEARBY_CACHE.clear()
+    bars.CITY_CACHE.clear()
 
 def candidates(count=2):
     return [BarSearchResult(name=f'Bar {i}', latitude=43.6027 + i / 10000, longitude=1.4411, stop_type='bar') for i in range(count)]
@@ -94,6 +96,7 @@ def test_production_rejects_inherited_demo_flag(mock, monkeypatch):
 def test_disabled_nearby_cannot_reuse_enabled_cache(mock_http, mock_search, client, user_auth_headers, monkeypatch):
     mock_search.side_effect = lambda *args: candidates()
     mock_http.return_value = {'code': 'Ok', 'durations': [[0, 60, 60]]}
+    bars.CITY_CACHE.set(("Toulouse",), [bars.CitySearchResult(id="osm:R:1", name="Toulouse", country="France", latitude=43.6045, longitude=1.444)])
     url = '/bars/nearby?lat=43.6045&lon=1.444&max_travel_time_minutes=15&coord_source=city'
     warm = client.get(url, headers=user_auth_headers)
     assert warm.status_code == 200

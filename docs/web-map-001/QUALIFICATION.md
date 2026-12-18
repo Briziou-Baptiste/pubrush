@@ -71,3 +71,17 @@
   - Déduplication des communes strictement par identifiant géographique fiable (`osm:*` distincts jamais fusionnés) dans `mergeCityResults`.
   - Navigation clavier WAI-ARIA sur les onglets mobiles (`ArrowLeft`, `ArrowRight`, `Home`, `End`, `tabIndex` itinérant, `aria-controls` / `role="tabpanel"`).
 - **Preuves locales pré-push** : backend `test_bars_c1.py` + `test_places_008.py` + `test_walking_routing.py` **44/44 PASS** ; web `tsc` + `eslint` **0 erreur**, tests unitaires **15/15 PASS**, `build` **20/20** ; Playwright C2 **3/3 PASS**.
+
+## 6. Correctif C3
+
+- Régressions reproduites sur `0d29b83` avant correction : cinq assertions backend échouent sur le cache viewport/provenance déclarée et le budget réinitialisé ; l'E2E `planning.cjs` échoue au retour A → B → A (bouton bloqué, timeout 2 s).
+- Cache des recherches et établissements réservé aux coordonnées publiques exactes d'une ville obtenue par le proxy Photon et encore présente dans `CITY_CACHE`. La provenance `city` seule ne suffit pas. GPS, viewport, stop, recherche non contextualisée ou provenance inconnue contournent les caches de lecture et d'écriture. Le GPS et le viewport sont transmis à trois décimales ; les journaux et la purge existants sont conservés.
+- Annulation de contexte : chargement, résultats, erreurs et avis sont invalidés ensemble. Les réponses tardives restent protégées par le contexte et la séquence. Le délai réseau affiche un message et libère la recherche.
+- Réservation durable atomique dans PostgreSQL avant chaque tentative fournisseur, avec clé `(provider, utc_day)` et compteur seul. Les échecs réseau consomment leur réservation. Aucune redirection HTTP implicite ; une réponse 3xx suit le chemin de secours normal. Les limites RAM de débit et concurrence restent en place. Overpass conserve 800 appels/jour au total, répartis en 700 pour le primaire français et 100 pour le miroir allemand.
+- La qualification obligatoire existante exécute les régressions backend, le scénario Chromium de planification et le nouveau scénario PostgreSQL `test_places_daily_budget_is_atomic_durable_and_fails_closed` : concurrence, nouveau processus avec la même base, jour UTC suivant et table indisponible. Aucun service supplémentaire dans le workflow.
+
+### Migration et repli
+
+La migration additive `c3f19e8a7b62` suit `d7b31825ec42` et crée uniquement `places_provider_daily_budgets` (fournisseur, jour UTC, réservations). Lors d'une future livraison autorisée, appliquer `alembic upgrade head` avant d'exposer le backend C3. Une table manquante ou une réservation indisponible interdit l'appel sortant. Le binaire C2 reste compatible avec la table additionnelle ; en cas de repli, conserver la migration appliquée et utiliser l'initContainer de migration compatible (`--keep-migration`), sans downgrade ni suppression des compteurs. Le repli C2 ne fait plus respecter les nouveaux quotas durables : suspendre l'exposition des recherches concernées pendant ce repli. Aucun déploiement effectué dans C3.
+
+Validation locale C3 avant publication : backend SQLite **344 PASS / 26 ignorés** ; test durable sur PostgreSQL local UTF-8 **PASS** (8 réservations simultanées pour un quota de 3, subprocess distinct, changement de jour, panne de table) ; web TypeScript, ESLint ciblé, build 20/20 et tests Node **15/15 PASS** ; qualification Chromium planification avec retour au contexte annulé et changement d’ancrage **PASS**. La CI PR reprend les tests PostgreSQL sur son service 15 dédié.

@@ -12,7 +12,7 @@ FIXTURE = Path(__file__).resolve().parents[2] / 'docs/places-005/toulouse-overpa
 
 
 @pytest.fixture(autouse=True)
-def isolated(monkeypatch):
+def isolated(monkeypatch, db_session):
     monkeypatch.setenv('PLACE_SEARCH_PROVIDER', 'photon')
     monkeypatch.setenv('ENVIRONMENT', 'production')
     monkeypatch.setenv('WALKING_ROUTING_ENABLED', 'true')  # production still forbids the demo
