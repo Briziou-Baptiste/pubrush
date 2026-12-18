@@ -29,6 +29,7 @@ import {
 export interface GuestBarathonMapProps {
   stops: BarathonStop[];
   currentStopId: number | null;
+  planning?: boolean;
   friendsLocations: Record<number, FriendLocation>;
   localPosition: LocalGpsPosition | null;
   onFallbackToList?: () => void;
@@ -94,6 +95,7 @@ function clearMarkers(markers: MapLibreMarker[]): void {
 export default function GuestBarathonMap({
   stops,
   currentStopId,
+  planning = false,
   friendsLocations,
   localPosition,
   onFallbackToList,
@@ -577,7 +579,7 @@ export default function GuestBarathonMap({
             <span>Parcours</span>
           </button>
 
-          {currentStop && (
+          {!planning && currentStop && (
             <button
               type="button"
               onClick={handleCenterOnCurrentStop}
@@ -644,7 +646,7 @@ export default function GuestBarathonMap({
       </div>
 
       {/* Compact legend */}
-      <div className="px-4 py-2.5 bg-slate-950/80 border-t border-slate-800/80 flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-400">
+      {!planning && <div className="px-4 py-2.5 bg-slate-950/80 border-t border-slate-800/80 flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-400">
         <div className="flex flex-wrap items-center gap-3">
           <span className="inline-flex items-center gap-1.5">
             <span className="w-2.5 h-2.5 rounded-full bg-amber-400 inline-block" />
@@ -663,7 +665,7 @@ export default function GuestBarathonMap({
             Invité web
           </span>
         </div>
-      </div>
+      </div>}
     </div>
   );
 }

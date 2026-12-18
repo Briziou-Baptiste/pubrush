@@ -1701,6 +1701,12 @@ test('[Codex P1 #4] GuestBarathonMap uses OpenFreeMap Dark (zero CARTO), clamps 
 
   // Verify out-of-perimeter GPS indicator renders cleanly when personal/friend GPS is outside route
   assert.match(container.textContent, /hors du périmètre du parcours/);
+  await flush(() => root.render(React.createElement(mapMod.default, {
+    stops, currentStopId: 1, planning: true, friendsLocations: {}, localPosition: null,
+  })));
+  const planningButtons = nodes(container, n => n.nodeName === 'BUTTON');
+  assert.ok(planningButtons.some(b => /Parcours/.test(b.textContent)));
+  assert.equal(planningButtons.some(b => /Étape/.test(b.textContent)), false);
 });
 
 test('mapStyle.ts enforces OpenFreeMap Dark, TileJSON clamping, and strict tile-bounds firewall', () => {

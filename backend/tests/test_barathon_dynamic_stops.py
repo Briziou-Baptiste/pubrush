@@ -253,3 +253,16 @@ def test_terminal_barathon_rejects_stop_changes(
     assert [
         (stop.id, stop.name, stop.stop_order, stop.timer_version) for stop in barathon.stops
     ] == original_stops
+
+@pytest.mark.parametrize("action", ["add", "replace"])
+@pytest.mark.parametrize("barathon_status", ["planned", "started", "stopped"])
+def test_planned_only_checks_organizer_first(client, db_session, test_user, test_user_2, user_2_auth_headers, action, barathon_status):
+    barathon = create_sample_barathon(db_session, test_user, test_user_2)
+    barathon.status = barathon_status
+    db_session.commit()
+    suffix = "add" if action == "add" else f"{barathon.stops[1].id}/replace"
+    payload = {"name": "New", "latitude": 43.6, "longitude": 1.44,
+               "reason": "planning", "position": "at_end"}
+    response = client.post(f"/barathons/{barathon.id}/stops/{suffix}?planned_only=true",
+                           headers=user_2_auth_headers, json=payload)
+    assert response.status_code == 403
