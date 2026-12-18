@@ -6,9 +6,9 @@ Base : main post-fusion PR #19 `e87fd46cd32431516e08f44134e36a7c6a3c3d07`.
 
 - Démarrage depuis la fiche planifiée, avec attribution optionnelle des rôles festifs via les contrats mobiles existants. L’état serveur est relu en cas de résultat incertain.
 - `/app/active/[id]` réutilise la vue invitée, le ticket WSS, les réconciliations REST, le chronomètre versionné, la carte et la géolocalisation éphémère. Le canal utilisateur existant réconcilie les admissions et changements de délégation. Aucune persistance GPS, aucun nouveau service.
-- Les commandes utilisent les API existantes : créateur pour le départ; créateur ou Maître du trajet/Capitaine pour modification et clôture; co-hôte également pour chrono et transition; arrêt accessible aux membres selon le contrat historique explicitement testé (`test_co_host_can_pilot_but_cannot_finish_without_historical_role`). Pas d’extension des permissions backend. La validation d’étape transmet impérativement `expected_stop_id`. La clôture est proposée après validation de toutes les étapes; l’arrêt reste distinct. Aucune mutation automatique en cas de résultat incertain.
+- Les commandes utilisent les API existantes : créateur pour le départ; créateur ou Maître du trajet/Capitaine pour modification et clôture; co-hôte également pour chrono et transition; arrêt et clôture soumis à la même autorisation serveur (`check_is_maitre_du_trajet`, exception administrateur conservée, invités exclus), indépendamment de la délégation co-hôte. Aucun élargissement des permissions backend. La validation d’étape transmet impérativement `expected_stop_id`. La clôture est proposée après validation de toutes les étapes; l’arrêt reste distinct. Aucune mutation automatique en cas de résultat incertain.
 - Gestion des participants, admissions et invitations via la page existante. Le navigateur restaure la session par cookie et aucune donnée GPS n’est stockée localement.
-- Le manifeste privé existant couvre déjà `/app/active/*`, les API numériques du barathon, les tickets et les canaux WSS `me` et `barathons`. Delta déclaratif : commentaires de couverture uniquement, pas de règle supplémentaire ni d’ouverture publique. Aucun changement de production, mobile, migration ou EAS.
+- Le manifeste privé existant couvre déjà `/app/active/*`, les API numériques du barathon, les tickets et les canaux WSS `me` et `barathons`. Delta déclaratif : commentaires de couverture uniquement, pas de règle supplémentaire ni d’ouverture publique. Aucun changement de production, migration ou EAS. Le correctif C1 aligne le client mobile sur les permissions serveur.
 
 ## Limites navigateur
 
@@ -28,3 +28,12 @@ PUBRUSH_ACTIVE_ONLY=1 PUBRUSH_SHOTS=/tmp/pubrush-active-shots \
   PUBRUSH_PLAYWRIGHT_MODULE=/chemin/playwright PUBRUSH_TEST_PYTHON=python \
   node web/tests/qualify-admissions.cjs
 ```
+
+
+## Correctif C1 — B1
+
+- Les trois lectures authentifiées exposent `can_end`, calculé par la même règle que les deux commandes terminales. Champ absent ou non vrai : commandes masquées. Le serveur revérifie sous verrou avant toute mutation. La sortie individuelle ne termine pas le barathon.
+- Le mobile transmet éventuellement `complete_stop_id` à la commande terminale, sans effectuer de validation préalable séparée. L'étape et la transition terminale sont validées dans la même transaction ; les appels historiques sans paramètre restent compatibles.
+- Le chrono web est suspendu pendant la reconnexion/réconciliation, y compris si la connexion est perdue pendant la vérification de session.
+- Tests ciblés locaux : matrice cookie/bearer (arrêt et clôture, membre, co-hôte, rétrogradation, invité même Capitaine, état/admission inchangés, transaction autorisée), 3 PASS ; mobile bugfix-018, 35 PASS ; chrono web, 1 PASS ; TypeScript web et mobile PASS.
+- Aucun changement des manifestes, migrations, configuration VPS, navigation d'authentification ni Metro 8082. La recette physique reste hors périmètre C1.

@@ -46,6 +46,11 @@ async function active({ WEB, context, account, request, webLogin }) {
     await page.waitForURL(WEB + `/app/active/${item.id}`);
     await ready(page);
     await page.getByRole('heading', { name: 'Premier bar' }).waitFor();
+    const startedCard = await organizer.newPage();
+    await startedCard.goto(WEB + `/app/planned/${item.id}`);
+    await startedCard.getByRole('link', { name: 'Reprendre le barathon' }).waitFor();
+    assert.equal(await startedCard.getByText('La planification est réservée au créateur d’un barathon planifié.').count(), 0);
+    await startedCard.close();
     await co.setViewportSize({ width: 390, height: 844 });
     await co.goto(WEB + `/app/active/${item.id}`);
     await ready(co);
