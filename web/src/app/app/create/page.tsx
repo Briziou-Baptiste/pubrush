@@ -3,55 +3,168 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { ArrowDown, ArrowLeft, ArrowUp, Check, Clock, Trash2 } from "lucide-react";
-import GuestBarathonMap from "@/components/barathon/GuestBarathonMap";
+import {
+  ArrowLeft,
+  CalendarDays,
+  Check,
+  Clock,
+  Footprints,
+  MapPin,
+  Route,
+  Search,
+  Shield,
+} from "lucide-react";
 import MemberSpace, { type MemberProps } from "@/components/MemberSpace";
+import PlanningMap from "@/components/planning/PlanningMap";
+import RouteTimeline from "@/components/planning/RouteTimeline";
 import VenueSearch, { type Venue } from "@/components/planning/VenueSearch";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { DateTimePicker } from "@/components/ui/date-time-picker";
+import type { CityOption } from "@/lib/barathon/citySearch";
 import { request } from "@/lib/barathon/member";
+import {
+  buildStraightLineSegment,
+  fetchWalkingRoutes,
+  formatDistance,
+  formatWalkingMinutes,
+  getRouteSegmentKey,
+  isSameVenue,
+  optimizeStopOrder,
+  summarizeRoute,
+  WALKING_ROUTING_ENABLED,
+  type LatLng,
+  type RoutePoint,
+  type RouteSegment,
+} from "@/lib/barathon/routing";
 import type { BarathonDetail } from "@/lib/barathon/types";
 import { localInputToUtcIso, parseLocalDateTimeValue } from "@/lib/dateTime";
 import { WebApiError } from "@/lib/webSession";
 
 type Stop = Venue & { key: number };
 type Mode = NonNullable<BarathonDetail["invitation_mode"]>;
+type MobileTab = "search" | "map" | "stops";
 
 const STEPS = ["Configuration", "Parcours", "Récapitulatif"] as const;
 
+const MODE_LABELS: Record<Mode, string> = {
+  open_code: "Code ouvert",
+  manual_approval: "Validation manuelle",
+  closed: "Fermé",
+};
+
 export default function CreatePage() {
-  return <MemberSpace>{props => <Planner {...props} />}</MemberSpace>;
+  return <MemberSpace>{(props) => <Planner {...props} />}</MemberSpace>;
 }
 
 function Planner({ user, onSessionLost }: MemberProps) {
   const router = useRouter();
   const [step, setStep] = useState(0);
+  const [mobileTab, setMobileTab] = useState<MobileTab>("search");
   const [name, setName] = useState("");
   const [start, setStart] = useState("");
   const [duration, setDuration] = useState(45);
   const [travel, setTravel] = useState(10);
   const [mode, setMode] = useState<Mode>("open_code");
   const [stops, setStops] = useState<Stop[]>([]);
-  const routeStops = useMemo(
-    () => stops.map((stop, index) => ({ ...stop, id: stop.key + 1, stop_order: index + 1, is_completed: false })),
-    [stops],
-  );
+
+  // Shared map & search state (RAM only for personal GPS)
+  const [city, setCity] = useState<CityOption | null>(null);
+  const [candidates, setCandidates] = useState<Venue[]>([]);
+  const [viewportCenter, setViewportCenter] = useState<LatLng | null>(null);
+  const [localPosition, setLocalPosition] = useState<LatLng | null>(null);
+  const [highlightedKey, setHighlightedKey] = useState<string | null>(null);
+  const [walkingSegments, setWalkingSegments] = useState<Record<string, RouteSegment>>({});
+
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   const [unknown, setUnknown] = useState(false);
   const mutation = useRef<AbortController | null>(null);
   const created = useRef(false);
   const nextKey = useRef(0);
-  useEffect(() => () => mutation.current?.abort(), []);
-  const minutes = stops.length * duration + Math.max(0, stops.length - 1) * travel;
+  const routeSeqRef = useRef(0);
 
-  function move(index: number, offset: number) {
-    setStops(previous => {
+  useEffect(() => () => mutation.current?.abort(), []);
+
+  const routePoints = useMemo<RoutePoint[]>(
+    () =>
+      stops.map((stop) => ({
+        id: String(stop.key),
+        latitude: stop.latitude,
+        longitude: stop.longitude,
+      })),
+    [stops],
+  );
+
+  // Fetch real walking routes asynchronously when explicitly enabled
+  useEffect(() => {
+    if (!WALKING_ROUTING_ENABLED || routePoints.length < 2) return;
+    const seq = ++routeSeqRef.current;
+    void fetchWalkingRoutes(routePoints).then((map) => {
+      if (routeSeqRef.current !== seq) return;
+      setWalkingSegments(map);
+    });
+  }, [routePoints]);
+
+  const segments = useMemo<RouteSegment[]>(() => {
+    if (routePoints.length < 2) return [];
+    return routePoints.slice(0, -1).map((from, i) => {
+      const to = routePoints[i + 1];
+      const key = getRouteSegmentKey(from, to);
+      return walkingSegments[key] ?? buildStraightLineSegment(from, to);
+    });
+  }, [routePoints, walkingSegments]);
+
+  const mapStops = useMemo(
+    () => stops.map((stop) => ({ ...stop, id: stop.key })),
+    [stops],
+  );
+  const summary = useMemo(() => summarizeRoute(segments), [segments]);
+  const minutes = stops.length * duration + Math.max(0, stops.length - 1) * travel;
+  const parsedStart = parseLocalDateTimeValue(start);
+  const focusCenter = useMemo<LatLng | null>(
+    () => (city ? { latitude: city.latitude, longitude: city.longitude } : null),
+    [city],
+  );
+
+  function addVenue(venue: Venue) {
+    setStops((previous) => {
+      if (previous.length >= 50 || previous.some((s) => isSameVenue(s, venue))) {
+        return previous;
+      }
+      const key = nextKey.current++;
+      return [...previous, { ...venue, key }];
+    });
+  }
+
+  function removeVenue(venue: { name: string; latitude: number; longitude: number }) {
+    setStops((previous) => previous.filter((item) => !isSameVenue(item, venue)));
+  }
+
+  function removeStopById(id: string | number) {
+    setStops((previous) => previous.filter((item) => String(item.key) !== String(id)));
+  }
+
+  function moveStop(fromIndex: number, toIndex: number) {
+    setStops((previous) => {
+      if (
+        fromIndex < 0 ||
+        toIndex < 0 ||
+        fromIndex >= previous.length ||
+        toIndex >= previous.length ||
+        fromIndex === toIndex
+      ) {
+        return previous;
+      }
       const copy = [...previous];
-      [copy[index], copy[index + offset]] = [copy[index + offset], copy[index]];
+      const [moved] = copy.splice(fromIndex, 1);
+      copy.splice(toIndex, 0, moved);
       return copy;
     });
+  }
+
+  function handleOptimize() {
+    setStops((previous) => (previous.length >= 3 ? optimizeStopOrder(previous) : previous));
   }
 
   async function create() {
@@ -75,8 +188,8 @@ function Planner({ user, onSessionLost }: MemberProps) {
           travel_time_between_bars_minutes: travel,
           invitation_mode: mode,
           participant_user_ids: [],
-          stops: stops.map(({ name, stop_type, latitude, longitude }, index) => ({
-            name,
+          stops: stops.map(({ name: stopName, stop_type, latitude, longitude }, index) => ({
+            name: stopName,
             stop_type,
             latitude,
             longitude,
@@ -90,8 +203,9 @@ function Planner({ user, onSessionLost }: MemberProps) {
       router.replace(`/app/planned/${item.id}`);
     } catch (err) {
       if (err instanceof WebApiError && err.status === 401) onSessionLost();
-      else if (err instanceof WebApiError && err.status >= 400 && err.status < 500 && err.status !== 408) setError(err.message);
-      else {
+      else if (err instanceof WebApiError && err.status >= 400 && err.status < 500 && err.status !== 408) {
+        setError(err.message);
+      } else {
         setUnknown(true);
         setError("Résultat de création incertain. Vérifie tes barathons avant toute nouvelle création.");
       }
@@ -101,13 +215,15 @@ function Planner({ user, onSessionLost }: MemberProps) {
     }
   }
 
-  const parsedStart = parseLocalDateTimeValue(start);
-
   return (
-    <main className="pr-content grid content-start gap-4">
+    <main className="pr-content flex flex-col gap-4">
+      {/* Header & step indicator */}
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
-          <Link href="/app" className="inline-flex items-center gap-1 text-xs font-semibold text-rose-400 hover:text-rose-300">
+          <Link
+            href="/app"
+            className="inline-flex items-center gap-1 text-xs font-semibold text-rose-400 hover:text-rose-300"
+          >
             <ArrowLeft size={13} aria-hidden /> Mes barathons
           </Link>
           <h1 className="pr-title mt-1">Créer un barathon</h1>
@@ -128,7 +244,7 @@ function Planner({ user, onSessionLost }: MemberProps) {
                       : "border-slate-800 bg-slate-900 text-slate-400"
                 }`}
               >
-                <span className="inline-flex h-4 w-4 items-center justify-center rounded-full bg-slate-950/60 text-[10px]">
+                <span className="inline-flex size-4 items-center justify-center rounded-full bg-slate-950/60 text-[10px]">
                   {done ? <Check size={10} aria-hidden /> : index + 1}
                 </span>
                 <span className="hidden sm:inline">{label}</span>
@@ -139,218 +255,363 @@ function Planner({ user, onSessionLost }: MemberProps) {
       </div>
 
       {error && (
-        <p role="alert" className="rounded-xl border border-rose-500/35 bg-rose-500/10 px-3 py-2 text-sm text-rose-200">
+        <p
+          role="alert"
+          className="rounded-xl border border-rose-500/35 bg-rose-500/10 px-3 py-2 text-sm text-rose-200"
+        >
           {error}
         </p>
       )}
 
+      {/* Step 0: Configuration + contextual desktop preview */}
       {step === 0 && (
-        <form
-          className="pr-card grid max-w-2xl gap-4"
-          onSubmit={event => {
-            event.preventDefault();
-            try {
-              localInputToUtcIso(start);
-            } catch (err) {
-              setError(err instanceof Error ? err.message : "Choisis une date et une heure de début valides.");
-              return;
-            }
-            setError("");
-            setStep(1);
-          }}
-        >
-          <label className="grid gap-1 text-sm font-medium text-slate-200">
-            Nom du barathon
-            <input
-              className="pr-field"
-              placeholder="Ex. Tournée du Marais"
-              required
-              maxLength={255}
-              value={name}
-              onChange={event => setName(event.target.value)}
-            />
-          </label>
-          <div className="grid gap-1">
-            <label htmlFor="create-start-dt" className="text-sm font-medium text-slate-200">
-              Date et heure de début
-            </label>
-            <DateTimePicker
-              id="create-start-dt"
-              required
-              value={start}
-              onChange={val => {
-                setStart(val);
-                if (error) setError("");
-              }}
-            />
-          </div>
-          <div className="grid gap-3 sm:grid-cols-3">
-            <label className="grid gap-1 text-sm font-medium text-slate-200">
-              Durée / étape (min)
+        <div className="grid items-start gap-4 lg:grid-cols-[minmax(0,1.4fr)_minmax(0,1fr)]">
+          <form
+            className="pr-card flex flex-col gap-4"
+            onSubmit={(event) => {
+              event.preventDefault();
+              try {
+                localInputToUtcIso(start);
+              } catch (err) {
+                setError(
+                  err instanceof Error
+                    ? err.message
+                    : "Choisis une date et une heure de début valides.",
+                );
+                return;
+              }
+              setError("");
+              setStep(1);
+            }}
+          >
+            <label className="flex flex-col gap-1 text-sm font-medium text-slate-200">
+              Nom du barathon
               <input
-                className="pr-field tabular-nums"
-                type="number"
-                min={1}
-                max={1440}
+                className="pr-field"
+                placeholder="Ex. Tournée du Marais"
                 required
-                value={duration}
-                onChange={event => setDuration(event.target.valueAsNumber)}
+                maxLength={255}
+                value={name}
+                onChange={(event) => setName(event.target.value)}
               />
             </label>
-            <label className="grid gap-1 text-sm font-medium text-slate-200">
-              Trajet (min)
-              <input
-                className="pr-field tabular-nums"
-                type="number"
-                min={0}
-                max={1440}
+            <div className="flex flex-col gap-1">
+              <label htmlFor="create-start-dt" className="text-sm font-medium text-slate-200">
+                Date et heure de début
+              </label>
+              <DateTimePicker
+                id="create-start-dt"
                 required
-                value={travel}
-                onChange={event => setTravel(event.target.valueAsNumber)}
+                value={start}
+                onChange={(val) => {
+                  setStart(val);
+                  if (error) setError("");
+                }}
               />
-            </label>
-            <label className="grid gap-1 text-sm font-medium text-slate-200">
-              Mode d’admission
-              <select className="pr-field" value={mode} onChange={event => setMode(event.target.value as Mode)}>
-                <option value="open_code">Code ouvert</option>
-                <option value="manual_approval">Validation manuelle</option>
-                <option value="closed">Fermé</option>
-              </select>
-            </label>
-          </div>
-          <div className="flex flex-wrap justify-end gap-2 border-t border-slate-800/80 pt-3">
-            <Button type="submit" variant="primary" disabled={!name.trim()}>
-              Préparer le parcours
-            </Button>
-          </div>
-        </form>
+            </div>
+            <div className="grid gap-3 sm:grid-cols-3">
+              <label className="flex flex-col gap-1 text-sm font-medium text-slate-200">
+                Durée / étape (min)
+                <input
+                  className="pr-field tabular-nums"
+                  type="number"
+                  min={1}
+                  max={1440}
+                  required
+                  value={duration}
+                  onChange={(event) => setDuration(event.target.valueAsNumber)}
+                />
+              </label>
+              <label className="flex flex-col gap-1 text-sm font-medium text-slate-200">
+                Trajet (min)
+                <input
+                  className="pr-field tabular-nums"
+                  type="number"
+                  min={0}
+                  max={1440}
+                  required
+                  value={travel}
+                  onChange={(event) => setTravel(event.target.valueAsNumber)}
+                />
+              </label>
+              <label className="flex flex-col gap-1 text-sm font-medium text-slate-200">
+                Mode d’admission
+                <select
+                  className="pr-field"
+                  value={mode}
+                  onChange={(event) => setMode(event.target.value as Mode)}
+                >
+                  <option value="open_code">Code ouvert</option>
+                  <option value="manual_approval">Validation manuelle</option>
+                  <option value="closed">Fermé</option>
+                </select>
+              </label>
+            </div>
+            <div className="flex flex-wrap justify-end gap-2 border-t border-slate-800/80 pt-3">
+              <Button type="submit" variant="primary" disabled={!name.trim()}>
+                Préparer le parcours
+              </Button>
+            </div>
+          </form>
+
+          {/* Contextual preview card */}
+          <aside className="pr-card flex flex-col gap-3 border-slate-800/90 bg-slate-900/75 lg:sticky lg:top-20">
+            <div className="flex items-start justify-between gap-2">
+              <div className="min-w-0">
+                <p className="text-[11px] font-bold uppercase tracking-wider text-rose-400">
+                  Aperçu du barathon
+                </p>
+                <h2 className="mt-1 truncate text-lg font-black text-white">
+                  {name.trim() || "Nouveau barathon"}
+                </h2>
+              </div>
+              <Badge variant="upcoming">{MODE_LABELS[mode]}</Badge>
+            </div>
+
+            <dl className="flex flex-col gap-2.5 border-t border-slate-800/80 pt-3 text-sm">
+              <div className="flex items-center justify-between gap-2">
+                <dt className="flex items-center gap-1.5 text-slate-400">
+                  <CalendarDays className="size-4 text-rose-400" aria-hidden /> Départ
+                </dt>
+                <dd className="text-right font-semibold text-slate-100 tabular-nums">
+                  {parsedStart
+                    ? parsedStart.toLocaleString("fr-FR", {
+                        dateStyle: "medium",
+                        timeStyle: "short",
+                      })
+                    : "À définir"}
+                </dd>
+              </div>
+              <div className="flex items-center justify-between gap-2">
+                <dt className="flex items-center gap-1.5 text-slate-400">
+                  <Clock className="size-4 text-violet-400" aria-hidden /> Rythme
+                </dt>
+                <dd className="font-semibold text-slate-100 tabular-nums">
+                  {Number.isFinite(duration) ? duration : 0} min / bar ·{" "}
+                  {Number.isFinite(travel) ? travel : 0} min trajet
+                </dd>
+              </div>
+              <div className="flex items-center justify-between gap-2">
+                <dt className="flex items-center gap-1.5 text-slate-400">
+                  <Route className="size-4 text-amber-400" aria-hidden /> Étapes
+                </dt>
+                <dd className="font-semibold text-slate-100 tabular-nums">
+                  {stops.length > 0 ? `${stops.length} sélectionnée${stops.length > 1 ? "s" : ""}` : "À choisir"}
+                </dd>
+              </div>
+              <div className="flex items-center justify-between gap-2">
+                <dt className="flex items-center gap-1.5 text-slate-400">
+                  <Shield className="size-4 text-slate-400" aria-hidden /> Accès
+                </dt>
+                <dd className="font-semibold text-slate-100">{MODE_LABELS[mode]}</dd>
+              </div>
+              {city && (
+                <div className="flex items-center justify-between gap-2">
+                  <dt className="flex items-center gap-1.5 text-slate-400">
+                    <MapPin className="size-4 text-emerald-400" aria-hidden /> Ville
+                  </dt>
+                  <dd className="font-semibold text-slate-100">{city.name}</dd>
+                </div>
+              )}
+            </dl>
+
+            <p className="rounded-xl border border-slate-800 bg-slate-950/60 px-3 py-2 text-xs text-slate-400">
+              À l’étape suivante, choisis ta ville et compose ton parcours directement depuis la
+              recherche ou la carte interactive.
+            </p>
+          </aside>
+        </div>
       )}
 
+      {/* Step 1: Map-centric route builder */}
       {step === 1 && (
-        <div className="grid gap-4 md:grid-cols-2">
-          <VenueSearch
-            onSessionLost={onSessionLost}
-            disabled={stops.length >= 50}
-            onSelect={venue => {
-              const key = nextKey.current++;
-              setStops(previous => [...previous, { ...venue, key }]);
-            }}
-          />
-          <section className="pr-card grid content-start gap-3">
-            <div className="flex items-center justify-between gap-2">
-              <h2 className="text-base font-bold text-white">Ton parcours</h2>
-              <Badge variant="upcoming">
-                <Clock size={12} aria-hidden /> {minutes} min
-              </Badge>
+        <div className="flex flex-col gap-3">
+          {/* Mobile quick-switcher */}
+          <div
+            role="tablist"
+            aria-label="Vues de création du parcours"
+            className="grid grid-cols-3 gap-1 rounded-xl border border-slate-800 bg-slate-900 p-1 lg:hidden"
+          >
+            <button
+              type="button"
+              role="tab"
+              aria-selected={mobileTab === "search"}
+              onClick={() => setMobileTab("search")}
+              className={`inline-flex min-h-9 cursor-pointer items-center justify-center gap-1.5 rounded-lg text-xs font-semibold transition-colors ${
+                mobileTab === "search" ? "bg-rose-500/20 text-rose-200" : "text-slate-400"
+              }`}
+            >
+              <Search className="size-3.5" aria-hidden /> Recherche
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={mobileTab === "map"}
+              onClick={() => setMobileTab("map")}
+              className={`inline-flex min-h-9 cursor-pointer items-center justify-center gap-1.5 rounded-lg text-xs font-semibold transition-colors ${
+                mobileTab === "map" ? "bg-rose-500/20 text-rose-200" : "text-slate-400"
+              }`}
+            >
+              <MapPin className="size-3.5" aria-hidden /> Carte
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={mobileTab === "stops"}
+              onClick={() => setMobileTab("stops")}
+              className={`inline-flex min-h-9 cursor-pointer items-center justify-center gap-1.5 rounded-lg text-xs font-semibold transition-colors ${
+                mobileTab === "stops" ? "bg-rose-500/20 text-rose-200" : "text-slate-400"
+              }`}
+            >
+              <Route className="size-3.5" aria-hidden /> Étapes ({stops.length})
+            </button>
+          </div>
+
+          <div className="grid items-start gap-4 lg:grid-cols-[minmax(0,430px)_minmax(0,1fr)]">
+            {/* Left panel: Search & ordered timeline */}
+            <div className="flex flex-col gap-4">
+              <div className={mobileTab === "search" ? "block" : "hidden lg:block"}>
+                <VenueSearch
+                  onSessionLost={onSessionLost}
+                  disabled={stops.length >= 50}
+                  selectedStops={stops}
+                  city={city}
+                  onCityChange={setCity}
+                  viewportCenter={viewportCenter}
+                  onResultsChange={setCandidates}
+                  onLocalPositionChange={setLocalPosition}
+                  highlightedKey={highlightedKey}
+                  onHighlight={setHighlightedKey}
+                  onSelect={addVenue}
+                  onRemoveVenue={removeVenue}
+                />
+              </div>
+
+              <section
+                className={`pr-card flex flex-col gap-3 ${
+                  mobileTab === "stops" ? "flex" : "hidden lg:flex"
+                }`}
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <h2 className="text-base font-bold text-white">
+                    Ton parcours ({stops.length})
+                  </h2>
+                  <Badge variant="upcoming">
+                    <Clock size={12} aria-hidden /> {minutes} min
+                  </Badge>
+                </div>
+
+                <RouteTimeline
+                  stops={mapStops}
+                  segments={segments}
+                  mode="edit"
+                  highlightedKey={highlightedKey}
+                  onHighlight={setHighlightedKey}
+                  onMove={moveStop}
+                  onRemove={(stop) => removeStopById(stop.id)}
+                  onOptimize={handleOptimize}
+                />
+              </section>
             </div>
-            {!stops.length ? (
-              <p className="text-sm text-slate-400">Ajoute au moins 2 établissements pour composer le parcours.</p>
-            ) : (
-              <ol className="divide-y divide-slate-800/80">
-                {stops.map((stop, index) => (
-                  <li key={stop.key} className="flex items-center justify-between gap-2 py-2.5 first:pt-0 last:pb-0">
-                    <span className="min-w-0 truncate text-sm font-semibold text-white">
-                      <span className="mr-2 inline-flex h-5 w-5 items-center justify-center rounded-full bg-slate-800 text-[11px] font-bold text-rose-300">
-                        {index + 1}
-                      </span>
-                      {stop.name}
-                    </span>
-                    <div className="flex shrink-0 items-center gap-1">
-                      <Button
-                        type="button"
-                        variant="ghost"
-                        size="icon"
-                        className="h-8 w-8"
-                        disabled={index === 0}
-                        onClick={() => move(index, -1)}
-                        aria-label={`Monter ${stop.name}`}
-                      >
-                        <ArrowUp size={14} aria-hidden />
-                      </Button>
-                      <Button
-                        type="button"
-                        variant="ghost"
-                        size="icon"
-                        className="h-8 w-8"
-                        disabled={index === stops.length - 1}
-                        onClick={() => move(index, 1)}
-                        aria-label={`Descendre ${stop.name}`}
-                      >
-                        <ArrowDown size={14} aria-hidden />
-                      </Button>
-                      <Button
-                        type="button"
-                        variant="ghost"
-                        size="icon"
-                        className="h-8 w-8 text-rose-300 hover:bg-rose-500/15 hover:text-rose-200"
-                        onClick={() => setStops(previous => previous.filter(item => item.key !== stop.key))}
-                        aria-label={`Retirer ${stop.name}`}
-                      >
-                        <Trash2 size={14} aria-hidden />
-                      </Button>
-                    </div>
-                  </li>
-                ))}
-              </ol>
-            )}
-            <div className="flex flex-wrap justify-between gap-2 border-t border-slate-800/80 pt-3">
-              <Button type="button" onClick={() => setStep(0)}>Retour</Button>
+
+            {/* Prominent central/right sticky interactive map */}
+            <div
+              className={`${
+                mobileTab === "map" ? "block" : "hidden lg:block"
+              } lg:sticky lg:top-20`}
+            >
+              <PlanningMap
+                stops={mapStops}
+                candidates={candidates}
+                segments={segments}
+                focusCenter={focusCenter}
+                localPosition={localPosition}
+                highlightedKey={highlightedKey}
+                editable
+                heightClassName="h-[420px] lg:h-[620px]"
+                onAddCandidate={addVenue}
+                onRemoveStop={(stop) => removeStopById(stop.id)}
+                onHighlight={setHighlightedKey}
+                onViewportChange={setViewportCenter}
+              />
+            </div>
+          </div>
+
+          {/* Step navigation bar */}
+          <div className="pr-card flex flex-wrap items-center justify-between gap-2">
+            <Button type="button" onClick={() => setStep(0)}>
+              Retour
+            </Button>
+            <div className="flex flex-wrap items-center gap-3">
+              {stops.length >= 2 && (
+                <span className="hidden items-center gap-1.5 text-xs text-slate-300 sm:inline-flex">
+                  <Footprints className="size-3.5 text-rose-400" aria-hidden />
+                  {formatDistance(summary.totalDistanceMeters)} ·{" "}
+                  {formatWalkingMinutes(summary.totalDurationMinutes)}
+                </span>
+              )}
               <Button
                 type="button"
                 variant="primary"
                 disabled={stops.length < 2}
-                onClick={() => { setError(""); setStep(2); }}
+                onClick={() => {
+                  setError("");
+                  setStep(2);
+                }}
               >
-                Voir le récapitulatif
+                Voir le récapitulatif ({stops.length})
               </Button>
             </div>
-          </section>
-          {routeStops.length > 0 && (
-            <div className="md:col-span-2">
-              <GuestBarathonMap planning stops={routeStops} currentStopId={null} friendsLocations={{}} localPosition={null} />
-            </div>
-          )}
+          </div>
         </div>
       )}
 
+      {/* Step 2: Recap + chronological timeline + map preview */}
       {step === 2 && (
-        <section className="pr-card grid max-w-2xl gap-4">
-          <div className="flex flex-wrap items-start justify-between gap-2">
-            <div>
-              <h2 className="text-xl font-black text-white">{name}</h2>
-              <p className="mt-1 text-sm text-slate-300">
-                {parsedStart ? parsedStart.toLocaleString("fr-FR") : "—"} · {minutes} min estimées
-              </p>
+        <div className="grid items-start gap-4 lg:grid-cols-[minmax(0,1.2fr)_minmax(0,1fr)]">
+          <section className="pr-card flex flex-col gap-4">
+            <div className="flex flex-wrap items-start justify-between gap-2">
+              <div className="min-w-0">
+                <h2 className="truncate text-xl font-black text-white">{name}</h2>
+                <p className="mt-1 text-sm text-slate-300">
+                  {parsedStart ? parsedStart.toLocaleString("fr-FR") : "—"} · {minutes} min au total
+                </p>
+              </div>
+              <Badge variant="upcoming">{MODE_LABELS[mode]}</Badge>
             </div>
-            <Badge variant="upcoming">
-              {mode === "open_code" ? "Code ouvert" : mode === "closed" ? "Fermé" : "Validation manuelle"}
-            </Badge>
-          </div>
-          <ol className="divide-y divide-slate-800/80 rounded-xl border border-slate-800 bg-slate-950/60 px-3">
-            {stops.map((stop, idx) => (
-              <li key={stop.key} className="flex items-center gap-2.5 py-2 text-sm text-slate-100">
-                <span className="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-full bg-slate-800 text-[11px] font-bold text-rose-300">
-                  {idx + 1}
-                </span>
-                <span className="truncate font-medium">{stop.name}</span>
-              </li>
-            ))}
-          </ol>
-          <div className="flex flex-wrap justify-between gap-2 border-t border-slate-800/80 pt-3">
-            {unknown ? (
-              <Button asChild>
-                <Link href="/app">Vérifier mes barathons</Link>
+
+            <RouteTimeline
+              stops={mapStops}
+              segments={segments}
+              mode="readonly"
+              highlightedKey={highlightedKey}
+              onHighlight={setHighlightedKey}
+            />
+
+            <div className="flex flex-wrap justify-between gap-2 border-t border-slate-800/80 pt-3">
+              {unknown ? (
+                <Button asChild>
+                  <Link href="/app">Vérifier mes barathons</Link>
+                </Button>
+              ) : (
+                <Button type="button" disabled={busy} onClick={() => setStep(1)}>
+                  Modifier le parcours
+                </Button>
+              )}
+              <Button type="button" variant="primary" disabled={busy || unknown} onClick={create}>
+                {busy ? "Création…" : "Confirmer la création"}
               </Button>
-            ) : (
-              <Button type="button" disabled={busy} onClick={() => setStep(1)}>
-                Modifier le parcours
-              </Button>
-            )}
-            <Button type="button" variant="primary" disabled={busy || unknown} onClick={create}>
-              {busy ? "Création…" : "Confirmer la création"}
-            </Button>
-          </div>
-        </section>
+            </div>
+          </section>
+
+          <PlanningMap
+            stops={mapStops}
+            segments={segments}
+            highlightedKey={highlightedKey}
+            onHighlight={setHighlightedKey}
+            heightClassName="h-[360px] lg:h-[460px]"
+          />
+        </div>
       )}
     </main>
   );

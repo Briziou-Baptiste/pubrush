@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useRef, useState, type FormEvent } from "react";
+import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import Link from "next/link";
 import { useParams, useRouter } from "next/navigation";
 import {
@@ -11,13 +11,14 @@ import {
   KeyRound,
   Play,
   Plus,
-  RefreshCw,
   Route,
   Share2,
   ShieldCheck,
   Users,
 } from "lucide-react";
 import MemberSpace, { type MemberProps } from "@/components/MemberSpace";
+import PlanningMap from "@/components/planning/PlanningMap";
+import RouteTimeline from "@/components/planning/RouteTimeline";
 import VenueSearch, { type Venue } from "@/components/planning/VenueSearch";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -32,15 +33,26 @@ import {
 } from "@/components/ui/dialog";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { request } from "@/lib/barathon/member";
+import {
+  buildStraightLineSegment,
+  fetchWalkingRoutes,
+  getRouteSegmentKey,
+  WALKING_ROUTING_ENABLED,
+  type RoutePoint,
+  type RouteSegment,
+} from "@/lib/barathon/routing";
 import type { BarathonDetail } from "@/lib/barathon/types";
 import { formatFrDateTime, formatLocalInputValue, localInputToUtcIso } from "@/lib/dateTime";
 import { WebApiError } from "@/lib/webSession";
 
-type StartConfig = { participants: { user_id: number; username: string }[]; roles: { id: number; name: string; description?: string }[] };
+type StartConfig = {
+  participants: { user_id: number; username: string }[];
+  roles: { id: number; name: string; description?: string }[];
+};
 
 export default function PlannedPage() {
   const { id } = useParams<{ id: string }>();
-  return <MemberSpace>{props => <Planned key={id} id={id} {...props} />}</MemberSpace>;
+  return <MemberSpace>{(props) => <Planned key={id} id={id} {...props} />}</MemberSpace>;
 }
 
 function Planned({ id, user, onSessionLost }: MemberProps & { id: string }) {
@@ -55,23 +67,65 @@ function Planned({ id, user, onSessionLost }: MemberProps & { id: string }) {
   const [assignments, setAssignments] = useState<Record<number, number>>({});
   const [targetStop, setTargetStop] = useState<number | "add" | null>(null);
   const [confirmStart, setConfirmStart] = useState<"simple" | "roles" | null>(null);
+  const [highlightedKey, setHighlightedKey] = useState<string | null>(null);
+  const [walkingSegments, setWalkingSegments] = useState<Record<string, RouteSegment>>({});
   const startTriggerRef = useRef<HTMLButtonElement | null>(null);
   const active = useRef<AbortController | null>(null);
+  const routeSeqRef = useRef(0);
 
   useEffect(() => {
     let current = true;
     const controller = new AbortController();
-    request<BarathonDetail>(`/barathons/${id}`, controller).then(item => {
-      if (!current) return;
-      setDetail(item);
-      setDate(formatLocalInputValue(item.start_datetime));
-    }).catch(err => {
-      if (!current) return;
-      if (err instanceof WebApiError && err.status === 401) onSessionLost();
-      else setError("Impossible de charger ce barathon.");
-    });
-    return () => { current = false; controller.abort(); active.current?.abort(); };
+    request<BarathonDetail>(`/barathons/${id}`, controller)
+      .then((item) => {
+        if (!current) return;
+        setDetail(item);
+        setDate(formatLocalInputValue(item.start_datetime));
+      })
+      .catch((err) => {
+        if (!current) return;
+        if (err instanceof WebApiError && err.status === 401) onSessionLost();
+        else setError("Impossible de charger ce barathon.");
+      });
+    return () => {
+      current = false;
+      controller.abort();
+      active.current?.abort();
+    };
   }, [id, revision, onSessionLost]);
+
+  const orderedStops = useMemo(
+    () => (detail ? [...detail.stops].sort((a, b) => a.stop_order - b.stop_order) : []),
+    [detail],
+  );
+
+  const routePoints = useMemo<RoutePoint[]>(
+    () =>
+      orderedStops.map((s) => ({
+        id: String(s.id),
+        latitude: s.latitude,
+        longitude: s.longitude,
+      })),
+    [orderedStops],
+  );
+
+  useEffect(() => {
+    if (!WALKING_ROUTING_ENABLED || routePoints.length < 2) return;
+    const seq = ++routeSeqRef.current;
+    void fetchWalkingRoutes(routePoints).then((map) => {
+      if (routeSeqRef.current !== seq) return;
+      setWalkingSegments(map);
+    });
+  }, [routePoints]);
+
+  const segments = useMemo<RouteSegment[]>(() => {
+    if (routePoints.length < 2) return [];
+    return routePoints.slice(0, -1).map((from, i) => {
+      const to = routePoints[i + 1];
+      const key = getRouteSegmentKey(from, to);
+      return walkingSegments[key] ?? buildStraightLineSegment(from, to);
+    });
+  }, [routePoints, walkingSegments]);
 
   async function loadStartConfig() {
     if (active.current) return;
@@ -100,16 +154,28 @@ function Planned({ id, user, onSessionLost }: MemberProps & { id: string }) {
     setBusy(true);
     setError("");
     try {
-      const data = withRoles && startConfig
-        ? { assignments: startConfig.participants.map(p => ({ user_id: p.user_id, role_id: assignments[p.user_id] })) }
-        : undefined;
-      await request(`/barathons/${id}/${withRoles ? "assign-roles-and-start" : "start"}`, controller, "POST", data, user.id);
+      const data =
+        withRoles && startConfig
+          ? {
+              assignments: startConfig.participants.map((p) => ({
+                user_id: p.user_id,
+                role_id: assignments[p.user_id],
+              })),
+            }
+          : undefined;
+      await request(
+        `/barathons/${id}/${withRoles ? "assign-roles-and-start" : "start"}`,
+        controller,
+        "POST",
+        data,
+        user.id,
+      );
       router.replace(`/app/active/${id}`);
     } catch (err) {
       if (err instanceof WebApiError && err.status === 401) onSessionLost();
       else {
         setError("Démarrage non confirmé. L’état est actualisé.");
-        setRevision(value => value + 1);
+        setRevision((value) => value + 1);
       }
     } finally {
       active.current = null;
@@ -149,7 +215,7 @@ function Planned({ id, user, onSessionLost }: MemberProps & { id: string }) {
       else {
         setError("Impossible de confirmer la modification. Les données sont actualisées.");
         setDetail(undefined);
-        setRevision(value => value + 1);
+        setRevision((value) => value + 1);
       }
     } finally {
       active.current = null;
@@ -167,13 +233,21 @@ function Planned({ id, user, onSessionLost }: MemberProps & { id: string }) {
     const route = targetStop === "add" ? "add" : `${targetStop}/replace`;
     const { name, latitude, longitude, stop_type } = venue;
     try {
-      await request(`/barathons/${id}/stops/${route}?planned_only=true`, controller, "POST", {
-        name,
-        latitude,
-        longitude,
-        stop_type,
-        ...(targetStop === "add" ? { position: "at_end" } : { reason: "Modification du parcours planifié" }),
-      }, user.id);
+      await request(
+        `/barathons/${id}/stops/${route}?planned_only=true`,
+        controller,
+        "POST",
+        {
+          name,
+          latitude,
+          longitude,
+          stop_type,
+          ...(targetStop === "add"
+            ? { position: "at_end" }
+            : { reason: "Modification du parcours planifié" }),
+        },
+        user.id,
+      );
       setNotice("Parcours modifié.");
     } catch (err) {
       if (err instanceof WebApiError && err.status === 401) onSessionLost();
@@ -183,7 +257,7 @@ function Planned({ id, user, onSessionLost }: MemberProps & { id: string }) {
       setBusy(false);
       setTargetStop(null);
       setDetail(undefined);
-      setRevision(value => value + 1);
+      setRevision((value) => value + 1);
     }
   }
 
@@ -201,14 +275,16 @@ function Planned({ id, user, onSessionLost }: MemberProps & { id: string }) {
     }
   }
 
-  const orderedStops = detail ? [...detail.stops].sort((a, b) => a.stop_order - b.stop_order) : [];
   const canManage = detail && detail.status === "planned" && detail.created_by_user_id === user.id;
 
   return (
-    <main className="pr-content grid content-start gap-4">
+    <main className="pr-content flex flex-col gap-4">
       <div className="flex flex-wrap items-end justify-between gap-3">
         <div className="min-w-0">
-          <Link href="/app" className="inline-flex items-center gap-1 text-xs font-semibold text-rose-400 hover:text-rose-300">
+          <Link
+            href="/app"
+            className="inline-flex items-center gap-1 text-xs font-semibold text-rose-400 hover:text-rose-300"
+          >
             <ArrowLeft size={13} aria-hidden /> Mes barathons
           </Link>
           <h1 className="pr-title mt-1 truncate">{detail?.name ?? "Barathon planifié"}</h1>
@@ -218,17 +294,25 @@ function Planned({ id, user, onSessionLost }: MemberProps & { id: string }) {
                 <CalendarDays size={12} aria-hidden /> {formatFrDateTime(detail.start_datetime)}
               </Badge>
               <Badge variant="muted">
-                <Clock size={12} aria-hidden /> {detail.max_time_in_bar_minutes} min / bar · {detail.travel_time_between_bars_minutes} min trajet
+                <Clock size={12} aria-hidden /> {detail.max_time_in_bar_minutes} min / bar ·{" "}
+                {detail.travel_time_between_bars_minutes} min trajet
               </Badge>
               <Badge variant="muted">
-                <Route size={12} aria-hidden /> {orderedStops.length} étape{orderedStops.length > 1 ? "s" : ""}
+                <Route size={12} aria-hidden /> {orderedStops.length} étape
+                {orderedStops.length > 1 ? "s" : ""}
               </Badge>
             </div>
           )}
         </div>
         {canManage && (
           <div className="flex flex-wrap gap-2">
-            <Button type="button" size="sm" variant="outline" disabled={busy} onClick={() => void loadStartConfig()}>
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              disabled={busy}
+              onClick={() => void loadStartConfig()}
+            >
               <ShieldCheck size={14} aria-hidden /> Rôles
             </Button>
             <Button
@@ -236,7 +320,7 @@ function Planned({ id, user, onSessionLost }: MemberProps & { id: string }) {
               size="sm"
               variant="primary"
               disabled={busy}
-              onClick={event => {
+              onClick={(event) => {
                 startTriggerRef.current = event.currentTarget;
                 setConfirmStart("simple");
               }}
@@ -248,49 +332,78 @@ function Planned({ id, user, onSessionLost }: MemberProps & { id: string }) {
       </div>
 
       {error && (
-        <p role="alert" className="rounded-xl border border-rose-500/35 bg-rose-500/10 px-3 py-2 text-sm text-rose-200">
+        <p
+          role="alert"
+          className="rounded-xl border border-rose-500/35 bg-rose-500/10 px-3 py-2 text-sm text-rose-200"
+        >
           {error}
         </p>
       )}
       {notice && (
-        <p role="status" className="rounded-xl border border-emerald-500/30 bg-emerald-500/10 px-3 py-2 text-sm text-emerald-200">
+        <p
+          role="status"
+          className="rounded-xl border border-emerald-500/30 bg-emerald-500/10 px-3 py-2 text-sm text-emerald-200"
+        >
           {notice}
         </p>
       )}
-      {!detail && !error && <p role="status" className="text-sm text-slate-400">Chargement…</p>}
+      {!detail && !error && (
+        <p role="status" className="text-sm text-slate-400">
+          Chargement…
+        </p>
+      )}
 
       {canManage && (
         <>
           {startConfig && (
-            <section className="pr-card grid gap-3 border-violet-500/35 bg-violet-500/5">
+            <section className="pr-card flex flex-col gap-3 border-violet-500/35 bg-violet-500/5">
               <div className="flex items-center justify-between gap-2">
                 <h2 className="flex items-center gap-2 text-base font-bold text-white">
-                  <ShieldCheck size={16} className="text-violet-400" aria-hidden /> Attribution des rôles
+                  <ShieldCheck size={16} className="text-violet-400" aria-hidden /> Attribution des
+                  rôles
                 </h2>
-                <Button type="button" size="sm" variant="ghost" disabled={busy} onClick={() => setStartConfig(undefined)}>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="ghost"
+                  disabled={busy}
+                  onClick={() => setStartConfig(undefined)}
+                >
                   Fermer
                 </Button>
               </div>
               {startConfig.roles.length < startConfig.participants.length ? (
-                <p className="text-sm text-amber-200">Pas assez de rôles disponibles pour tous les participants.</p>
+                <p className="text-sm text-amber-200">
+                  Pas assez de rôles disponibles pour tous les participants.
+                </p>
               ) : (
                 <>
                   <div className="grid gap-3 sm:grid-cols-2">
-                    {startConfig.participants.map(p => (
-                      <label key={p.user_id} className="grid gap-1 text-sm font-medium text-slate-200">
+                    {startConfig.participants.map((p) => (
+                      <label
+                        key={p.user_id}
+                        className="flex flex-col gap-1 text-sm font-medium text-slate-200"
+                      >
                         {p.username}
                         <select
                           className="pr-field"
                           value={assignments[p.user_id] ?? ""}
                           disabled={busy}
-                          onChange={event => setAssignments(prev => ({ ...prev, [p.user_id]: Number(event.target.value) }))}
+                          onChange={(event) =>
+                            setAssignments((prev) => ({
+                              ...prev,
+                              [p.user_id]: Number(event.target.value),
+                            }))
+                          }
                         >
                           <option value="">Choisir un rôle</option>
-                          {startConfig.roles.map(role => (
+                          {startConfig.roles.map((role) => (
                             <option
                               key={role.id}
                               value={role.id}
-                              disabled={Object.entries(assignments).some(([uid, val]) => Number(uid) !== p.user_id && val === role.id)}
+                              disabled={Object.entries(assignments).some(
+                                ([uid, val]) => Number(uid) !== p.user_id && val === role.id,
+                              )}
                             >
                               {role.name}
                             </option>
@@ -306,10 +419,10 @@ function Planned({ id, user, onSessionLost }: MemberProps & { id: string }) {
                       variant="primary"
                       disabled={
                         busy ||
-                        startConfig.participants.some(p => !assignments[p.user_id]) ||
+                        startConfig.participants.some((p) => !assignments[p.user_id]) ||
                         new Set(Object.values(assignments)).size !== startConfig.participants.length
                       }
-                      onClick={event => {
+                      onClick={(event) => {
                         startTriggerRef.current = event.currentTarget;
                         setConfirmStart("roles");
                       }}
@@ -322,9 +435,9 @@ function Planned({ id, user, onSessionLost }: MemberProps & { id: string }) {
             </section>
           )}
 
-          <div className="grid items-start gap-4 lg:grid-cols-[minmax(0,1.4fr)_minmax(0,1fr)]">
-            {/* Left column: Route & Venue search */}
-            <section className="pr-card grid gap-3">
+          <div className="grid items-start gap-4 lg:grid-cols-[minmax(0,1.25fr)_minmax(0,1fr)]">
+            {/* Left column: Chronological route timeline */}
+            <section className="pr-card flex flex-col gap-3">
               <div className="flex items-center justify-between gap-2">
                 <h2 className="flex items-center gap-2 text-base font-bold text-white">
                   <Route size={16} className="text-rose-400" aria-hidden /> Parcours
@@ -339,34 +452,27 @@ function Planned({ id, user, onSessionLost }: MemberProps & { id: string }) {
                   <Plus size={14} aria-hidden /> Ajouter une étape
                 </Button>
               </div>
-              <ol className="divide-y divide-slate-800/80">
-                {orderedStops.map((stop, idx) => (
-                  <li key={stop.id} className="flex items-center justify-between gap-3 py-2.5 first:pt-0 last:pb-0">
-                    <div className="flex min-w-0 items-center gap-2.5">
-                      <span className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-slate-800 text-xs font-bold text-rose-300">
-                        {idx + 1}
-                      </span>
-                      <span className="truncate text-sm font-semibold text-white">{stop.name}</span>
-                    </div>
-                    <Button
-                      type="button"
-                      size="sm"
-                      variant="ghost"
-                      className="shrink-0 text-slate-300 hover:text-white"
-                      disabled={busy}
-                      aria-label={`Remplacer ${stop.name}`}
-                      onClick={() => setTargetStop(stop.id)}
-                    >
-                      <RefreshCw size={13} aria-hidden />
-                      <span className="hidden sm:inline">Remplacer</span>
-                    </Button>
-                  </li>
-                ))}
-              </ol>
+              <RouteTimeline
+                stops={orderedStops}
+                segments={segments}
+                mode="planned"
+                busy={busy}
+                highlightedKey={highlightedKey}
+                onHighlight={setHighlightedKey}
+                onReplace={(stop) => setTargetStop(Number(stop.id))}
+              />
             </section>
 
-            {/* Right column: Compact Tabs for Planification & Invitations */}
-            <div className="grid gap-4">
+            {/* Right column: Interactive map + Compact Tabs */}
+            <div className="flex flex-col gap-4">
+              <PlanningMap
+                stops={orderedStops}
+                segments={segments}
+                highlightedKey={highlightedKey}
+                onHighlight={setHighlightedKey}
+                heightClassName="h-[300px] sm:h-[340px]"
+              />
+
               <Tabs defaultValue="schedule" className="pr-card">
                 <TabsList className="grid w-full grid-cols-2">
                   <TabsTrigger value="schedule">
@@ -378,8 +484,8 @@ function Planned({ id, user, onSessionLost }: MemberProps & { id: string }) {
                 </TabsList>
 
                 <TabsContent value="schedule">
-                  <form className="grid gap-3" onSubmit={save}>
-                    <div className="grid gap-1">
+                  <form className="flex flex-col gap-3" onSubmit={save}>
+                    <div className="flex flex-col gap-1">
                       <label htmlFor="planned-start-dt" className="text-xs font-semibold text-slate-300">
                         Date et heure de début (heure locale)
                       </label>
@@ -399,11 +505,13 @@ function Planned({ id, user, onSessionLost }: MemberProps & { id: string }) {
                   </form>
                 </TabsContent>
 
-                <TabsContent value="invites" className="grid gap-3">
+                <TabsContent value="invites" className="flex flex-col gap-3">
                   {detail.invitation_mode !== "closed" && detail.join_code ? (
                     <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-500/30 bg-amber-500/10 px-3 py-2.5">
                       <div className="min-w-0">
-                        <p className="text-[11px] font-semibold uppercase tracking-wider text-amber-300">Code d’invitation</p>
+                        <p className="text-[11px] font-semibold uppercase tracking-wider text-amber-300">
+                          Code d’invitation
+                        </p>
                         <Link
                           className="font-mono text-base font-bold tracking-wider text-amber-200 hover:underline"
                           href={`/join/${encodeURIComponent(detail.join_code)}`}
@@ -421,7 +529,9 @@ function Planned({ id, user, onSessionLost }: MemberProps & { id: string }) {
                       </Button>
                     </div>
                   ) : (
-                    <p className="text-sm text-slate-400">Invitations fermées pour ce barathon.</p>
+                    <p className="text-sm text-slate-400">
+                      Invitations fermées pour ce barathon.
+                    </p>
                   )}
                   <Button asChild size="sm" variant="outline" className="w-full justify-center">
                     <Link href={`/participants?barathon=${id}`}>
@@ -434,27 +544,41 @@ function Planned({ id, user, onSessionLost }: MemberProps & { id: string }) {
           </div>
 
           {targetStop !== null && (
-            <div className="grid gap-2">
+            <div className="flex flex-col gap-2">
               <div className="flex items-center justify-between gap-2">
                 <p className="text-xs font-semibold text-slate-300">
-                  {targetStop === "add" ? "Ajouter une nouvelle étape" : "Choisir un bar de remplacement"}
+                  {targetStop === "add"
+                    ? "Ajouter une nouvelle étape"
+                    : "Choisir un bar de remplacement"}
                 </p>
-                <Button type="button" size="sm" variant="ghost" disabled={busy} onClick={() => setTargetStop(null)}>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="ghost"
+                  disabled={busy}
+                  onClick={() => setTargetStop(null)}
+                >
                   Annuler
                 </Button>
               </div>
               <VenueSearch
                 onSessionLost={onSessionLost}
                 disabled={busy}
+                selectedStops={orderedStops}
                 action={targetStop === "add" ? "Ajouter" : "Choisir"}
                 onSelect={changeStop}
               />
             </div>
           )}
 
-          <Dialog open={confirmStart !== null} onOpenChange={open => { if (!open) setConfirmStart(null); }}>
+          <Dialog
+            open={confirmStart !== null}
+            onOpenChange={(open) => {
+              if (!open) setConfirmStart(null);
+            }}
+          >
             <DialogContent
-              onCloseAutoFocus={event => {
+              onCloseAutoFocus={(event) => {
                 const target = startTriggerRef.current;
                 if (target && target.isConnected) {
                   event.preventDefault();

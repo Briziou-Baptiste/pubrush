@@ -1,0 +1,50 @@
+# PubRush — WEB-MAP-001 Qualification
+
+- **Base commit**: `347602d757a5dbf4ee9d6e54c37d6c751c711372` (merge PR #22 `feat/web-ux-001`, CI post-merge `50380014015` verte)
+- **Branch**: `feat/web-map-001`
+- **Main worktree preserved**: `fix/chrono-stable` intact
+- **Scope**: Recherche géographique, carte interactive MapLibre et parcours piétons pour la création (`/app/create`) et la planification (`/app/planned/[id]`), header mobile compact (`61 px`). Aucun déploiement VPS/EAS, aucun lot 4–5, aucun service payant.
+- **Verdict**: `READY_FOR_INDEPENDENT_REVIEW`
+
+## 1. Implémentation livrée
+
+- **Services réutilisés / adaptés** :
+  - `web/src/lib/barathon/routing.ts` : port fidèle de `mobile/src/features/create_barathon/services/routing.service.ts` (`createWalkingRouter`, file d’attente 1 100 ms, timeout 5 s, cache 5 min, `isSameVenue`, `optimizeStopOrder`, `summarizeRoute`). Routage OSRM/FOSSGIS désactivé par défaut en production (`NEXT_PUBLIC_WALKING_ROUTING_ENABLED !== "true"`).
+  - `web/src/lib/barathon/citySearch.ts` : autocomplétion ville Photon (free OSM, `referrerPolicy: "no-referrer"`, timeout 5 s) avec catalogue local de 16 villes françaises en secours et mémorisation de la seule préférence de ville (`pubrush:preferred-city:v1`).
+- **Composants UI/carte** :
+  - `web/src/components/planning/PlanningMap.tsx` : carte interactive MapLibre dédiée à la planification (marqueurs distincts candidats vs étapes numérotées, ajout/retrait depuis popups, surlignage bidirectionnel, segments pleins `walking` vs pointillés `straight_line`, attribution sombre sans chevauchement). `GuestBarathonMap.tsx` et son pare-feu de périmètre restent intacts.
+  - `web/src/components/planning/VenueSearch.tsx` : sélecteur de ville avec autocomplétion clavier, recherche contextuelle (`lat`/`lon`), ancrage (`Ville`, `Zone visible`, `Dernier bar`, `Ma position`), consentement explicite géolocalisation (RAM uniquement), rayon configurable (`400 m` à `2 km`), `AbortController` + garde contre réponses obsolètes, notices de mode dégradé.
+  - `web/src/components/planning/RouteTimeline.tsx` : chronologie des étapes avec distances/durées par segment et total, distinction explicite `Piéton réel` vs `Estimation (vol d’oiseau)`, glisser-déposer + alternatives accessibles (`Monter`, `Descendre`, `Retirer`), optimisation approximative optionnelle.
+  - `web/src/components/MemberSpace.tsx` : header mobile compact (`61 px`) avec logo + avatar + menu regroupant navigation secondaire et administration.
+- **Pages mises à jour** :
+  - `web/src/app/app/create/page.tsx` : étape 0 avec aperçu contextuel desktop ; étape 1 centrée sur la carte (tabs rapides sur mobile) ; étape 2 récapitulatif + chronologie + carte.
+  - `web/src/app/app/planned/[id]/page.tsx` : carte interactive + chronologie des étapes, distances et durées.
+- **Delta Traefik préparé (non appliqué en production)** :
+  - `docs/sec-web-auth-001/traefik-web-recette.yaml` : ajout de `Path(\`/api/bars/nearby\`)`.
+  - Détails et vérification des fournisseurs : [traefik-delta.md](traefik-delta.md).
+
+## 2. Vérifications exécutées
+
+| Vérification | Résultat |
+|---|---|
+| `cd web && npx tsc --noEmit` | **PASS** (0 erreur) |
+| `cd web && npx eslint <fichiers modifiés>` | **PASS** (0 erreur, 3 warnings préexistants `exhaustive-deps` sur refs cleanup MapLibre) |
+| `cd web && npm run build` | **PASS** (20/20 routes générées) |
+| `TZ=Europe/Paris node --test tests/map-routing.test.cjs tests/datetime-dst.test.cjs tests/invite-admission.test.cjs tests/stability-001.test.cjs` | **PASS** (14/14) |
+| Playwright desktop `1280px` & mobile `390/375/320px` | **PASS** (8/8 checks fonctionnels, **0 overflow** sur 9 vues) |
+| Header mobile mesuré (`390px`) | **61 px** (cible 56–64 px) |
+| Mode dégradé `/bars/nearby` 404 | **PASS** (message clair, recherche texte maintenue) |
+| Consentement géolocalisation & `localStorage` | **PASS** (invite explicite, aucune clé GPS stockée) |
+
+## 3. Captures finales (dossier permanent Finder)
+
+`/Users/baptistebriziou/Documents/PubRush-WEB-MAP-001/screenshots/`
+
+- `01-create-step0-desktop.png`
+- `02-create-step1-map-desktop.png`
+- `03-create-step2-recap-desktop.png`
+- `04-planned-42-desktop.png`
+- `05-planned-42-mobile-390.png`
+- `06-mobile-menu-390.png`
+- `07-create-step1-mobile-search-390.png`
+- `08-create-step1-mobile-map-390.png`
