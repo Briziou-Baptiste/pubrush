@@ -57,6 +57,7 @@ export interface BarathonParticipantSummary {
 }
 
 export interface BarathonDetail {
+  can_end?: boolean;
   created_by_user_id?: number;
   invitation_mode?: "open_code" | "manual_approval" | "closed";
   id: number;

@@ -1097,6 +1097,7 @@ export default function GuestBarathon({ code, initial, onReset, member }: {
     return () => clearTimeout(timer);
   }, [sharedLocations, clearPendingLocations, getClockTracker]);
 
+  const commandsConnected = wsConnected && !reconciling && !needsCatchupReconcileRef.current;
   const capabilities = memberCapabilities(memberDetail, session.user_id, session.assigned_role);
   const orderedStops = useMemo(() => sortStops(stops), [stops]);
   const currentStop = useMemo(
@@ -1441,7 +1442,7 @@ export default function GuestBarathon({ code, initial, onReset, member }: {
               <>
                 {member && memberDetail && preview.status === "started" && <ActiveCommands
                   detail={memberDetail} currentStop={currentStop ?? null} userId={session.user_id}
-                  role={session.assigned_role} connected={wsConnected && !reconciling && !needsCatchupReconcileRef.current}
+                  role={session.assigned_role} connected={commandsConnected}
                   refresh={refreshTimer} onSessionLost={member.onSessionLost} />}
                 {/* Hero Current Stop Card */}
                 {currentStop ? (
@@ -1472,7 +1473,8 @@ export default function GuestBarathon({ code, initial, onReset, member }: {
                         userId={session.user_id}
                         snapshot={timer?.snapshot.stop_id === currentStop.id ? timer.snapshot : null}
                         seconds={timerSeconds}
-                        canManage={member ? capabilities.pilot && wsConnected && !reconciling : /^(ma[iî]tre du trajet|capitaine)$/i.test(session.assigned_role ?? "")}
+                        connected={commandsConnected}
+                        canManage={member ? capabilities.pilot : /^(ma[iî]tre du trajet|capitaine)$/i.test(session.assigned_role ?? "")}
                         refresh={refreshTimer}
                       />
                     )}

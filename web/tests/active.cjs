@@ -52,8 +52,10 @@ async function active({ WEB, context, account, request, webLogin }) {
     await other.goto(WEB + `/app/active/${item.id}`);
     await ready(other);
     assert.equal(await button(other, 'Valider l’étape').count(), 0);
+    assert.equal(await button(other, 'Arrêter le barathon').count(), 0);
+    await button(page, 'Arrêter le barathon').waitFor();
     assert.equal(await button(co, 'Clôturer le barathon').count(), 0);
-    assert.equal(await button(co, 'Arrêter le barathon').count(), 1);
+    assert.equal(await button(co, 'Arrêter le barathon').count(), 0);
     assert.equal(await other.getByRole('link', { name: 'Participants et admissions' }).count(), 1);
     const read = async () => (await (await request(path, { token: owner.token })).json());
     await button(page, 'Lancer le chrono').click();
@@ -112,6 +114,7 @@ async function active({ WEB, context, account, request, webLogin }) {
     assert.equal((await read()).stops.find(s => s.id === second).is_completed, false);
     assert.equal((await request(role, { token: owner.token, method: 'PATCH', data: { role: 'participant' } })).status, 200);
     await button(co, 'Valider l’étape').waitFor({ state: 'hidden' });
+    assert.equal(await button(co, 'Arrêter le barathon').count(), 0);
     assert.equal((await request(path + `/next-step?expected_stop_id=${second}`, { token: delegate.token, method: 'POST' })).status, 403);
     await button(page, 'Valider l’étape').click();
     await page.getByText('Étape 3 sur 3', { exact: true }).waitFor();

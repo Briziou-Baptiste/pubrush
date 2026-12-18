@@ -8,7 +8,7 @@ import { getMapControlsLayout } from '../../create_barathon/services/mapLayout.s
 import { useLocalSearchParams, router, useNavigation } from 'expo-router';
 import { Region } from 'react-native-maps';
 
-import { getBarathonById, getMyActiveBarathon, stopBarathon, markBarathonFinished, completeBarathonStop, advanceBarathonNextStep, updateStopTimer } from '../services/activeBarathon.service';
+import { getBarathonById, getMyActiveBarathon, stopBarathon, markBarathonFinished, advanceBarathonNextStep, updateStopTimer } from '../services/activeBarathon.service';
 import { ActiveBarathonData } from '../types/activeBarathon.types';
 import { ParticipantLocation } from '../types/webSocker.types';
 import { useActiveBarathonTracking } from '../hooks/useActiveBarathonTracking';
@@ -157,7 +157,7 @@ export default function ActiveBarathonScreen() {
         const cached = await getCachedBarathon();
         if (!isCurrent()) return;
         if (cached && (!params.barathonId || String(cached.id) === params.barathonId)) {
-          setBarathon(cached);
+          setBarathon({ ...cached, can_end: false });
           setIsSousSolMode(true);
           return;
         }
@@ -201,7 +201,7 @@ export default function ActiveBarathonScreen() {
       const cached = await getCachedBarathon();
       if (!isCurrent()) return;
       if (cached && (!params.barathonId || String(cached.id) === params.barathonId)) {
-        setBarathon(cached);
+        setBarathon({ ...cached, can_end: false });
         setIsSousSolMode(true);
         Alert.alert(
           'Mode Sous-sol',
@@ -247,6 +247,7 @@ export default function ActiveBarathonScreen() {
   const reconcileBarathon = useCallback(async () => {
     const id = barathon?.id;
     if (!id || sessionEnded.current || AppState.currentState === 'background') return;
+    setBarathon(previous => previous ? { ...previous, can_end: false } : previous);
     reconciliationAbort.current?.abort();
     const controller = new AbortController();
     reconciliationAbort.current = controller;
@@ -407,6 +408,7 @@ export default function ActiveBarathonScreen() {
             return;
           }
           setBarathonWsConnected(false);
+          setBarathon(previous => previous ? { ...previous, can_end: false } : previous);
           lastLocationSentRef.current = null;
           setIsSousSolMode(true);
         },
@@ -625,6 +627,7 @@ export default function ActiveBarathonScreen() {
   }, [barathon, currentUserId, userRole, roles]);
 
   const isCoHost = barathon?.participants?.some(p => p.user.id === currentUserId && p.role === 'co_host') ?? false;
+  const canEndCollective = barathon?.can_end === true && !isSousSolMode;
   const canPilot = isMaitreDuTrajet || isCoHost;
 
   async function handleInvite() {
@@ -652,7 +655,7 @@ export default function ActiveBarathonScreen() {
 
   // Handles the "Next Step" button press. Either completes the barathon or advances to the next stop
   async function handleNextStep() {
-    if (isLastStop && (!isCoHost || isMaitreDuTrajet)) {
+    if (isLastStop && canEndCollective) {
       setEndingMode('finish');
       setStopModalVisible(true);
       return;
@@ -697,7 +700,7 @@ export default function ActiveBarathonScreen() {
   }
     // Completes the barathon, stops GPS tracking, and navigates to the summary screen
     async function handleConfirmStopBarathon() {
-      if (!barathon || endingInFlight.current) return;
+      if (!barathon || !canEndCollective || endingInFlight.current) return;
       endingInFlight.current = true;
 
       try {
@@ -710,23 +713,17 @@ export default function ActiveBarathonScreen() {
           tracking.state.phase === 'paused' ||
           tracking.state.phase === 'overtime';
 
-        if (currentStop && !currentStop.is_completed && shouldCompleteCurrent) {
-          try {
-            await completeBarathonStop(barathon.id, currentStop.id);
-            currentStop.is_completed = true;
-          } catch (err) {
-            if (endingMode === 'finish') throw err;
-            console.error('Failed to complete current stop before ending:', err);
-          }
-        }
-
+        const completeStopId = currentStop && !currentStop.is_completed && shouldCompleteCurrent
+          ? currentStop.id : undefined;
         const stopResult = endingMode === 'finish'
-          ? await markBarathonFinished(barathon.id)
-          : await stopBarathon(barathon.id);
+          ? await markBarathonFinished(barathon.id, completeStopId)
+          : await stopBarathon(barathon.id, completeStopId);
+        const summaryStops = barathon.stops.map(stop => stop.id === completeStopId
+          ? { ...stop, is_completed: true } : stop);
         await tracking.stopTracking();
           
         const totalStops = barathon.stops.length;
-        const completedStopsCount = barathon.stops.filter((s) => s.is_completed).length;
+        const completedStopsCount = summaryStops.filter((s) => s.is_completed).length;
 
         router.replace({
           pathname: '/barathon-stop-summary',
@@ -737,7 +734,7 @@ export default function ActiveBarathonScreen() {
             completedStops: String(completedStopsCount),
             startDateTimeIso: barathon.start_datetime,
             endDateTimeIso: stopResult?.ended_at || new Date().toISOString(),
-            stopsJson: JSON.stringify(barathon.stops),
+            stopsJson: JSON.stringify(summaryStops),
             source: 'active',
           },
         });
@@ -797,7 +794,8 @@ export default function ActiveBarathonScreen() {
                   minutes: String(timerForActiveStop.duration_seconds / 60),
                 })
               : undefined}
-            onStopPress={() => { setEndingMode('stop'); setStopModalVisible(true); }}
+            onLeavePress={() => { tracking.stopTracking(); router.replace("/planned"); }}
+            onStopPress={canEndCollective ? () => { setEndingMode('stop'); setStopModalVisible(true); } : undefined}
             isSousSolMode={isSousSolMode}
             pendingOfflineActionsCount={pendingOfflineCount}
             onExpensesPress={
@@ -841,7 +839,7 @@ export default function ActiveBarathonScreen() {
               setModifyModalVisible(true);
             }}
             isMaitreDuTrajet={isMaitreDuTrajet}
-            isLastStop={isLastStop && (!isCoHost || isMaitreDuTrajet)}
+            isLastStop={isLastStop && canEndCollective}
             isInsideStop={tracking.state.phase !== 'en_route'}
           />
           <RoutingAttribution />
@@ -982,7 +980,7 @@ export default function ActiveBarathonScreen() {
               <TouchableOpacity
                 style={[styles.stopModalConfirmButton, navigationControlStyles.action]}
                 onPress={handleConfirmStopBarathon}
-                disabled={stopping}
+                disabled={stopping || !canEndCollective}
               >
                 <Text style={styles.stopModalConfirmButtonText}>
                   {stopping ? 'En cours...' : endingMode === 'finish' ? 'Terminer' : 'Arrêter'}

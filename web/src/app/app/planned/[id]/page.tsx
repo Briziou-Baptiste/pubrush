@@ -162,6 +162,6 @@ function Planned({ id, user, onSessionLost }: MemberProps & { id: string }) {
       </section>
     </>}
     {detail?.status === "started" && <Link href={`/app/active/${id}`} className="pr-button pr-primary">Reprendre le barathon</Link>}
-    {detail && (detail.status !== "planned" || detail.created_by_user_id !== user.id) && <p role="alert">La planification est réservée au créateur d’un barathon planifié.</p>}
+    {detail && detail.status !== "started" && (detail.status !== "planned" || detail.created_by_user_id !== user.id) && <p role="alert">La planification est réservée au créateur d’un barathon planifié.</p>}
   </main>;
 }

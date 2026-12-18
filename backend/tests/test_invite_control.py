@@ -152,8 +152,12 @@ def test_co_host_can_pilot_but_cannot_finish_without_historical_role(
     assert client.post(f"{prefix}/stops/{stop_id}/timer", headers=user_2_auth_headers,
                        json={"action": "set_duration", "version": 0, "duration_seconds": 300}).status_code == 204
     assert client.post(f"{prefix}/next-step?expected_stop_id={stop_id}", headers=user_2_auth_headers).status_code == 200
-    # /stop remains available to a member under its existing rule.
-    assert client.post(prefix + "/stop", headers=user_2_auth_headers).status_code == 200
+    assert client.post(prefix + "/stop", headers=user_2_auth_headers).status_code == 403
+    assert client.patch(f"{prefix}/participants/{test_user_2.id}/role", headers=user_auth_headers,
+                        json={"role": "participant"}).status_code == 200
+    assert client.post(prefix + "/stop", headers=user_2_auth_headers).status_code == 403
+    assert client.get(prefix, headers=user_auth_headers).json()["status"] == "started"
+    assert client.post(prefix + "/stop", headers=user_auth_headers).status_code == 200
 
 
 def test_mode_switch_rotation_cancel_expiry_and_retention(client, db_session, manual, user_auth_headers):

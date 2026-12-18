@@ -16,15 +16,17 @@ export async function getBarathonById(barathonId: number) {
   );
 }
 
-export async function markBarathonFinished(barathonId: number) {
-  return authenticatedJsonRequest<{ id: number; status: string; ended_at: string }>(`/barathons/${barathonId}/finish`, {
+export async function markBarathonFinished(barathonId: number, completeStopId?: number) {
+  const query = completeStopId === undefined ? "" : `?complete_stop_id=${completeStopId}`;
+  return authenticatedJsonRequest<{ id: number; status: string; ended_at: string }>(`/barathons/${barathonId}/finish${query}`, {
     method: 'POST',
   });
 }
 
-export async function stopBarathon(barathonId: number) {
+export async function stopBarathon(barathonId: number, completeStopId?: number) {
+  const query = completeStopId === undefined ? "" : `?complete_stop_id=${completeStopId}`;
   return authenticatedJsonRequest<{ id: number; status: string; ended_at: string }>(
-    `/barathons/${barathonId}/stop`,
+    `/barathons/${barathonId}/stop${query}`,
     {
       method: 'POST',
     }

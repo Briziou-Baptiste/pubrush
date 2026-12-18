@@ -159,6 +159,7 @@ class StopTimerAction(BaseModel):
 
 
 class BarathonRead(BaseModel):
+    can_end: bool = False
     invitation_mode: InvitationMode = "open_code"
     invitation_revision: int = 0
     id: int
@@ -202,6 +203,7 @@ class ActiveBarathonStopRead(BaseModel):
 
 
 class ActiveBarathonRead(BaseModel):
+    can_end: bool = False
     invitation_mode: InvitationMode = "open_code"
     invitation_revision: int = 0
     id: int

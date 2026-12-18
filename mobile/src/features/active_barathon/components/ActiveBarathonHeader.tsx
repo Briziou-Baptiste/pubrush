@@ -12,6 +12,7 @@ type Props = {
   remainingSeconds: number | null;
   totalBarSeconds?: number;
   onStopPress?: () => void;
+  onLeavePress?: () => void;
   onExpensesPress?: () => void;
   onRolesPress?: () => void;
   onParticipantsPress?: () => void;
@@ -35,6 +36,7 @@ function ActiveBarathonHeader({
   remainingSeconds,
   totalBarSeconds,
   onStopPress,
+  onLeavePress,
   onExpensesPress,
   onRolesPress,
   onParticipantsPress,
@@ -94,6 +96,11 @@ function ActiveBarathonHeader({
         </View>
 
         {/* Boutons d'action en haut à droite */}
+          {onLeavePress && (
+            <TouchableOpacity accessibilityRole="button" onPress={onLeavePress} hitSlop={8}>
+              <Text style={{ fontSize: 11, fontWeight: '700', color: '#475569' }}>Quitter</Text>
+            </TouchableOpacity>
+          )}
           {/* Bouton sécurisé Arrêter isolé */}
           {onStopPress && (
             <TouchableOpacity
@@ -111,7 +118,7 @@ function ActiveBarathonHeader({
               hitSlop={{ top: 6, bottom: 6, left: 6, right: 6 }}
             >
               <Ionicons name="power-outline" size={13} color="#DC2626" />
-              <Text style={{ fontSize: 11, fontWeight: '700', color: '#DC2626' }}>Quitter</Text>
+              <Text style={{ fontSize: 11, fontWeight: '700', color: '#DC2626' }}>Arrêter</Text>
             </TouchableOpacity>
           )}
 

@@ -10,15 +10,15 @@ import { sessionHeaders, WebApiError } from "@/lib/webSession";
 export function memberCapabilities(detail: BarathonDetail | undefined, userId: number, role?: string | null) {
   const creator = detail?.created_by_user_id === userId;
   const coHost = detail?.participants?.some(p => p.user.id === userId && p.role === "co_host") ?? false;
-  const routeManager = creator || /^(ma[iî]tre du trajet|capitaine)$/i.test(role ?? "");
-  return { creator, coHost, routeManager, pilot: routeManager || coHost };
+  const routeManager = creator || (!!detail && /^(ma[iî]tre du trajet|capitaine)$/i.test(role ?? ""));
+  return { creator, coHost, routeManager, canEnd: detail?.can_end === true, pilot: routeManager || coHost };
 }
 
 export default function ActiveCommands({ detail, currentStop, userId, role, connected, refresh, onSessionLost }: {
   detail: BarathonDetail; currentStop: BarathonStop | null; userId: number; role?: string | null;
   connected: boolean; refresh: () => Promise<unknown>; onSessionLost: () => void;
 }) {
-  const { routeManager, pilot } = memberCapabilities(detail, userId, role);
+  const { routeManager, pilot, canEnd } = memberCapabilities(detail, userId, role);
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState("");
   const [target, setTarget] = useState<number | "add" | null>(null);
@@ -27,7 +27,7 @@ export default function ActiveCommands({ detail, currentStop, userId, role, conn
   const disabled = busy || !connected;
   const id = detail.id;
   async function mutate(route: string, data?: object) {
-    if (pending.current || !connected) return;
+    if (pending.current || !connected || ((route === "stop" || route === "finish") && !canEnd)) return;
     const controller = new AbortController();
     pending.current = controller; setBusy(true); setNotice("");
     try {
@@ -76,8 +76,8 @@ export default function ActiveCommands({ detail, currentStop, userId, role, conn
     </div>
     {target !== null && routeManager && <><button className="pr-button" disabled={busy} onClick={() => setTarget(null)}>Annuler</button><VenueSearch onSelect={selectVenue} disabled={disabled} onSessionLost={onSessionLost} action={target === "add" ? "Ajouter" : "Choisir"} /></>}
     <div className="flex flex-wrap gap-2 border-t border-slate-800 pt-3">
-      {routeManager && !currentStop && <button className="pr-button pr-primary" disabled={disabled} onClick={() => { if (window.confirm("Clôturer ce barathon ?")) void mutate("finish"); }}>Clôturer le barathon</button>}
-      <button className="pr-button text-rose-300" disabled={disabled} onClick={() => { if (window.confirm("Arrêter ce barathon ?")) void mutate("stop"); }}>Arrêter le barathon</button>
+      {canEnd && !currentStop && <button className="pr-button pr-primary" disabled={disabled} onClick={() => { if (window.confirm("Clôturer ce barathon ?")) void mutate("finish"); }}>Clôturer le barathon</button>}
+      {canEnd && <button className="pr-button text-rose-300" disabled={disabled} onClick={() => { if (window.confirm("Arrêter ce barathon ?")) void mutate("stop"); }}>Arrêter le barathon</button>}
     </div>
     {notice && <p role="status">{notice}</p>}
   </section>;
