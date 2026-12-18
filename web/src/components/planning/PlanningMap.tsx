@@ -114,6 +114,30 @@ function clearMarkers(markers: MapLibreMarker[]): void {
   markers.length = 0;
 }
 
+type StopMarkerRefItem = { keys: string[]; el: HTMLButtonElement; badge: HTMLSpanElement };
+type CandidateMarkerRefItem = { key: string; el: HTMLButtonElement; badge: HTMLSpanElement };
+
+function updateMarkerHighlights(
+  stopItems: StopMarkerRefItem[],
+  candidateItems: CandidateMarkerRefItem[],
+  highlightedKey: string | null,
+): void {
+  for (const item of stopItems) {
+    const active = highlightedKey !== null && item.keys.includes(highlightedKey);
+    item.el.style.setProperty("z-index", active ? "12" : "6");
+    item.badge.style.setProperty("transform", active ? "scale(1.18)" : "scale(1)");
+    item.badge.style.setProperty("border-color", active ? "#fef08a" : "#f8fafc");
+  }
+  for (const item of candidateItems) {
+    const active = highlightedKey !== null && item.key === highlightedKey;
+    item.el.style.setProperty("z-index", active ? "10" : "3");
+    item.badge.style.setProperty("transform", active ? "scale(1.22)" : "scale(1)");
+    item.badge.style.setProperty("background-color", active ? "#f43f5e" : "#0f172a");
+    item.badge.style.setProperty("color", active ? "#ffffff" : "#fda4af");
+    item.badge.style.setProperty("border-color", active ? "#ffffff" : "#fb7185");
+  }
+}
+
 export default function PlanningMap({
   stops,
   candidates = [],
@@ -557,20 +581,7 @@ export default function PlanningMap({
 
   // Mutate marker styles in place on highlight to preserve open popups and keyboard focus.
   useEffect(() => {
-    for (const item of stopMarkerElsRef.current) {
-      const active = highlightedKey !== null && item.keys.includes(highlightedKey);
-      item.el.style.zIndex = active ? "12" : "6";
-      item.badge.style.transform = active ? "scale(1.18)" : "scale(1)";
-      item.badge.style.borderColor = active ? "#fef08a" : "#f8fafc";
-    }
-    for (const item of candidateMarkerElsRef.current) {
-      const active = highlightedKey !== null && item.key === highlightedKey;
-      item.el.style.zIndex = active ? "10" : "3";
-      item.badge.style.transform = active ? "scale(1.22)" : "scale(1)";
-      item.badge.style.backgroundColor = active ? "#f43f5e" : "#0f172a";
-      item.badge.style.color = active ? "#ffffff" : "#fda4af";
-      item.badge.style.borderColor = active ? "#ffffff" : "#fb7185";
-    }
+    updateMarkerHighlights(stopMarkerElsRef.current, candidateMarkerElsRef.current, highlightedKey);
   }, [highlightedKey, validStops, validCandidates]);
 
   // Render optional opt-in local GPS position (RAM only)

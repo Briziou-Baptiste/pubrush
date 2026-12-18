@@ -60,3 +60,14 @@
 - `web/src/components/planning/PlanningMap.tsx` : stabilisation des marqueurs/popups/focus (mutation CSS en place au surlignage) et légendes distinctes (réel / estimé / indisponible).
 - `backend/app/api/routes/bars.py` & `backend/app/core/logging_filter.py` : bornes de paramètres (`q <= 120`, `lat/lon` appairés et finis, `max_travel_time_minutes <= 30`), cache `NEARBY_CACHE` thread-safe avec TTL indépendant du routage réel (les échecs de routage quand activé restent non cachés), sémaphore de concurrence + rate limit global, redaction des coordonnées dans les logs Uvicorn/applicatifs.
 - `docs/web-map-001/traefik-delta.md` : `openrouteservice` documenté comme candidat futur (non intégré, aucune inscription/facturation).
+
+## 5. Correctif C2
+
+- **Contexte de recherche** : invalidation centralisée autour de `searchContextKey` (`city.id | anchor | coordSource | coordKey | radiusMinutes | query`) dans `VenueSearch.tsx`. Annulation immédiate + double vérification `seq` et `requestContextKey` avant toute publication. Scénario « recherche Lyon retardée + autorisation GPS » vérifié en Playwright (`staleVisible: false`).
+- **Confidentialité & rétention** : provenance explicite `coord_source` (`city`/`viewport`/`stop`/`gps`). Politique conservatrice côté serveur : **aucun cache** pour `coord_source=gps` ou provenance absente/inconnue. Purge TTL proactive via `places_cache_purge_watcher` dans `backend/app/core/lifespan.py` (toutes les 60 s, sans lecture ni saturation). Distinction explicite garanties PubRush vs rétention externe dans `traefik-delta.md`.
+- **Budgets fournisseurs & proxy Photon** : classe `ProviderBudget` par fournisseur (`photon`, `overpass`, `osrm`, `google`) avec concurrence, débit, budget journalier UTC, timeout et tentatives max appliqués sur chaque appel HTTP effectif. Endpoint authentifié `GET /bars/cities` centralisant l’autocomplétion Photon (`directPhotonCalls: 0` côté navigateur) et delta Traefik minimal ajouté dans `traefik-web-recette.yaml`.
+- **P2 résiduels** :
+  - Pied de page de création : affiche `Partiel · ...`, `Distance et durée indisponibles`, ou `(piéton)` / `(estimation)` / `(mixte)`.
+  - Déduplication des communes strictement par identifiant géographique fiable (`osm:*` distincts jamais fusionnés) dans `mergeCityResults`.
+  - Navigation clavier WAI-ARIA sur les onglets mobiles (`ArrowLeft`, `ArrowRight`, `Home`, `End`, `tabIndex` itinérant, `aria-controls` / `role="tabpanel"`).
+- **Preuves locales pré-push** : backend `test_bars_c1.py` + `test_places_008.py` + `test_walking_routing.py` **44/44 PASS** ; web `tsc` + `eslint` **0 erreur**, tests unitaires **15/15 PASS**, `build` **20/20** ; Playwright C2 **3/3 PASS**.

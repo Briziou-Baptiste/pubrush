@@ -145,35 +145,63 @@ export function filterPopularCities(query: string, limit = 6): CityOption[] {
   return [...starts, ...contains].slice(0, limit);
 }
 
-type PhotonFeature = {
-  geometry?: { coordinates?: [number, number] };
-  properties?: {
-    osm_id?: number | string;
-    osm_type?: string;
-    name?: string;
-    county?: string;
-    state?: string;
-    country?: string;
-    city?: string;
-    osm_key?: string;
-    osm_value?: string;
-    type?: string;
-  };
-};
-
 export type CitySearchResult = {
   cities: CityOption[];
   degraded: boolean;
+  reason?: string;
 };
 
+function approxKm(lat1: number, lon1: number, lat2: number, lon2: number): number {
+  const rad = (v: number) => (v * Math.PI) / 180;
+  const a =
+    Math.sin(rad(lat2 - lat1) / 2) ** 2 +
+    Math.cos(rad(lat1)) * Math.cos(rad(lat2)) * Math.sin(rad(lon2 - lon1) / 2) ** 2;
+  return 6371 * 2 * Math.asin(Math.sqrt(Math.min(1, a)));
+}
+
 /**
- * Free OpenStreetMap city autocomplete via Photon with curated local fallback.
- * Sends no referrer and never transmits personal GPS coordinates.
+ * Deduplicates city results strictly by reliable geographic ID (`osm:*` IDs are never merged).
+ * Curated fallback items are appended only when they don't duplicate an already-present city
+ * by ID or by identical normalized name/region/country within 10 km.
+ */
+export function mergeCityResults(remote: CityOption[], localFallback: CityOption[], limit = 6): CityOption[] {
+  const merged: CityOption[] = [];
+  const seenIds = new Set<string>();
+
+  for (const city of remote) {
+    const id = city.id || buildCityId(city);
+    if (seenIds.has(id)) continue;
+    seenIds.add(id);
+    merged.push({ ...city, id });
+  }
+
+  for (const city of localFallback) {
+    if (merged.length >= limit) break;
+    if (seenIds.has(city.id)) continue;
+    const isSamePlace = merged.some(
+      (existing) =>
+        normalizeText(existing.name) === normalizeText(city.name) &&
+        normalizeText(existing.country) === normalizeText(city.country) &&
+        approxKm(existing.latitude, existing.longitude, city.latitude, city.longitude) <= 10,
+    );
+    if (isSamePlace) continue;
+    seenIds.add(city.id);
+    merged.push(city);
+  }
+
+  return merged.slice(0, limit);
+}
+
+/**
+ * City autocomplete centralized through PubRush backend (`/api/bars/cities`) so Photon
+ * traffic is cached, rate-limited, and daily-budgeted server-side.
+ * Falls back cleanly to curated French cities when the proxy or Photon is unavailable.
  */
 export async function searchCities(
   query: string,
   signal?: AbortSignal,
   fetchFn: typeof fetch = fetch,
+  apiBase = "/api",
 ): Promise<CitySearchResult> {
   const trimmed = query.trim();
   const localMatches = filterPopularCities(trimmed, 6);
@@ -187,65 +215,40 @@ export async function searchCities(
   const timeout = setTimeout(() => controller.abort(), 5000);
 
   try {
-    const params = new URLSearchParams({ q: trimmed, limit: "6", lang: "fr" });
-    params.append("osm_tag", "place:city");
-    params.append("osm_tag", "place:town");
-    params.append("osm_tag", "place:village");
-    const response = await fetchFn(`https://photon.komoot.io/api/?${params.toString()}`, {
+    const params = new URLSearchParams({ q: trimmed });
+    const response = await fetchFn(`${apiBase}/bars/cities?${params.toString()}`, {
+      method: "GET",
+      cache: "no-store",
+      credentials: "same-origin",
       signal: controller.signal,
-      referrerPolicy: "no-referrer",
     });
-    if (!response.ok) throw new Error(`HTTP ${response.status}`);
-    const data = (await response.json()) as { features?: PhotonFeature[] };
-    const merged: CityOption[] = [];
-    const seen = new Set<string>();
-
-    const push = (city: CityOption) => {
-      // Distinguish homonymous cities by administrative context & approximate position (never collapse distinct regions).
-      const key = `${normalizeText(city.name)}:${normalizeText(city.county || "")}:${normalizeText(city.region || "")}:${normalizeText(city.country)}`;
-      if (seen.has(key)) return;
-      seen.add(key);
-      merged.push(city);
-    };
-
-    for (const feature of data.features ?? []) {
-      const coords = feature.geometry?.coordinates;
-      const props = feature.properties;
-      if (!coords || coords.length < 2 || !props?.name) continue;
-      const [lon, lat] = coords;
-      if (!Number.isFinite(lat) || !Number.isFinite(lon)) continue;
-      const rawOsmId =
-        props.osm_id != null && props.osm_type ? `osm:${props.osm_type}:${props.osm_id}` : null;
-      const candidate: CityOption = {
-        id:
-          rawOsmId ||
-          buildCityId({
-            name: props.name,
-            county: props.county,
-            region: props.state,
-            country: props.country || "France",
-            latitude: lat,
-            longitude: lon,
-          }),
-        name: props.name,
-        county: props.county,
-        region: props.state,
-        country: props.country || "France",
-        latitude: lat,
-        longitude: lon,
+    if (!response.ok) {
+      return {
+        cities: localMatches,
+        degraded: true,
+        reason: response.status === 429 ? "rate_limited" : "unavailable",
       };
-      push(candidate);
     }
-
-    for (const city of localMatches) {
-      if (merged.length >= 6) break;
-      push(city);
+    const raw = (await response.json()) as unknown;
+    const list = Array.isArray(raw) ? raw : [];
+    const parsed: CityOption[] = [];
+    for (const item of list) {
+      if (!isValidCity(item)) continue;
+      const obj = item as CityOption;
+      parsed.push({
+        id: typeof obj.id === "string" && obj.id.trim() ? obj.id : buildCityId(obj),
+        name: obj.name.trim(),
+        county: obj.county?.trim() || undefined,
+        region: obj.region?.trim() || undefined,
+        country: obj.country.trim(),
+        latitude: obj.latitude,
+        longitude: obj.longitude,
+      });
     }
-
-    return { cities: merged.slice(0, 6), degraded: false };
+    return { cities: mergeCityResults(parsed, localMatches, 6), degraded: false };
   } catch {
     if (signal?.aborted) throw new DOMException("Aborted", "AbortError");
-    return { cities: localMatches, degraded: true };
+    return { cities: localMatches, degraded: true, reason: "network" };
   } finally {
     clearTimeout(timeout);
     signal?.removeEventListener("abort", onAbort);

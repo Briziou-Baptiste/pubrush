@@ -8,7 +8,9 @@ import re
 import unicodedata
 import logging
 from threading import BoundedSemaphore, Lock
+from datetime import datetime, timezone
 from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
+from pydantic import BaseModel
 from typing import Optional
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -54,35 +56,54 @@ def _nearby_response(results, response=None, *, cached=False):
     return results
 
 
-class ExpiringCache:
-    """Thread-safe in-memory cache with TTL and maximum size to prevent memory leaks."""
+class CitySearchResult(BaseModel):
+    id: str
+    name: str
+    county: Optional[str] = None
+    region: Optional[str] = None
+    country: str
+    latitude: float
+    longitude: float
 
-    def __init__(self, max_size: int = 300, ttl_seconds: int = 300):
+
+class ExpiringCache:
+    """Thread-safe in-memory cache with active TTL eviction and bounded capacity."""
+
+    def __init__(self, max_size: int = 300, ttl_seconds: int = 300, time_fn=None):
         self.max_size = max_size
         self.ttl_seconds = ttl_seconds
+        self._time_fn = time_fn or time.time
         self._cache: dict[tuple, tuple] = {}
         self._lock = Lock()
 
+    def _purge_unlocked(self, now: float) -> int:
+        expired = [k for k, (_, exp) in self._cache.items() if exp <= now]
+        for k in expired:
+            del self._cache[k]
+        return len(expired)
+
+    def purge_expired(self, now: Optional[float] = None) -> int:
+        with self._lock:
+            return self._purge_unlocked(self._time_fn() if now is None else now)
+
     def get(self, key):
         with self._lock:
-            if key in self._cache:
-                val, exp = self._cache[key]
-                if time.time() < exp:
-                    return val
-                del self._cache[key]
+            now = self._time_fn()
+            self._purge_unlocked(now)
+            entry = self._cache.get(key)
+            if entry is not None:
+                val, _ = entry
+                return val
             return None
 
     def set(self, key, value):
         with self._lock:
-            now = time.time()
-            if len(self._cache) >= self.max_size:
-                expired = [k for k, (_, exp) in self._cache.items() if exp <= now]
-                for k in expired:
+            now = self._time_fn()
+            self._purge_unlocked(now)
+            if key not in self._cache and len(self._cache) >= self.max_size:
+                to_remove = list(self._cache.keys())[: max(1, self.max_size // 5)]
+                for k in to_remove:
                     del self._cache[k]
-                if len(self._cache) >= self.max_size:
-                    to_remove = list(self._cache.keys())[: max(1, self.max_size // 5)]
-                    for k in to_remove:
-                        del self._cache[k]
             self._cache[key] = (value, now + self.ttl_seconds)
 
     def __contains__(self, key):
@@ -103,60 +124,147 @@ class ExpiringCache:
 
     def __len__(self):
         with self._lock:
+            self._purge_unlocked(self._time_fn())
             return len(self._cache)
 
 
 NEARBY_CACHE = ExpiringCache(max_size=300, ttl_seconds=300)
 SEARCH_CACHE = ExpiringCache(max_size=300, ttl_seconds=300)
+CITY_CACHE = ExpiringCache(max_size=200, ttl_seconds=600)
 
-# Process-local admission guards proportionate to public OSM providers and shared VPS.
-MAX_CONCURRENT_PLACES_CALLS = 4
-_PLACES_SEMAPHORE = BoundedSemaphore(MAX_CONCURRENT_PLACES_CALLS)
-_PLACES_RATE_LOCK = Lock()
-_PLACES_CALL_TIMESTAMPS: list[float] = []
-_PLACES_WINDOW_SECONDS = 10.0
-_PLACES_MAX_CALLS_PER_WINDOW = 20
 
+def purge_all_places_caches(now: Optional[float] = None) -> int:
+    """Proactively evicts expired entries across all places caches without needing reads."""
+    return (
+        NEARBY_CACHE.purge_expired(now)
+        + SEARCH_CACHE.purge_expired(now)
+        + CITY_CACHE.purge_expired(now)
+    )
+
+
+class ProviderBudget:
+    """Per-provider concurrency, sliding-window rate limit, daily UTC budget, timeout & attempts."""
+
+    def __init__(
+        self,
+        name: str,
+        *,
+        max_concurrent: int,
+        rate_per_window: int,
+        rate_window_seconds: float,
+        daily_budget: int,
+        timeout_seconds: float,
+        max_attempts: int = 1,
+        mono_fn=None,
+        day_fn=None,
+    ):
+        self.name = name
+        self.max_concurrent = max_concurrent
+        self.rate_per_window = rate_per_window
+        self.rate_window_seconds = rate_window_seconds
+        self.daily_budget = daily_budget
+        self.timeout_seconds = timeout_seconds
+        self.max_attempts = max_attempts
+        self._mono_fn = mono_fn or time.monotonic
+        self._day_fn = day_fn or (lambda: datetime.now(timezone.utc).strftime("%Y-%m-%d"))
+        self._semaphore = BoundedSemaphore(max_concurrent)
+        self._lock = Lock()
+        self._timestamps: list[float] = []
+        self._day_key = self._day_fn()
+        self._day_count = 0
+
+    def reset(self) -> None:
+        with self._lock:
+            self._timestamps.clear()
+            self._day_key = self._day_fn()
+            self._day_count = 0
+
+    def try_acquire(self) -> tuple[bool, str]:
+        now = self._mono_fn()
+        today = self._day_fn()
+        with self._lock:
+            if today != self._day_key:
+                self._day_key = today
+                self._day_count = 0
+            cutoff = now - self.rate_window_seconds
+            while self._timestamps and self._timestamps[0] < cutoff:
+                self._timestamps.pop(0)
+            if self._day_count >= self.daily_budget:
+                return False, "daily_budget_exhausted"
+            if len(self._timestamps) >= self.rate_per_window:
+                return False, "provider_rate_limited"
+            if not self._semaphore.acquire(blocking=False):
+                return False, "provider_busy"
+            self._timestamps.append(now)
+            self._day_count += 1
+            return True, "ok"
+
+    def release(self) -> None:
+        try:
+            self._semaphore.release()
+        except ValueError:
+            pass
+
+
+# Conservative per-provider budgets sized for public OSM services & shared VPS.
+PROVIDER_BUDGETS: dict[str, ProviderBudget] = {
+    "photon": ProviderBudget(
+        "photon", max_concurrent=2, rate_per_window=10, rate_window_seconds=10.0,
+        daily_budget=2000, timeout_seconds=4.0, max_attempts=1,
+    ),
+    "overpass": ProviderBudget(
+        "overpass", max_concurrent=2, rate_per_window=4, rate_window_seconds=10.0,
+        daily_budget=800, timeout_seconds=5.5, max_attempts=2,
+    ),
+    "osrm": ProviderBudget(
+        "osrm", max_concurrent=1, rate_per_window=1, rate_window_seconds=1.1,
+        daily_budget=300, timeout_seconds=5.0, max_attempts=1,
+    ),
+    "google": ProviderBudget(
+        "google", max_concurrent=2, rate_per_window=10, rate_window_seconds=10.0,
+        daily_budget=1000, timeout_seconds=5.0, max_attempts=1,
+    ),
+}
+
+ALLOWED_SAFE_COORD_SOURCES = frozenset({"city", "viewport", "stop"})
 MAX_SEARCH_QUERY_LEN = 120
 MAX_NEARBY_MINUTES = 30
 MAX_FILTER_KEY_LEN = 50
 
 
+def _is_cacheable_coord_source(lat: Optional[float], lon: Optional[float], coord_source: Optional[str]) -> bool:
+    """Conservative privacy policy: never cache personal GPS or uncertain provenance."""
+    if lat is None and lon is None:
+        return True
+    if not coord_source:
+        return False
+    return coord_source.strip().lower() in ALLOWED_SAFE_COORD_SOURCES
+
+
 def _validate_coords(lat: Optional[float], lon: Optional[float]) -> tuple[Optional[float], Optional[float]]:
     if (lat is None) != (lon is None):
         raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail="lat et lon doivent être fournis ensemble.",
         )
     if lat is not None and lon is not None:
         if not math.isfinite(lat) or not math.isfinite(lon) or abs(lat) > 90 or abs(lon) > 180:
             raise HTTPException(
-                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
                 detail="Coordonnées invalides.",
             )
     return lat, lon
 
 
-def _acquire_external_places_slot() -> bool:
-    """Global bounded rate limit & concurrency cap for external places lookups."""
-    now = time.monotonic()
-    with _PLACES_RATE_LOCK:
-        cutoff = now - _PLACES_WINDOW_SECONDS
-        while _PLACES_CALL_TIMESTAMPS and _PLACES_CALL_TIMESTAMPS[0] < cutoff:
-            _PLACES_CALL_TIMESTAMPS.pop(0)
-        if len(_PLACES_CALL_TIMESTAMPS) >= _PLACES_MAX_CALLS_PER_WINDOW:
-            return False
-        if not _PLACES_SEMAPHORE.acquire(blocking=False):
-            return False
-        _PLACES_CALL_TIMESTAMPS.append(now)
-        return True
+def _reset_all_provider_budgets() -> None:
+    for budget in PROVIDER_BUDGETS.values():
+        budget.reset()
 
 
-def _release_external_places_slot() -> None:
-    try:
-        _PLACES_SEMAPHORE.release()
-    except ValueError:
-        pass
+def _normalize_city_text(value: str) -> str:
+    return "".join(
+        c for c in unicodedata.normalize("NFKD", value.casefold()) if not unicodedata.combining(c)
+    ).strip()
 
 router = APIRouter(prefix="/bars", tags=["bars"])
 
@@ -175,12 +283,109 @@ def _http_get_json(url: str, data_encoded: bytes = None, headers: dict = None, t
     with urllib.request.urlopen(req, timeout=timeout, context=ssl_context) as response:
         return json.loads(response.read().decode("utf-8"))
 
+@router.get("/cities", response_model=list[CitySearchResult])
+def search_cities_proxy(
+    q: str = Query(..., max_length=MAX_SEARCH_QUERY_LEN),
+    current_user: User = Depends(get_current_user),
+):
+    query_str = q.strip()
+    if len(query_str) < 2:
+        return []
+
+    cache_key = (_normalize_city_text(query_str),)
+    cached = CITY_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+
+    budget = PROVIDER_BUDGETS["photon"]
+    ok, _reason = budget.try_acquire()
+    if not ok:
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail="Quota de recherche de villes temporairement atteint.",
+        )
+
+    params = [
+        ("q", query_str),
+        ("limit", "6"),
+        ("lang", "fr"),
+        ("osm_tag", "place:city"),
+        ("osm_tag", "place:town"),
+        ("osm_tag", "place:village"),
+    ]
+    url = f"https://photon.komoot.io/api/?{urllib.parse.urlencode(params)}"
+    try:
+        data = _http_get_json(url, timeout=budget.timeout_seconds)
+    except Exception:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="Service d'autocomplétion des villes temporairement indisponible.",
+        )
+    finally:
+        budget.release()
+
+    cities: list[CitySearchResult] = []
+    seen_ids: set[str] = set()
+    for feature in data.get("features", []) if isinstance(data, dict) else []:
+        coords = feature.get("geometry", {}).get("coordinates", [])
+        props = feature.get("properties", {})
+        name = props.get("name")
+        if len(coords) < 2 or not name:
+            continue
+        lon_val, lat_val = coords[0], coords[1]
+        if (
+            not isinstance(lat_val, (int, float))
+            or not isinstance(lon_val, (int, float))
+            or not math.isfinite(lat_val)
+            or not math.isfinite(lon_val)
+            or abs(lat_val) > 90
+            or abs(lon_val) > 180
+        ):
+            continue
+        osm_id = props.get("osm_id")
+        osm_type = props.get("osm_type")
+        county = props.get("county")
+        region = props.get("state")
+        country = props.get("country") or "France"
+        city_id = (
+            f"osm:{osm_type}:{osm_id}"
+            if osm_id is not None and osm_type
+            else ":".join([
+                _normalize_city_text(name),
+                _normalize_city_text(county or ""),
+                _normalize_city_text(region or ""),
+                _normalize_city_text(country),
+                f"{lat_val:.2f}",
+                f"{lon_val:.2f}",
+            ])
+        )
+        if city_id in seen_ids:
+            continue
+        seen_ids.add(city_id)
+        cities.append(
+            CitySearchResult(
+                id=city_id,
+                name=name,
+                county=county,
+                region=region,
+                country=country,
+                latitude=float(lat_val),
+                longitude=float(lon_val),
+            )
+        )
+
+    cities = cities[:6]
+    CITY_CACHE.set(cache_key, cities)
+    return cities
+
+
 @router.get("/search", response_model=list[BarSearchResult])
 def search_bars(
     q: str = Query(..., max_length=MAX_SEARCH_QUERY_LEN),
     lat: Optional[float] = None,
     lon: Optional[float] = None,
     filter_key: Optional[str] = Query(None, max_length=MAX_FILTER_KEY_LEN),
+    coord_source: Optional[str] = Query("unknown", max_length=20),
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
@@ -189,15 +394,16 @@ def search_bars(
     if len(query_str) < 2:
         return []
 
+    cacheable = _is_cacheable_coord_source(lat, lon, coord_source)
     # Round coordinates to 3 decimal places (~110 meters of precision) to hit caches during autocomplete searches
     lat_key = round(lat, 3) if lat is not None else None
     lon_key = round(lon, 3) if lon is not None else None
     cache_key = (query_str.lower(), lat_key, lon_key, filter_key)
 
-    # Check search cache for hits
-    cached = SEARCH_CACHE.get(cache_key)
-    if cached is not None:
-        return cached
+    if cacheable:
+        cached = SEARCH_CACHE.get(cache_key)
+        if cached is not None:
+            return cached
 
     # Fetch custom query from DB if filter_key is provided
     google_type = None
@@ -206,34 +412,23 @@ def search_bars(
         if filter_obj:
             google_type = filter_obj.google_type
 
-    if not _acquire_external_places_slot():
-        raise HTTPException(
-            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-            detail="Trop de recherches en cours. Réessaie dans quelques secondes.",
-        )
-
     provider = os.getenv("PLACE_SEARCH_PROVIDER", "photon").lower()
     results = []
 
-    try:
-        if provider == "google":
-            key = os.getenv("GOOGLE_PLACES_API_KEY")
-            if not key:
-                # Fallback on photon if key is missing to avoid crashing
-                provider = "photon"
-            else:
-                results = search_google_places(query_str, lat, lon, key, google_type, filter_key)
+    if provider == "google":
+        key = os.getenv("GOOGLE_PLACES_API_KEY")
+        if not key:
+            provider = "photon"
+        else:
+            results = search_google_places(query_str, lat, lon, key, google_type, filter_key)
 
-        if provider == "photon":
-            results = search_photon(query_str, lat, lon, filter_key)
-    finally:
-        _release_external_places_slot()
+    if provider == "photon":
+        results = search_photon(query_str, lat, lon, filter_key)
 
     # Prioritize/only show results in the user's city (within 35 km) if possible
     if lat is not None and lon is not None and results:
         local_results = []
         for r in results:
-            # Calculate distance in km (Haversine)
             dlat = math.radians(r.latitude - lat)
             dlon = math.radians(r.longitude - lon)
             a = math.sin(dlat / 2)**2 + math.cos(math.radians(lat)) * math.cos(math.radians(r.latitude)) * math.sin(dlon / 2)**2
@@ -244,7 +439,8 @@ def search_bars(
         if local_results:
             results = local_results
 
-    SEARCH_CACHE.set(cache_key, results)
+    if cacheable:
+        SEARCH_CACHE.set(cache_key, results)
     return results
 
 def search_photon(q: str, lat: Optional[float], lon: Optional[float], filter_key: Optional[str] = None, *, timeout: float = 5):
@@ -259,9 +455,15 @@ def search_photon(q: str, lat: Optional[float], lon: Optional[float], filter_key
         query_params["location_bias_scale"] = "0.2"
 
     url = f"https://photon.komoot.io/api/?{urllib.parse.urlencode(query_params, doseq=True)}"
-    
+    budget = PROVIDER_BUDGETS["photon"]
+    ok, _reason = budget.try_acquire()
+    if not ok:
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail="Quota de recherche cartographique temporairement atteint.",
+        )
     try:
-        data = _http_get_json(url, timeout=timeout)
+        data = _http_get_json(url, timeout=min(timeout, budget.timeout_seconds))
             
         results = []
         for feature in data.get("features", []):
@@ -317,6 +519,8 @@ def search_photon(q: str, lat: Optional[float], lon: Optional[float], filter_key
             status_code=status.HTTP_502_BAD_GATEWAY,
             detail="Service de recherche cartographique temporairement indisponible.",
         )
+    finally:
+        budget.release()
 
 def search_google_places(q: str, lat: Optional[float], lon: Optional[float], key: str, google_type: Optional[str] = None, filter_key: Optional[str] = None):
     query_params = {
@@ -332,9 +536,12 @@ def search_google_places(q: str, lat: Optional[float], lon: Optional[float], key
         query_params["radius"] = "5000"
 
     url = f"https://maps.googleapis.com/maps/api/place/textsearch/json?{urllib.parse.urlencode(query_params)}"
-    
+    budget = PROVIDER_BUDGETS["google"]
+    ok, _reason = budget.try_acquire()
+    if not ok:
+        return search_photon(q, lat, lon, filter_key)
     try:
-        data = _http_get_json(url, timeout=5)
+        data = _http_get_json(url, timeout=budget.timeout_seconds)
             
         status_google = data.get("status")
         if status_google not in ["OK", "ZERO_RESULTS"]:
@@ -393,9 +600,11 @@ def search_google_places(q: str, lat: Optional[float], lon: Optional[float], key
                 )
             )
         return results
-    except Exception as e:
+    except Exception:
         # Silent fallback to Photon if Google request fails
         return search_photon(q, lat, lon, filter_key)
+    finally:
+        budget.release()
 
 def get_straight_line_walking_minutes(lat1: float, lon1: float, lat2: float, lon2: float) -> int:
     """
@@ -466,8 +675,12 @@ def compute_real_walking_times(lat: float, lon: float, candidates: list[BarSearc
         if now < _walking_next_request_at:
             return candidates
         _walking_next_request_at = now + 1.1
+    osrm_budget = PROVIDER_BUDGETS["osrm"]
+    ok, _reason = osrm_budget.try_acquire()
+    if not ok:
+        return candidates
     try:
-        data = _http_get_json(url, timeout=5)
+        data = _http_get_json(url, timeout=osrm_budget.timeout_seconds)
         durations = data.get("durations")
         if data.get("code") != "Ok" or not isinstance(durations, list) or len(durations) != 1:
             return candidates
@@ -486,6 +699,8 @@ def compute_real_walking_times(lat: float, lon: float, candidates: list[BarSearc
         return reachable
     except Exception:
         return candidates  # Network failure: retain unknown durations, unchanged API schema.
+    finally:
+        osrm_budget.release()
 
 @router.get("/nearby", response_model=list[BarSearchResult])
 def get_nearby_bars(
@@ -493,6 +708,7 @@ def get_nearby_bars(
     lon: float,
     max_travel_time_minutes: int = Query(..., le=MAX_NEARBY_MINUTES),
     filter_key: Optional[str] = Query(None, max_length=MAX_FILTER_KEY_LEN),
+    coord_source: Optional[str] = Query("unknown", max_length=20),
     response: Response = None,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
@@ -501,12 +717,14 @@ def get_nearby_bars(
     if max_travel_time_minutes <= 0:
         return _nearby_response(NearbyResults(), response)
 
+    cacheable = _is_cacheable_coord_source(lat, lon, coord_source)
     # Round coordinates to 3 decimal places (~110m) to match privacy minimization and improve cache hit rate.
     cache_key = (round(lat, 3), round(lon, 3), max_travel_time_minutes, filter_key,
                  _walking_routing_enabled(), WALKING_BASE_URL)
-    cached = NEARBY_CACHE.get(cache_key)
-    if cached is not None:
-        return _nearby_response(cached, response, cached=True)
+    if cacheable:
+        cached = NEARBY_CACHE.get(cache_key)
+        if cached is not None:
+            return _nearby_response(cached, response, cached=True)
 
     # Calculate travel distance limit: 4.8 km/h = 80 meters per minute
     radius = int(80.0 * max_travel_time_minutes)
@@ -520,31 +738,25 @@ def get_nearby_bars(
             osm_query = filter_obj.osm_query
             google_type = filter_obj.google_type
 
-    if not _acquire_external_places_slot():
-        return _nearby_response(NearbyResults(provider="none", limited=True, reason="rate_limited"), response)
-
     provider = os.getenv("PLACE_SEARCH_PROVIDER", "photon").lower()
     candidates = []
-    try:
-        if provider == "google":
-            key = os.getenv("GOOGLE_PLACES_API_KEY")
-            if not key:
-                candidates = search_overpass_nearby(lat, lon, radius, osm_query, filter_key)
-            else:
-                candidates = search_google_nearby(lat, lon, radius, key, google_type, filter_key)
-        else:
+    if provider == "google":
+        key = os.getenv("GOOGLE_PLACES_API_KEY")
+        if not key:
             candidates = search_overpass_nearby(lat, lon, radius, osm_query, filter_key)
+        else:
+            candidates = search_google_nearby(lat, lon, radius, key, google_type, filter_key)
+    else:
+        candidates = search_overpass_nearby(lat, lon, radius, osm_query, filter_key)
 
-        # Retain supplier status while the existing filtering/routing produces new lists.
-        diagnostics = dict(provider=getattr(candidates, "provider", "google" if provider == "google" else "unknown"),
-                           raw_count=getattr(candidates, "raw_count", len(candidates)),
-                           limited=getattr(candidates, "limited", False),
-                           reason=getattr(candidates, "reason", "unknown"))
+    # Retain supplier status while the existing filtering/routing produces new lists.
+    diagnostics = dict(provider=getattr(candidates, "provider", "google" if provider == "google" else "unknown"),
+                       raw_count=getattr(candidates, "raw_count", len(candidates)),
+                       limited=getattr(candidates, "limited", False),
+                       reason=getattr(candidates, "reason", "unknown"))
 
-        # Compute real walking times when enabled
-        candidates = compute_real_walking_times(lat, lon, _unique_nearby(candidates))
-    finally:
-        _release_external_places_slot()
+    # Compute real walking times when enabled
+    candidates = compute_real_walking_times(lat, lon, _unique_nearby(candidates))
 
     filtered_results = []
     for c in candidates:
@@ -562,10 +774,9 @@ def get_nearby_bars(
         distance_meters(lat, lon, x.latitude, x.longitude), x.name.casefold()))
     res = NearbyResults(filtered_results[:50], **diagnostics, filtered_count=len(filtered_results))
 
-    # Cache complete non-empty responses independently of whether real walking routing is enabled;
-    # when walking routing is enabled, skip caching failed/unrouted responses so the next request retries.
+    # Conservative privacy policy: never cache personal GPS or uncertain provenance.
     routing_complete = (not _walking_routing_enabled()) or all(c.estimated_minutes is not None for c in res)
-    if len(res) > 0 and not res.limited and routing_complete:
+    if cacheable and len(res) > 0 and not res.limited and routing_complete:
         NEARBY_CACHE.set(cache_key, res)
 
     return _nearby_response(res, response)
@@ -622,9 +833,14 @@ def search_overpass_nearby(lat: float, lon: float, radius: int, osm_query: Optio
     deadline = time.monotonic() + 9
     res_data = None
     failure = "overpass_unavailable"
-    for idx, server in enumerate(servers):
+    overpass_budget = PROVIDER_BUDGETS["overpass"]
+    for idx, server in enumerate(servers[: overpass_budget.max_attempts]):
         remaining = deadline - time.monotonic()
         if remaining <= 1.0:
+            break
+        ok, budget_reason = overpass_budget.try_acquire()
+        if not ok:
+            failure = budget_reason
             break
         # Primary mirror gets adequate time to respond (up to 5.5s); backup mirror gets up to 2.5s.
         # Reserves remaining time for the bounded Photon fallback.
@@ -649,6 +865,8 @@ def search_overpass_nearby(lat: float, lon: float, radius: int, osm_query: Optio
         except Exception:
             # Do not log provider URLs, queries or exception strings.
             continue
+        finally:
+            overpass_budget.release()
 
     def photon_fallback(reason):
         remaining = deadline - time.monotonic()
@@ -659,6 +877,9 @@ def search_overpass_nearby(lat: float, lon: float, radius: int, osm_query: Optio
                 return NearbyResults(fallback, provider="photon",
                                      raw_count=getattr(fallback, "raw_count", len(fallback)),
                                      limited=True, reason=reason)
+            except HTTPException as exc:
+                if exc.status_code == status.HTTP_429_TOO_MANY_REQUESTS:
+                    return NearbyResults(provider="none", limited=True, reason="provider_rate_limited")
             except Exception:
                 pass
         return NearbyResults(provider="none", limited=True, reason="providers_unavailable")
@@ -744,9 +965,12 @@ def search_google_nearby(lat: float, lon: float, radius: int, key: str, google_t
     }
     
     url = f"https://maps.googleapis.com/maps/api/place/nearbysearch/json?{urllib.parse.urlencode(query_params)}"
-    
+    budget = PROVIDER_BUDGETS["google"]
+    ok, _reason = budget.try_acquire()
+    if not ok:
+        return search_overpass_nearby(lat, lon, radius, None, filter_key)
     try:
-        data = _http_get_json(url, timeout=5)
+        data = _http_get_json(url, timeout=budget.timeout_seconds)
             
         status_google = data.get("status")
         if status_google not in ["OK", "ZERO_RESULTS"]:
@@ -792,5 +1016,7 @@ def search_google_nearby(lat: float, lon: float, radius: int, key: str, google_t
                 )
             )
         return results
-    except Exception as e:
+    except Exception:
         return search_overpass_nearby(lat, lon, radius, None, filter_key)
+    finally:
+        budget.release()

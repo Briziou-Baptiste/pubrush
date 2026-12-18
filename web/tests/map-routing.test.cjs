@@ -34,16 +34,22 @@ test('isSameVenue deduplicates accents/case within 10m and keeps distant venues 
   assert.equal(routing.isSameVenue(a, c), false);
 });
 
-test('optimizeStopOrder keeps first stop fixed and shortens zigzag route', () => {
+test('optimizeStopOrder keeps first stop fixed, preserves properties, and never worsens distance', () => {
   const stops = [
-    { name: 'Start', latitude: 48.856, longitude: 2.35 },
-    { name: 'Far', latitude: 48.87, longitude: 2.35 },
-    { name: 'Near', latitude: 48.857, longitude: 2.351 },
+    { name: 'Start', tag: 'alpha', latitude: 48.856, longitude: 2.35 },
+    { name: 'Far', tag: 'beta', latitude: 48.87, longitude: 2.35 },
+    { name: 'Near', tag: 'gamma', latitude: 48.857, longitude: 2.351 },
   ];
   const opt = routing.optimizeStopOrder(stops);
   assert.equal(opt[0].name, 'Start');
+  assert.equal(opt[0].tag, 'alpha');
   assert.equal(opt[1].name, 'Near');
+  assert.equal(opt[1].tag, 'gamma');
   assert.equal(opt[2].name, 'Far');
+  assert.equal(opt[2].tag, 'beta');
+
+  // Already optimal sequence is preserved without degradation.
+  assert.deepEqual(routing.optimizeStopOrder(opt).map((s) => s.name), ['Start', 'Near', 'Far']);
 });
 
 test('summarizeRoute distinguishes walking, estimated, mixed, partial, and unavailable modes', () => {
@@ -87,46 +93,53 @@ test('summarizeRoute distinguishes walking, estimated, mixed, partial, and unava
   assert.equal(routing.summarizeRoute([unavailSeg]).isPartial, false);
 });
 
-test('citySearch distinguishes homonymous communes by geographic ID and administrative context', async () => {
-  const res = await citySearch.searchCities('Saint-Denis', undefined, async () => ({
-    ok: true,
-    json: async () => ({
-      features: [
-        {
-          geometry: { coordinates: [2.3574, 48.9362] },
-          properties: {
-            osm_id: 7444,
-            osm_type: 'R',
-            name: 'Saint-Denis',
-            county: 'Seine-Saint-Denis',
-            state: 'Île-de-France',
-            country: 'France',
-          },
-        },
-        {
-          geometry: { coordinates: [55.4481, -20.8823] },
-          properties: {
-            osm_id: 1859502,
-            osm_type: 'R',
-            name: 'Saint-Denis',
-            county: 'La Réunion',
-            state: 'La Réunion',
-            country: 'France',
-          },
-        },
+test('mergeCityResults never collapses distinct OSM IDs even with identical administrative labels', () => {
+  const remote = [
+    { id: 'osm:R:7444', name: 'Saint-Denis', county: 'Seine-Saint-Denis', region: 'Île-de-France', country: 'France', latitude: 48.9362, longitude: 2.3574 },
+    { id: 'osm:N:9999', name: 'Saint-Denis', county: 'Seine-Saint-Denis', region: 'Île-de-France', country: 'France', latitude: 48.937, longitude: 2.358 },
+  ];
+  const merged = citySearch.mergeCityResults(remote, [], 6);
+  assert.equal(merged.length, 2);
+  assert.deepEqual(merged.map((c) => c.id), ['osm:R:7444', 'osm:N:9999']);
+});
+
+test('searchCities uses backend proxy /api/bars/cities and never calls Photon directly', async () => {
+  const calledUrls = [];
+  const res = await citySearch.searchCities('Saint-Denis', undefined, async (url) => {
+    calledUrls.push(String(url));
+    return {
+      ok: true,
+      json: async () => [
+        { id: 'osm:R:7444', name: 'Saint-Denis', county: 'Seine-Saint-Denis', region: 'Île-de-France', country: 'France', latitude: 48.9362, longitude: 2.3574 },
+        { id: 'osm:R:1859502', name: 'Saint-Denis', county: 'La Réunion', region: 'La Réunion', country: 'France', latitude: -20.8823, longitude: 55.4481 },
       ],
-    }),
-  }));
+    };
+  });
+  assert.equal(calledUrls.length, 1);
+  assert.ok(calledUrls[0].startsWith('/api/bars/cities?'));
+  assert.ok(!calledUrls[0].includes('photon.komoot.io'));
+  assert.equal(res.degraded, false);
   assert.equal(res.cities.length, 2);
-  assert.notEqual(res.cities[0].id, res.cities[1].id);
   assert.notEqual(citySearch.formatCityContext(res.cities[0]), citySearch.formatCityContext(res.cities[1]));
+});
+
+test('searchCities falls back to curated French cities on proxy error or 429', async () => {
+  const res429 = await citySearch.searchCities('Lyon', undefined, async () => ({ ok: false, status: 429 }));
+  assert.equal(res429.degraded, true);
+  assert.equal(res429.reason, 'rate_limited');
+  assert.equal(res429.cities[0].name, 'Lyon');
+
+  const resNet = await citySearch.searchCities('Lyon', undefined, async () => { throw new Error('offline'); });
+  assert.equal(resNet.degraded, true);
+  assert.equal(resNet.cities[0].name, 'Lyon');
+  assert.equal(citySearch.isValidCity(resNet.cities[0]), true);
+  assert.equal(citySearch.isValidCity({ name: 'Bad', latitude: NaN }), false);
 });
 
 test('createWalkingRouter handles disabled, walking, NoRoute, and network failure modes', async () => {
   const a = { latitude: 48.8566, longitude: 2.3522 };
   const b = { latitude: 48.859, longitude: 2.355 };
 
-  // Disabled -> straight_line without calling fetch
   let calls = 0;
   const disabledRouter = routing.createWalkingRouter({
     enabled: false,
@@ -140,7 +153,6 @@ test('createWalkingRouter handles disabled, walking, NoRoute, and network failur
   assert.ok(disabledSeg.distanceMeters > 0);
   assert.ok(disabledSeg.durationMinutes >= 1);
 
-  // Enabled + valid OSRM -> walking
   const okRouter = routing.createWalkingRouter({
     enabled: true,
     fetch: async () => ({
@@ -163,7 +175,6 @@ test('createWalkingRouter handles disabled, walking, NoRoute, and network failur
   assert.equal(okSeg.distanceMeters, 420);
   assert.equal(okSeg.durationMinutes, 5);
 
-  // NoRoute -> unavailable
   const noRouteRouter = routing.createWalkingRouter({
     enabled: true,
     fetch: async () => ({ ok: true, json: async () => ({ code: 'NoRoute' }) }),
@@ -172,7 +183,6 @@ test('createWalkingRouter handles disabled, walking, NoRoute, and network failur
   });
   assert.equal((await noRouteRouter.fetchRoute(a, b)).status, 'unavailable');
 
-  // Network error -> degraded straight_line fallback
   const errRouter = routing.createWalkingRouter({
     enabled: true,
     fetch: async () => { throw new Error('network down'); },
@@ -180,36 +190,4 @@ test('createWalkingRouter handles disabled, walking, NoRoute, and network failur
     sleep: async () => {},
   });
   assert.equal((await errRouter.fetchRoute(a, b)).status, 'straight_line');
-});
-
-test('citySearch falls back to curated French cities when Photon is unavailable', async () => {
-  const res = await citySearch.searchCities('Lyon', undefined, async () => {
-    throw new Error('offline');
-  });
-  assert.equal(res.degraded, true);
-  assert.ok(res.cities.length >= 1);
-  assert.equal(res.cities[0].name, 'Lyon');
-  assert.equal(citySearch.isValidCity(res.cities[0]), true);
-  assert.equal(citySearch.isValidCity({ name: 'Bad', latitude: NaN }), false);
-});
-
-test('citySearch parses Photon features and deduplicates against curated catalog', async () => {
-  const res = await citySearch.searchCities('Paris', undefined, async () => ({
-    ok: true,
-    json: async () => ({
-      features: [
-        {
-          geometry: { coordinates: [2.3522, 48.8566] },
-          properties: { name: 'Paris', state: 'Île-de-France', country: 'France' },
-        },
-        {
-          geometry: { coordinates: [-95.5555, 33.6609] },
-          properties: { name: 'Paris', state: 'Texas', country: 'United States' },
-        },
-      ],
-    }),
-  }));
-  assert.equal(res.degraded, false);
-  assert.equal(res.cities.filter((c) => c.name === 'Paris' && c.country === 'France').length, 1);
-  assert.ok(res.cities.some((c) => c.country === 'United States'));
 });

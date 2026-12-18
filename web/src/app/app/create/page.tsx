@@ -83,6 +83,27 @@ function Planner({ user, onSessionLost }: MemberProps) {
   const created = useRef(false);
   const nextKey = useRef(0);
   const routeSeqRef = useRef(0);
+  const mobileTabRefs = useRef<Record<MobileTab, HTMLButtonElement | null>>({
+    search: null,
+    map: null,
+    stops: null,
+  });
+
+  const MOBILE_TAB_ORDER: MobileTab[] = ["search", "map", "stops"];
+
+  function handleMobileTabKeyDown(event: React.KeyboardEvent<HTMLButtonElement>, current: MobileTab) {
+    const idx = MOBILE_TAB_ORDER.indexOf(current);
+    let nextIdx = -1;
+    if (event.key === "ArrowRight") nextIdx = (idx + 1) % MOBILE_TAB_ORDER.length;
+    else if (event.key === "ArrowLeft") nextIdx = (idx - 1 + MOBILE_TAB_ORDER.length) % MOBILE_TAB_ORDER.length;
+    else if (event.key === "Home") nextIdx = 0;
+    else if (event.key === "End") nextIdx = MOBILE_TAB_ORDER.length - 1;
+    if (nextIdx < 0) return;
+    event.preventDefault();
+    const nextTab = MOBILE_TAB_ORDER[nextIdx];
+    setMobileTab(nextTab);
+    mobileTabRefs.current[nextTab]?.focus();
+  }
 
   useEffect(() => () => mutation.current?.abort(), []);
 
@@ -426,40 +447,55 @@ function Planner({ user, onSessionLost }: MemberProps) {
       {/* Step 1: Map-centric route builder */}
       {step === 1 && (
         <div className="flex flex-col gap-3">
-          {/* Mobile quick-switcher */}
+          {/* Mobile quick-switcher with full WAI-ARIA keyboard navigation */}
           <div
             role="tablist"
             aria-label="Vues de création du parcours"
             className="grid grid-cols-3 gap-1 rounded-xl border border-slate-800 bg-slate-900 p-1 lg:hidden"
           >
             <button
+              ref={(el) => { mobileTabRefs.current.search = el; }}
+              id="create-tab-search"
               type="button"
               role="tab"
               aria-selected={mobileTab === "search"}
+              aria-controls="create-panel-search"
+              tabIndex={mobileTab === "search" ? 0 : -1}
               onClick={() => setMobileTab("search")}
-              className={`inline-flex min-h-9 cursor-pointer items-center justify-center gap-1.5 rounded-lg text-xs font-semibold transition-colors ${
+              onKeyDown={(e) => handleMobileTabKeyDown(e, "search")}
+              className={`inline-flex min-h-9 cursor-pointer items-center justify-center gap-1.5 rounded-lg text-xs font-semibold transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-400 ${
                 mobileTab === "search" ? "bg-rose-500/20 text-rose-200" : "text-slate-400"
               }`}
             >
               <Search className="size-3.5" aria-hidden /> Recherche
             </button>
             <button
+              ref={(el) => { mobileTabRefs.current.map = el; }}
+              id="create-tab-map"
               type="button"
               role="tab"
               aria-selected={mobileTab === "map"}
+              aria-controls="create-panel-map"
+              tabIndex={mobileTab === "map" ? 0 : -1}
               onClick={() => setMobileTab("map")}
-              className={`inline-flex min-h-9 cursor-pointer items-center justify-center gap-1.5 rounded-lg text-xs font-semibold transition-colors ${
+              onKeyDown={(e) => handleMobileTabKeyDown(e, "map")}
+              className={`inline-flex min-h-9 cursor-pointer items-center justify-center gap-1.5 rounded-lg text-xs font-semibold transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-400 ${
                 mobileTab === "map" ? "bg-rose-500/20 text-rose-200" : "text-slate-400"
               }`}
             >
               <MapPin className="size-3.5" aria-hidden /> Carte
             </button>
             <button
+              ref={(el) => { mobileTabRefs.current.stops = el; }}
+              id="create-tab-stops"
               type="button"
               role="tab"
               aria-selected={mobileTab === "stops"}
+              aria-controls="create-panel-stops"
+              tabIndex={mobileTab === "stops" ? 0 : -1}
               onClick={() => setMobileTab("stops")}
-              className={`inline-flex min-h-9 cursor-pointer items-center justify-center gap-1.5 rounded-lg text-xs font-semibold transition-colors ${
+              onKeyDown={(e) => handleMobileTabKeyDown(e, "stops")}
+              className={`inline-flex min-h-9 cursor-pointer items-center justify-center gap-1.5 rounded-lg text-xs font-semibold transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-400 ${
                 mobileTab === "stops" ? "bg-rose-500/20 text-rose-200" : "text-slate-400"
               }`}
             >
@@ -470,7 +506,12 @@ function Planner({ user, onSessionLost }: MemberProps) {
           <div className="grid items-start gap-4 lg:grid-cols-[minmax(0,430px)_minmax(0,1fr)]">
             {/* Left panel: Search & ordered timeline */}
             <div className="flex flex-col gap-4">
-              <div className={mobileTab === "search" ? "block" : "hidden lg:block"}>
+              <div
+                id="create-panel-search"
+                role="tabpanel"
+                aria-labelledby="create-tab-search"
+                className={mobileTab === "search" ? "block" : "hidden lg:block"}
+              >
                 <VenueSearch
                   onSessionLost={onSessionLost}
                   disabled={stops.length >= 50}
@@ -488,6 +529,9 @@ function Planner({ user, onSessionLost }: MemberProps) {
               </div>
 
               <section
+                id="create-panel-stops"
+                role="tabpanel"
+                aria-labelledby="create-tab-stops"
                 className={`pr-card flex flex-col gap-3 ${
                   mobileTab === "stops" ? "flex" : "hidden lg:flex"
                 }`}
@@ -516,6 +560,9 @@ function Planner({ user, onSessionLost }: MemberProps) {
 
             {/* Prominent central/right sticky interactive map */}
             <div
+              id="create-panel-map"
+              role="tabpanel"
+              aria-labelledby="create-tab-map"
               className={`${
                 mobileTab === "map" ? "block" : "hidden lg:block"
               } lg:sticky lg:top-20`}
@@ -546,8 +593,15 @@ function Planner({ user, onSessionLost }: MemberProps) {
               {stops.length >= 2 && (
                 <span className="hidden items-center gap-1.5 text-xs text-slate-300 sm:inline-flex">
                   <Footprints className="size-3.5 text-rose-400" aria-hidden />
-                  {formatDistance(summary.totalDistanceMeters)} ·{" "}
-                  {formatWalkingMinutes(summary.totalDurationMinutes)}
+                  {summary.mode === "unavailable"
+                    ? "Distance et durée indisponibles"
+                    : summary.isPartial
+                      ? `Partiel · ${formatDistance(summary.totalDistanceMeters)} · ${formatWalkingMinutes(summary.totalDurationMinutes)}`
+                      : summary.mode === "walking"
+                        ? `${formatDistance(summary.totalDistanceMeters)} · ${formatWalkingMinutes(summary.totalDurationMinutes)} (piéton)`
+                        : `≈ ${formatDistance(summary.totalDistanceMeters)} · ${formatWalkingMinutes(summary.totalDurationMinutes)} (${
+                            summary.mode === "mixed" ? "mixte" : "estimation"
+                          })`}
                 </span>
               )}
               <Button

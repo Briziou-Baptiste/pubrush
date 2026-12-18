@@ -8,9 +8,11 @@ def clean_routing_cache(monkeypatch):
     monkeypatch.setenv("WALKING_ROUTING_ENABLED", "true")
     monkeypatch.setenv("ENVIRONMENT", "test")
     bars._walking_next_request_at = 0
+    bars._reset_all_provider_budgets()
     bars.NEARBY_CACHE.clear()
     yield
     bars._walking_next_request_at = 0
+    bars._reset_all_provider_budgets()
     bars.NEARBY_CACHE.clear()
 
 def candidates(count=2):
@@ -44,6 +46,7 @@ def test_malformed_matrix_stays_unknown(mock, data):
 def test_provider_failure_stays_unknown_and_is_retried(mock):
     assert all(c.estimated_minutes is None for c in bars.compute_real_walking_times(43.6045, 1.444, candidates()))
     bars._walking_next_request_at = 0
+    bars.PROVIDER_BUDGETS['osrm'].reset()
     bars.compute_real_walking_times(43.6045, 1.444, candidates())
     assert mock.call_count == 2
 
@@ -62,6 +65,7 @@ def test_nearby_failure_not_cached(mock_http, mock_search, client, user_auth_hea
     url = '/bars/nearby?lat=43.6045&lon=1.444&max_travel_time_minutes=15'
     for _ in range(2):
         bars._walking_next_request_at = 0
+        bars.PROVIDER_BUDGETS['osrm'].reset()
         response = client.get(url, headers=user_auth_headers)
         assert response.status_code == 200
         assert all(c['estimated_minutes'] is None for c in response.json())
@@ -90,7 +94,7 @@ def test_production_rejects_inherited_demo_flag(mock, monkeypatch):
 def test_disabled_nearby_cannot_reuse_enabled_cache(mock_http, mock_search, client, user_auth_headers, monkeypatch):
     mock_search.side_effect = lambda *args: candidates()
     mock_http.return_value = {'code': 'Ok', 'durations': [[0, 60, 60]]}
-    url = '/bars/nearby?lat=43.6045&lon=1.444&max_travel_time_minutes=15'
+    url = '/bars/nearby?lat=43.6045&lon=1.444&max_travel_time_minutes=15&coord_source=city'
     warm = client.get(url, headers=user_auth_headers)
     assert warm.status_code == 200
     assert all(c['estimated_minutes'] == 1 for c in warm.json())

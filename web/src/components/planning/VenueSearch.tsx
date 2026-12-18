@@ -202,6 +202,54 @@ export default function VenueSearch({
     return viewportCenter ?? (lastStop ? { latitude: lastStop.latitude, longitude: lastStop.longitude } : null);
   }, [anchor, geoPosition, lastStop, viewportCenter, activeCity]);
 
+  const coordSource = useMemo<"city" | "viewport" | "stop" | "gps" | null>(() => {
+    if (anchor === "geolocation" && geoPosition) return "gps";
+    if (anchor === "last_stop" && lastStop) return "stop";
+    if (anchor === "viewport" && viewportCenter) return "viewport";
+    if (activeCity) return "city";
+    if (viewportCenter) return "viewport";
+    if (lastStop) return "stop";
+    return null;
+  }, [anchor, geoPosition, lastStop, viewportCenter, activeCity]);
+
+  // Effective search identity centralizing cancellation & stale-response protection across all inputs.
+  const searchContextKey = useMemo(() => {
+    const coordDecimals = coordSource === "gps" ? 3 : 4;
+    const coordKey = anchorCoords
+      ? `${anchorCoords.latitude.toFixed(coordDecimals)},${anchorCoords.longitude.toFixed(coordDecimals)}`
+      : "none";
+    return [
+      activeCity?.id ?? "no-city",
+      anchor,
+      coordSource ?? "none",
+      coordKey,
+      radiusMinutes,
+      query.trim().toLowerCase(),
+    ].join("|");
+  }, [activeCity?.id, anchor, coordSource, anchorCoords, radiusMinutes, query]);
+
+  const currentContextKeyRef = useRef(searchContextKey);
+  const previousContextKeyRef = useRef(searchContextKey);
+
+  // Immediately invalidate in-flight requests and clear stale results whenever effective search context changes.
+  useEffect(() => {
+    currentContextKeyRef.current = searchContextKey;
+    if (previousContextKeyRef.current !== searchContextKey) {
+      previousContextKeyRef.current = searchContextKey;
+      searchControllerRef.current?.abort();
+      searchControllerRef.current = null;
+      searchSeqRef.current += 1;
+      queueMicrotask(() => {
+        setResults([]);
+        setSearched(false);
+        setSearchMode(null);
+        setProviderNotice("");
+        setError("");
+        setLoading(false);
+      });
+    }
+  }, [searchContextKey]);
+
   const radiusOption = RADIUS_OPTIONS.find((r) => r.maxTravelTimeMinutes === radiusMinutes) ?? RADIUS_OPTIONS[1];
 
   function handleCityInputChange(value: string) {
@@ -287,6 +335,8 @@ export default function VenueSearch({
           latitude: pos.coords.latitude,
           longitude: pos.coords.longitude,
         };
+        // Synchronously cancel any delayed non-GPS search before switching context.
+        invalidateSearch();
         setGeoPosition(coords);
         setGeoState("granted");
         setAnchor("geolocation");
@@ -313,6 +363,7 @@ export default function VenueSearch({
     const controller = new AbortController();
     searchControllerRef.current = controller;
     const seq = ++searchSeqRef.current;
+    const requestContextKey = searchContextKey;
 
     setError("");
     setProviderNotice("");
@@ -323,23 +374,42 @@ export default function VenueSearch({
 
     try {
       const params = new URLSearchParams({ q: trimmed });
-      if (anchorCoords) {
-        // Minimize transmitted coordinate precision (~110 m) for privacy and cache reuse.
-        const decimals = anchor === "geolocation" ? 3 : 4;
+      if (anchorCoords && coordSource) {
+        // Minimize transmitted coordinate precision (~110 m) for personal GPS privacy.
+        const decimals = coordSource === "gps" ? 3 : 4;
         params.set("lat", anchorCoords.latitude.toFixed(decimals));
         params.set("lon", anchorCoords.longitude.toFixed(decimals));
+        params.set("coord_source", coordSource);
       }
       const venues = await request<Venue[]>(`/bars/search?${params.toString()}`, controller);
-      if (searchSeqRef.current !== seq) return;
+      if (
+        searchSeqRef.current !== seq ||
+        currentContextKeyRef.current !== requestContextKey ||
+        controller.signal.aborted
+      ) {
+        return;
+      }
       setResults(Array.isArray(venues) ? venues : []);
       setSearched(true);
     } catch (err) {
-      if (searchSeqRef.current !== seq) return;
+      if (
+        searchSeqRef.current !== seq ||
+        currentContextKeyRef.current !== requestContextKey ||
+        controller.signal.aborted
+      ) {
+        return;
+      }
       if (err instanceof DOMException && err.name === "AbortError") return;
       if (err instanceof WebApiError && err.status === 401) onSessionLost();
-      else setError("Recherche indisponible. Réessaie.");
+      else if (err instanceof WebApiError && err.status === 429) {
+        setError("Limite de recherche atteinte. Patiente quelques secondes.");
+      } else {
+        setError("Recherche indisponible. Réessaie.");
+      }
     } finally {
-      if (searchSeqRef.current === seq) setLoading(false);
+      if (searchSeqRef.current === seq && currentContextKeyRef.current === requestContextKey) {
+        setLoading(false);
+      }
     }
   }
 
@@ -353,6 +423,7 @@ export default function VenueSearch({
     const controller = new AbortController();
     searchControllerRef.current = controller;
     const seq = ++searchSeqRef.current;
+    const requestContextKey = searchContextKey;
 
     setError("");
     setProviderNotice("");
@@ -363,12 +434,13 @@ export default function VenueSearch({
 
     const timer = setTimeout(() => controller.abort(), 12_000);
     try {
-      const decimals = anchor === "geolocation" ? 3 : 4;
+      const decimals = coordSource === "gps" ? 3 : 4;
       const params = new URLSearchParams({
         lat: anchorCoords.latitude.toFixed(decimals),
         lon: anchorCoords.longitude.toFixed(decimals),
         max_travel_time_minutes: String(radiusMinutes),
         filter_key: "bar",
+        coord_source: coordSource ?? "unknown",
       });
       const res = await fetch(`${WEB_API}/bars/nearby?${params.toString()}`, {
         method: "GET",
@@ -376,7 +448,13 @@ export default function VenueSearch({
         credentials: "same-origin",
         signal: controller.signal,
       });
-      if (searchSeqRef.current !== seq) return;
+      if (
+        searchSeqRef.current !== seq ||
+        currentContextKeyRef.current !== requestContextKey ||
+        controller.signal.aborted
+      ) {
+        return;
+      }
       if (res.status === 401) {
         onSessionLost();
         return;
@@ -385,27 +463,43 @@ export default function VenueSearch({
         setProviderNotice(
           res.status === 404
             ? "Recherche à proximité indisponible sur cet environnement (utilise la recherche par nom)."
-            : "Fournisseur de bars à proximité indisponible (utilise la recherche par nom).",
+            : res.status === 429
+              ? "Quota de recherche à proximité temporairement atteint. Réessaie plus tard."
+              : "Fournisseur de bars à proximité indisponible (utilise la recherche par nom).",
         );
         setSearched(true);
         return;
       }
 
       const provider = (res.headers.get("X-Places-Provider") || "").toLowerCase();
+      const reason = (res.headers.get("X-Places-Reason") || "").toLowerCase();
       const limited = res.headers.get("X-Places-Limited") === "true" || provider === "photon";
       const data = (await res.json()) as Venue[];
-      if (searchSeqRef.current !== seq) return;
+      if (
+        searchSeqRef.current !== seq ||
+        currentContextKeyRef.current !== requestContextKey ||
+        controller.signal.aborted
+      ) {
+        return;
+      }
 
       const list = Array.isArray(data) ? data : [];
       setResults(list);
       setSearched(true);
-      if (provider === "none") {
+      if (reason === "daily_budget_exhausted" || reason === "provider_rate_limited" || reason === "provider_busy") {
+        setProviderNotice("Quota temporaire des fournisseurs cartographiques atteint. Essaie la recherche par nom.");
+      } else if (provider === "none") {
         setProviderNotice("Services cartographiques temporairement indisponibles.");
       } else if (limited && list.length > 0) {
         setProviderNotice("Résultats partiels (mode secours Photon). Essaie aussi la recherche par nom.");
       }
     } catch (err) {
-      if (searchSeqRef.current !== seq) return;
+      if (
+        searchSeqRef.current !== seq ||
+        currentContextKeyRef.current !== requestContextKey
+      ) {
+        return;
+      }
       if (err instanceof DOMException && err.name === "AbortError") {
         setProviderNotice("Délai dépassé pour la recherche à proximité. Essaie un rayon plus court ou la recherche par nom.");
         return;
@@ -413,7 +507,9 @@ export default function VenueSearch({
       setProviderNotice("Fournisseur à proximité inaccessible. La recherche par nom reste disponible.");
     } finally {
       clearTimeout(timer);
-      if (searchSeqRef.current === seq) setLoading(false);
+      if (searchSeqRef.current === seq && currentContextKeyRef.current === requestContextKey) {
+        setLoading(false);
+      }
     }
   }
 
@@ -582,8 +678,9 @@ export default function VenueSearch({
           >
             <p>
               Une position approximative (~110 m) est envoyée uniquement pendant ta recherche à
-              l’API PubRush et aux services OpenStreetMap (Photon / Overpass). Elle n’est jamais
-              enregistrée ni stockée.
+              l’API PubRush et aux services OpenStreetMap (Photon / Overpass). PubRush ne la stocke
+              ni ne la met en cache ; la rétention des journaux réseau chez ces fournisseurs tiers
+              reste soumise à leurs propres politiques.
             </p>
             <div className="flex flex-wrap gap-2">
               <Button type="button" size="sm" variant="primary" onClick={requestGeolocation}>

@@ -20,19 +20,24 @@ def isolated(monkeypatch):
     monkeypatch.setenv('PLACE_SEARCH_PROVIDER', 'photon')
     monkeypatch.setenv('WALKING_ROUTING_ENABLED', 'true')
     bars.NEARBY_CACHE.clear()
+    bars._reset_all_provider_budgets()
     yield
     bars.NEARBY_CACHE.clear()
+    bars._reset_all_provider_budgets()
 
 
-def nearby(client, headers):
-    return client.get('/bars/nearby', params={'lat': CENTER[0], 'lon': CENTER[1],
-                      'max_travel_time_minutes': 12, 'filter_key': 'bar'}, headers=headers)
+def nearby(client, headers, coord_source=None):
+    params = {'lat': CENTER[0], 'lon': CENTER[1],
+              'max_travel_time_minutes': 12, 'filter_key': 'bar'}
+    if coord_source is not None:
+        params['coord_source'] = coord_source
+    return client.get('/bars/nearby', params=params, headers=headers)
 
 
 @patch.object(bars, '_http_get_json', return_value=NORMAL)
 def test_tito_full_chain_counts_and_compatible_list(http, client, user_auth_headers, caplog):
     with caplog.at_level('INFO', logger='uvicorn.error'):
-        response = nearby(client, user_auth_headers)
+        response = nearby(client, user_auth_headers, coord_source='city')
     assert response.status_code == 200
     assert isinstance(response.json(), list)
     assert len(response.json()) == 50
