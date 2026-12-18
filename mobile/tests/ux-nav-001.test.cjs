@@ -6,6 +6,9 @@ const Module = require('node:module');
 const ts = require('typescript');
 const React = require('react');
 const { StackRouter, CommonActions, StackActions } = require('@react-navigation/routers');
+const { StackRouter: ExpoStackRouter } = require('expo-router/build/react-navigation/routers/StackRouter');
+const { BaseRouter: ExpoBaseRouter } = require('expo-router/build/react-navigation/routers/BaseRouter');
+const { RouterActionHandling } = require('expo-router/build/react-navigation/routers/types');
 const src = path.resolve(__dirname, '../src');
 
 function load(relative, mocks = {}) {
@@ -49,18 +52,77 @@ function find(node, predicate) {
   if (predicate(node)) return node;
   return React.Children.toArray(node.props?.children).map(child => find(child, predicate)).find(Boolean);
 }
-function stack(routes) {
+function stack(routes, sdk58 = false) {
   const routeNames = ['index','login','home','active-barathon', ...Object.keys(policy.navigationTitles)];
   const options = { routeNames, routeParamList: {}, routeGetIdList: {} };
+  const actions = [];
+  if (sdk58) {
+    const reducer = ExpoStackRouter({ initialRouteName: routes[0].name });
+    let state = {
+      key: 'stack-root',
+      type: 'stack',
+      stale: false,
+      routeKeySeq: routes.length,
+      routeNames,
+      index: routes.length - 1,
+      routes: routes.map((r, idx) => ({ key: `${r.name}-${idx}`, ...r })),
+    };
+    function dispatch(action) {
+      actions.push(action);
+      const result = reducer.getStateForAction(state, action, options);
+      assert.notEqual(result, RouterActionHandling.Unhandled, `SDK 58 rejected navigation action ${action.type}`);
+      assert.ok(result && result.state, `Unhandled navigation action ${action.type}`);
+      state = result.state;
+    }
+    const toRoute = href => {
+      const rawPath = typeof href === 'string' ? href : href.pathname;
+      const name = rawPath === '/join' ? 'join/index' : String(rawPath).replace(/^\//, '');
+      const params = typeof href === 'string' ? undefined : href.params;
+      return { name, params };
+    };
+    const router = {
+      canDismiss: () => state.routes.length > 1,
+      dismissAll: () => dispatch(StackActions.popToTop()),
+      replace: href => {
+        const target = toRoute(href);
+        dispatch(StackActions.replace(target.name, target.params));
+      },
+    };
+    return {
+      actions, router, dispatch,
+      reset: payload => dispatch(CommonActions.reset(payload)),
+      goBack: () => dispatch(StackActions.pop()),
+      canGoBack: () => state.index > 0,
+      getState: () => state,
+      getCurrentRoute: () => state.routes[state.index],
+      isReady: () => true,
+    };
+  }
   const reducer = StackRouter({ initialRouteName: routes[0].name });
   let state = reducer.getInitialState(options);
   function dispatch(action) {
+    actions.push(action);
     const next = reducer.getStateForAction(state, action, options);
     assert.ok(next, `Unhandled navigation action ${action.type}`);
     state = reducer.getRehydratedState(next, options);
   }
   dispatch(CommonActions.reset({ index: routes.length - 1, routes }));
-  return { dispatch, reset: payload => dispatch(CommonActions.reset(payload)), goBack: () => dispatch(StackActions.pop()),
+  actions.length = 0;
+  const toRoute = href => {
+    const rawPath = typeof href === 'string' ? href : href.pathname;
+    const name = rawPath === '/join' ? 'join/index' : String(rawPath).replace(/^\//, '');
+    const params = typeof href === 'string' ? undefined : href.params;
+    return { name, params };
+  };
+  const router = {
+    canDismiss: () => state.routes.length > 1,
+    dismissAll: () => dispatch(StackActions.popToTop()),
+    replace: href => {
+      const target = toRoute(href);
+      dispatch(StackActions.replace(target.name, target.params));
+    },
+  };
+  return { actions, router, dispatch, reset: payload => dispatch(CommonActions.reset(payload)), goBack: () => dispatch(StackActions.pop()),
     canGoBack: () => state.index > 0, getState: () => state, getCurrentRoute: () => state.routes[state.index], isReady: () => true };
 }
 function layout(nav) {
@@ -73,7 +135,7 @@ function layout(nav) {
       assert.equal(event, 'hardwareBackPress'); androidBack = fn;
       return { remove: () => { removed = true; } };
     } } }, '@expo/vector-icons': { Ionicons: 'Icon' },
-    'expo-router': { Stack, router: {}, useNavigationContainerRef: () => nav, usePathname: () => '/' + nav.getCurrentRoute().name },
+    'expo-router': { Stack, router: nav.router, useNavigationContainerRef: () => nav, usePathname: () => '/' + nav.getCurrentRoute().name },
     '../lib/authStorage': {}, '../features/active_barathon/services/webSocket.service': {},
     '../features/home/hooks/useUserLocation': {},
   }).default;
@@ -110,12 +172,13 @@ test('cold/direct screen openings: header and Android system back use the same d
     expenses: 'profile', 'barathon-expenses': 'expenses', 'barathon-details': 'planned',
     'saved-barathons': 'profile', 'start-barathon-roles': 'planned', events: 'home', 'partner-event-map': 'events' };
   for (const [name, target] of Object.entries(cases)) for (const method of ['header','hardware']) {
-    const nav = stack([{ name }]);
+    const nav = stack([{ name }], true);
     const ui = layout(nav);
     if (method === 'header') ui.options().headerLeft().props.onPress();
     else assert.equal(ui.androidBack(), true);
     assert.equal(nav.getCurrentRoute().name, target, `${name} ${method}`);
     assert.equal(nav.getState().routes.length, 1);
+    assert.equal(nav.actions.some(a => a.type === 'RESET'), false);
     ui.cleanup(); assert.equal(ui.removed(), true);
   }
 });
@@ -219,7 +282,7 @@ test('successful login and registration clear the auth stack instead of returnin
     const h = harness('ios', registering
       ? { 0: 'navigation@example.test', 1: 'Navigation', 2: 'test-password-only' }
       : { 0: 'navigation@example.test', 1: 'test-password-only' });
-    const nav = stack(initialRoutes);
+    const nav = stack(initialRoutes, true);
     let stored = false;
     const unsavedCalls = [];
     const Screen = load(`features/auth/screens/${screen}Screen.tsx`, {
@@ -227,7 +290,7 @@ test('successful login and registration clear the auth stack instead of returnin
       'react-native-safe-area-context': { SafeAreaView: 'SafeAreaView' },
       '@expo/vector-icons': { Ionicons: 'Icon' },
       '@react-navigation/native': {}, '@react-navigation/elements': { useHeaderHeight: () => 96 },
-      'expo-router': { Link: 'Link', useNavigation: () => nav, router: { replace: target => nav.dispatch(StackActions.replace(String(target).replace(/^\//, ''))) } }, 'expo-web-browser': {}, 'expo-secure-store': {},
+      'expo-router': { Link: 'Link', useNavigation: () => nav, router: nav.router }, 'expo-web-browser': {}, 'expo-secure-store': {},
       '../../../hooks/useUnsavedNavigation': { useUnsavedNavigation: (...args) => unsavedCalls.push(args) },
       '../../../lib/api': { loginUser: async () => ({ access_token: 'fake-session' }), registerUser: async () => {}, checkUsernameAvailability: async () => true },
       '../../../lib/authStorage': { saveSession: async () => { stored = true; } },
@@ -247,6 +310,7 @@ test('successful login and registration clear the auth stack instead of returnin
     assert.equal(h.alerts.length, 0);
     assert.deepEqual(nav.getState().routes.map(r => r.name), ['home']);
     assert.equal(nav.canGoBack(), false);
+    assert.equal(nav.actions.some(a => a.type === 'RESET'), false);
   }
 });
 
@@ -288,4 +352,55 @@ test('role setup accepts completion navigation from the server while blocking an
   callback({ data: { action: StackActions.pop() } });
   assert.equal(dispatched.length, 1);
   assert.equal(h.alerts[0][0], 'Enregistrement en cours');
+});
+
+test('SDK 58 rejects partial RESET to home while native Expo Router replaceRootRoute succeeds without RESET', () => {
+  const nav = stack([{ name: 'login' }, { name: 'register' }], true);
+  const state = nav.getState();
+  const warn = console.warn;
+  try {
+    console.warn = () => {};
+    assert.equal(
+      ExpoBaseRouter().getStateForAction(state, { type: 'RESET', payload: { index: 0, routes: [{ name: 'home' }] } }, {}),
+      RouterActionHandling.Unhandled
+    );
+  } finally {
+    console.warn = warn;
+  }
+  policy.replaceRootRoute(nav.router, { name: 'home' });
+  assert.equal(nav.canGoBack(), false);
+  assert.deepEqual(nav.getState().routes.map(r => r.name), ['home']);
+  assert.equal(nav.actions.some(a => a.type === 'RESET'), false);
+
+  policy.replaceRootRoute(nav.router, { name: 'login' });
+  assert.equal(nav.canGoBack(), false);
+  assert.deepEqual(nav.getState().routes.map(r => r.name), ['login']);
+  assert.equal(nav.actions.some(a => a.type === 'RESET'), false);
+});
+
+test('direct invitation has a valid cold back path to login without a user session and without RESET', () => {
+  const nav = stack([{ name: 'join/[code]', params: { code: 'RUSH' } }], true);
+  const ui = layout(nav);
+  ui.options().headerLeft().props.onPress();
+  assert.equal(nav.getCurrentRoute().name, 'join/index');
+  ui.options().headerLeft().props.onPress();
+  assert.equal(nav.getCurrentRoute().name, 'login');
+  assert.equal(nav.canGoBack(), false);
+  assert.equal(nav.actions.some(a => a.type === 'RESET'), false);
+});
+
+test('index restores a persisted user session and sends an anonymous launch to login', async () => {
+  for (const token of ['persisted-session', null]) {
+    const h = harness('ios');
+    const paths = [];
+    const Index = load('app/index.tsx', {
+      react: h.hooks, 'react-native': { ...h.RN, SafeAreaView: 'SafeAreaView' },
+      'expo-router': { router: { replace: path => paths.push(path) } },
+      '../lib/authStorage': { getAccessToken: async () => token },
+    }).default;
+    h.render(Index);
+    h.effects[0]();
+    await Promise.resolve();
+    assert.deepEqual(paths, [token ? '/home' : '/login']);
+  }
 });

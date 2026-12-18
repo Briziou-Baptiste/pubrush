@@ -1,5 +1,5 @@
-import { useNavigation, Link } from 'expo-router';
-import type { NavigationProp, ParamListBase } from '@react-navigation/native';
+import { Link, router } from 'expo-router';
+import { replaceRootRoute } from '../../../lib/navigation';
 //
 //  HomeScreen.tsx
 //  
@@ -29,7 +29,6 @@ import { saveSession } from '../../../lib/authStorage';
 import { Ionicons } from '@expo/vector-icons';
 
 export default function LoginScreen() {
-  const navigation = useNavigation<NavigationProp<ParamListBase>>();
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
@@ -59,7 +58,7 @@ export default function LoginScreen() {
       });
 
       await saveSession(result.access_token);
-      navigation.reset({ index: 0, routes: [{ name: 'home' }] });
+      replaceRootRoute(router, { name: 'home' });
     } catch (error) {
       Alert.alert(
         'Connexion impossible',
