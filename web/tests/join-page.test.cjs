@@ -36,6 +36,7 @@ function loadTsModule(filePath, mocks = {}, cache = new Map()) {
       return mocks[specifier];
     }
     if (specifier === 'react') return React;
+    if (specifier === 'next/image') return props => React.createElement('img', props);
     if (specifier === 'react/jsx-runtime') {
       return require('../../mobile/node_modules/react/jsx-runtime');
     }

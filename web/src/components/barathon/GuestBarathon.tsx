@@ -3,6 +3,7 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { flushSync } from "react-dom";
 import dynamic from "next/dynamic";
+import { Brand } from "@/components/Brand";
 import Link from "next/link";
 import {
   Beer,
@@ -1193,14 +1194,7 @@ export default function GuestBarathon({ code, initial, onReset }: {
 
       {/* Main Top Header */}
       <header className="w-full max-w-md px-5 py-3.5 flex items-center justify-between border-b border-slate-900/60">
-        <Link href="/" className="flex items-center gap-2 group min-h-[44px]">
-          <div className="w-8 h-8 rounded-xl bg-gradient-to-tr from-amber-600 to-amber-400 flex items-center justify-center shadow-lg shadow-amber-500/20 group-hover:scale-105 transition-transform">
-            <Beer className="w-4 h-4 text-slate-950" aria-hidden="true" />
-          </div>
-          <span className="text-lg font-bold tracking-tight text-white">
-            Pub<span className="text-amber-400">Rush</span>
-          </span>
-        </Link>
+        <Brand compact />
 
         <div className="flex items-center gap-2">
           {session && (

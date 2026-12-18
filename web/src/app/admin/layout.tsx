@@ -153,9 +153,9 @@ export default function AdminLayout({
 
         {/* Bottom Actions */}
         <div className={styles.bottomActions}>
-          <Link href="/" className={styles.bottomLink}>
+          <Link href="/app" className={styles.bottomLink}>
             <ArrowLeft className="w-4.5 h-4.5" />
-            Retour au site
+            Mon espace
           </Link>
           <button 
             onClick={handleLogout}
@@ -247,9 +247,9 @@ export default function AdminLayout({
 
             {/* Mobile Bottom Actions */}
             <div className={styles.bottomActions}>
-              <Link href="/" onClick={() => setSidebarOpen(false)} className={styles.bottomLink}>
+              <Link href="/app" onClick={() => setSidebarOpen(false)} className={styles.bottomLink}>
                 <ArrowLeft className="w-4.5 h-4.5" />
-                Retour au site
+                Mon espace
               </Link>
               <button 
                 onClick={() => {

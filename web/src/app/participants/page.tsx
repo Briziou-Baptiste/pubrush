@@ -1,98 +1,69 @@
 "use client";
 
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
+import { useSearchParams } from "next/navigation";
+import MemberSpace, { type MemberProps } from "@/components/MemberSpace";
 import Link from "next/link";
 import { listenForAdmissions } from "@/lib/barathon/admissionSocket";
-import { fetchJsonWithTimeout } from "@/lib/barathon/http";
+import { request, type Summary } from "@/lib/barathon/member";
 import type { BarathonDetail } from "@/lib/barathon/types";
 
-import { authenticatedSocket, readWebSession, sessionHeaders, WEB_API, WebApiError } from "@/lib/webSession";
+import { authenticatedSocket, WebApiError } from "@/lib/webSession";
 
 const modes = { open_code: "Libre par code", manual_approval: "Sur approbation", closed: "Fermé" } as const;
 type Mode = keyof typeof modes;
-type Summary = { id: number; name: string };
 type Settings = { mode: Mode; revision: number; join_code: string | null };
 type QueueEntry = { id: string; username: string };
 type Snapshot = { detail: BarathonDetail; queue: QueueEntry[]; settings: Settings | null; userId: number };
 
-async function request<T>(route: string, controller: AbortController, method = "GET", data?: object, userId?: number) {
-  const csrf = method === "GET" ? {} : await sessionHeaders(controller, userId);
-  const result = await fetchJsonWithTimeout<T>(WEB_API + route, {
-    method, cache: "no-store", credentials: "same-origin",
-    headers: { ...csrf, ...(data ? { "Content-Type": "application/json" } : {}) },
-    body: data ? JSON.stringify(data) : undefined,
-  }, controller);
-  if (!result.ok) throw new WebApiError(result.status);
-  return result.data as T;
-}
-
-const actionStyle = "min-h-11 rounded-lg bg-slate-800 px-3 py-2 text-sm font-medium disabled:opacity-50";
+const actionStyle = "pr-button";
 
 export default function ParticipantsPage() {
-  const [userId, setUserId] = useState<number | null | undefined>(undefined);
-  const sessionLost = useCallback(() => setUserId(null), []);
-  const [list, setList] = useState<Summary[]>([]);
-  const [selected, setSelected] = useState<number | null>(null);
-  const [error, setError] = useState("");
-  useEffect(() => {
-    let controller: AbortController | undefined;
-    function read() {
-      controller?.abort();
-      const run = new AbortController();
-      controller = run;
-      void readWebSession(run).then(session => {
-        if (!run.signal.aborted) setUserId(session && !session.user.is_guest ? session.user.id : null);
-      }).catch(() => {
-        if (!run.signal.aborted) {
-          setUserId(null);
-          setError("Impossible de vérifier ta session.");
-        }
-      });
-    }
-    read();
-    window.addEventListener("focus", read);
-    return () => { controller?.abort(); window.removeEventListener("focus", read); };
-  }, []);
-  useEffect(() => {
-    const scope = new AbortController();
-    setList([]);
-    setSelected(null);
-    if (userId) {
-      setError("");
-      // Separate controllers keep a timeout on one backend response from discarding the other.
-      const active = new AbortController();
-      Promise.all([
-        request<Summary[]>("/barathons/my/upcoming", scope),
-        request<Summary | null>("/barathons/my/active", active),
-      ]).then(([upcoming, running]) => {
-        if (scope.signal.aborted) return;
-        const values = running ? [running, ...upcoming] : upcoming;
-        setList(values);
-        setSelected(values[0]?.id ?? null);
-      }).catch(failure => {
-        if (!scope.signal.aborted && failure instanceof WebApiError && failure.status === 401) sessionLost();
-        if (!scope.signal.aborted) setError("Impossible de charger tes barathons.");
-      });
-      return () => { scope.abort(); active.abort(); };
-    }
-  }, [userId, sessionLost]);
+  return <MemberSpace>{props => <BarathonPicker {...props} />}</MemberSpace>;
+}
 
-  return <main className="min-h-screen bg-slate-950 text-slate-100 px-5 py-12">
-    <div className="max-w-2xl mx-auto">
-      <Link href="/profile" className="text-sm text-amber-400">Retour au profil</Link>
-      <h1 className="text-2xl font-bold mt-4 mb-5">Participants</h1>
-      {userId === undefined && <p role="status">Chargement…</p>}
-      {userId === null && <Link href="/login">Se connecter</Link>}
-      {error && <p role="alert">{error}</p>}
-      {userId && <label className="block mb-5">Barathon
-        <select value={selected ?? ""} onChange={event => setSelected(Number(event.target.value) || null)}
-          className="block mt-2 w-full min-h-11 rounded-lg bg-slate-800 px-3">
-          {list.length === 0 && <option value="">Aucun barathon disponible</option>}
-          {list.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}
-        </select>
-      </label>}
-      {userId && selected && <Participants key={`${userId}:${selected}`} id={selected} userId={userId} onSessionLost={sessionLost} />}
-    </div>
+function BarathonPicker({ user, onSessionLost }: MemberProps) {
+  const requested = useSearchParams().get("barathon");
+  const [list, setList] = useState<Pick<Summary, "id" | "name">[]>();
+  const [choice, setChoice] = useState<string>();
+  const [failed, setFailed] = useState(false);
+  const target = choice ?? requested;
+  const selected = target == null ? list?.[0] : list?.find(item => String(item.id) === target);
+
+  useEffect(() => {
+    let current = true;
+    const upcoming = new AbortController();
+    const active = new AbortController();
+    Promise.all([
+      request<Summary[]>("/barathons/my/upcoming", upcoming),
+      request<BarathonDetail | null>("/barathons/my/active", active),
+    ]).then(([planned, running]) => {
+      if (!current) return;
+      setFailed(false);
+      setList(running ? [running, ...planned] : planned);
+    }).catch(failure => {
+      if (!current) return;
+      if (failure instanceof WebApiError && failure.status === 401) onSessionLost();
+      else setFailed(true);
+    });
+    return () => { current = false; upcoming.abort(); active.abort(); };
+  }, [user.id, onSessionLost]);
+
+  return <main className="pr-content max-w-3xl">
+    <p className="pr-kicker">Mes barathons</p>
+    <h1 className="pr-title mt-2 mb-7">Participants</h1>
+    {failed ? <p role="alert">Impossible de charger tes barathons.</p>
+      : !list ? <p role="status">Chargement…</p>
+      : !list.length ? <p className="pr-card">Aucun barathon en cours ou à venir.</p>
+      : <>
+        <label className="block mb-5 text-sm font-semibold">Barathon
+          <select value={selected?.id ?? ""} onChange={event => setChoice(event.target.value)} className="pr-field mt-2 bg-slate-900">
+            {!selected && <option value="" disabled>Barathon indisponible</option>}
+            {list.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}
+          </select>
+        </label>
+        {selected && <Participants key={selected.id} id={selected.id} userId={user.id} onSessionLost={onSessionLost} />}
+      </>}
   </main>;
 }
 
@@ -182,11 +153,11 @@ function Participants({ id, userId, onSessionLost }: { id: number; userId: numbe
   const detail = snapshot?.detail;
   const isCreator = detail?.created_by_user_id === snapshot?.userId;
   const canModerate = snapshot && (isCreator || detail?.participants?.some(p => p.user.id === snapshot.userId && p.role === "co_host"));
-  return <section className="grid gap-5 rounded-2xl bg-slate-900 p-5">
+  return <section className="pr-card grid gap-5">
     {error && <p role="alert" className="text-rose-300">{error}</p>}
     {settings && <div className="grid gap-3">
       <label>Mode d’admission
-        <select className="block min-h-11 rounded-lg bg-slate-800 px-3 mt-2" value={settings.mode} disabled={busy}
+        <select className="pr-field mt-2" value={settings.mode} disabled={busy}
           onChange={event => {
             const mode = event.target.value as Mode;
             if (mode === "closed" && !window.confirm("Fermer les invitations et annuler les demandes en attente ?")) return;
@@ -196,7 +167,7 @@ function Participants({ id, userId, onSessionLost }: { id: number; userId: numbe
         </select>
       </label>
       {settings.join_code && settings.mode !== "closed" &&
-        <Link className="text-amber-400" href={`/join/${encodeURIComponent(settings.join_code)}`}>Invitation · {settings.join_code}</Link>}
+        <Link className="pr-button pr-invite" href={`/join/${encodeURIComponent(settings.join_code)}`}>Invitation · {settings.join_code}</Link>}
       <button className={actionStyle} disabled={busy} onClick={() => {
         if (window.confirm("Régénérer le code et annuler les demandes en attente ?")) {
           commands.current?.mutate("/invitation/rotate-code", "POST", { revision: settings.revision });
@@ -213,7 +184,7 @@ function Participants({ id, userId, onSessionLost }: { id: number; userId: numbe
           commands.current?.mutate(`/admissions/${item.id}/decision`, "POST", { decision: "reject" })}>Refuser</button>
       </li>)}</ul>
     </div>}
-    {detail?.participants && <ul className="grid gap-3">
+    {detail?.participants && <ul className="grid gap-3 border-t border-slate-800 pt-4">
       {detail.participants.map(member => <li key={member.user.id} className="flex flex-wrap gap-2 items-center">
         <span className="mr-auto">{member.user.username}{member.role === "co_host" ? " · Co-hôte" : ""}</span>
         {isCreator && member.user.id !== snapshot?.userId && <>

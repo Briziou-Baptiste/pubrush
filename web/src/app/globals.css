@@ -19,3 +19,48 @@ body {
   color: var(--foreground);
   font-family: var(--font-sans);
 }
+
+/* Vitrine et espaces PubRush */
+@layer components {
+  .pr-shell {
+    @apply min-h-screen flex flex-col bg-slate-950 text-slate-100 selection:bg-rose-500 selection:text-white;
+    overflow-wrap: anywhere;
+  }
+  .pr-header {
+    @apply relative z-20 border-b border-slate-800/80 bg-slate-950/80 backdrop-blur-md;
+  }
+  .pr-bar {
+    @apply mx-auto flex max-w-7xl flex-wrap items-center justify-between gap-x-3 px-4 py-2 md:py-0 sm:px-6 min-h-16 lg:min-h-20;
+  }
+  .pr-content {
+    @apply mx-auto w-full max-w-5xl flex-1 px-4 sm:px-6 py-7 sm:py-12;
+  }
+  .pr-title {
+    @apply text-3xl sm:text-4xl font-black tracking-tight text-white;
+  }
+  .pr-card {
+    @apply min-w-0 rounded-3xl border border-slate-800 bg-slate-900 p-5 sm:p-7;
+  }
+  .pr-field {
+    @apply block min-h-12 w-full min-w-0 rounded-xl bg-slate-950 border border-slate-700 px-3 py-2 text-base text-white placeholder:text-slate-500;
+  }
+  .pr-button {
+    @apply inline-flex min-h-11 cursor-pointer items-center justify-center gap-2 rounded-xl border border-slate-700 bg-slate-800 px-4 py-2 text-sm font-semibold text-slate-100 transition-colors hover:bg-slate-700 disabled:cursor-not-allowed disabled:opacity-50;
+  }
+  .pr-primary {
+    @apply border-transparent bg-linear-to-r from-rose-600 to-violet-700 text-white hover:from-rose-700 hover:to-violet-800;
+  }
+  .pr-invite {
+    @apply border-amber-500/35 bg-amber-500/15 text-amber-300 hover:bg-amber-500/25 hover:text-amber-200;
+  }
+  .pr-continue {
+    @apply border-transparent bg-amber-400 font-bold text-slate-950 hover:bg-amber-300;
+  }
+  .pr-kicker {
+    @apply text-xs uppercase tracking-widest font-bold text-rose-400;
+  }
+}
+:where(a, button, input, select, textarea):focus-visible {
+  outline: 2px solid var(--color-rose-400);
+  outline-offset: 3px;
+}

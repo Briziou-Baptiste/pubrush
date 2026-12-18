@@ -23,7 +23,7 @@ const nextConfig: NextConfig = {
         source: "/photo-capture",
         headers: privateNoStoreHeaders,
       },
-      ...["/join/:path*", "/admin/:path*", "/participants/:path*", "/profile", "/delete-account"].map(source => ({
+      ...["/app/:path*", "/login", "/join/:path*", "/admin/:path*", "/participants/:path*", "/profile", "/delete-account"].map(source => ({
         source,
         headers: privateNoStoreHeaders,
       })),
