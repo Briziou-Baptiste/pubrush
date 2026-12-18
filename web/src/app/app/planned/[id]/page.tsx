@@ -223,7 +223,7 @@ function Planned({ id, user, onSessionLost }: MemberProps & { id: string }) {
               <ShieldCheck size={14} aria-hidden /> Rôles
             </Button>
             <Button type="button" size="sm" variant="primary" disabled={busy} onClick={() => setConfirmStart("simple")}>
-              <Play size={14} aria-hidden /> Démarrer
+              <Play size={14} aria-hidden /> Démarrer le barathon
             </Button>
           </div>
         )}
@@ -461,7 +461,7 @@ function Planned({ id, user, onSessionLost }: MemberProps & { id: string }) {
 
       {detail?.status === "started" && (
         <div>
-          <Button asChild variant="primary">
+          <Button asChild size="sm" variant="primary">
             <Link href={`/app/active/${id}`}>
               <Play size={15} aria-hidden /> Reprendre le barathon
             </Link>

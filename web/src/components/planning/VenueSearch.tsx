@@ -48,7 +48,7 @@ export default function VenueSearch({ onSelect, onSessionLost, disabled = false,
         />
         <Button type="submit" disabled={loading || disabled}>
           <Search size={14} aria-hidden />
-          {loading ? "Recherche…" : "Chercher"}
+          {loading ? "Recherche…" : "Rechercher"}
         </Button>
       </form>
       {error && <p role="alert" className="text-sm text-rose-300">{error}</p>}

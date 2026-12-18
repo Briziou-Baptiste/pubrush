@@ -18,6 +18,8 @@ import { Header } from "./Brand";
 const primaryLinks = [
   { href: "/app", label: "Accueil", icon: House },
   { href: "/participants", label: "Participants", icon: Users },
+  { href: "/profile", label: "Profil", icon: UserRound },
+  { href: "/admin", label: "Administration", icon: Shield },
 ];
 
 export type MemberProps = { user: WebUser; onSessionLost: () => void };
@@ -75,8 +77,8 @@ export default function MemberSpace({ children }: { children: (props: MemberProp
       <Header brandHref="/app">
         {user && (
           <div className="flex items-center gap-1.5 sm:gap-2">
-            <nav aria-label="Espace personnel" className="hidden items-center gap-1 sm:flex">
-              {primaryLinks.map(({ href, label, icon: Icon }) => {
+            <nav aria-label="Espace personnel" className="flex flex-wrap items-center gap-0.5 sm:gap-1">
+              {primaryLinks.filter(link => link.href !== "/admin" || user.is_admin).map(({ href, label, icon: Icon }) => {
                 const active = href === "/app" ? pathname === "/app" : pathname.startsWith(href);
                 return (
                   <Link
@@ -84,9 +86,9 @@ export default function MemberSpace({ children }: { children: (props: MemberProp
                     href={href}
                     prefetch={false}
                     aria-current={active ? "page" : undefined}
-                    className="inline-flex min-h-9 items-center gap-1.5 rounded-lg px-3 text-sm font-medium text-slate-300 transition-colors hover:bg-slate-800/70 hover:text-white aria-[current=page]:bg-rose-500/15 aria-[current=page]:text-rose-300"
+                    className="inline-flex min-h-8 items-center gap-1 rounded-lg px-2 text-xs font-medium text-slate-300 transition-colors hover:bg-slate-800/70 hover:text-white aria-[current=page]:bg-rose-500/15 aria-[current=page]:text-rose-300 sm:min-h-9 sm:gap-1.5 sm:px-2.5 sm:text-sm"
                   >
-                    <Icon size={16} aria-hidden />
+                    <Icon size={15} aria-hidden />
                     <span>{label}</span>
                   </Link>
                 );

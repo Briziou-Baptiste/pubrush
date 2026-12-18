@@ -121,22 +121,22 @@ export default function ActiveCommands({ detail, currentStop, userId, role, conn
         )}
         <Button asChild size="sm">
           <Link href={`/participants?barathon=${id}`}>
-            <Users size={14} aria-hidden /> Participants
+            <Users size={14} aria-hidden /> Participants et admissions
           </Link>
         </Button>
         {detail.invitation_mode !== "closed" && detail.join_code && (
           <Button type="button" size="sm" variant="invite" disabled={disabled} onClick={() => void share()}>
-            <KeyRound size={14} aria-hidden /> Inviter
+            <KeyRound size={14} aria-hidden /> Partager l’invitation
           </Button>
         )}
         {routeManager && currentStop && (
           <Button type="button" size="sm" variant="outline" disabled={disabled} onClick={() => setTarget(currentStop.id)}>
-            <RefreshCw size={13} aria-hidden /> Remplacer
+            <RefreshCw size={13} aria-hidden /> Remplacer l’étape
           </Button>
         )}
         {routeManager && (
           <Button type="button" size="sm" variant="outline" disabled={disabled} onClick={() => setTarget("add")}>
-            <Plus size={14} aria-hidden /> Étape
+            <Plus size={14} aria-hidden /> Ajouter une étape
           </Button>
         )}
       </div>
@@ -164,11 +164,11 @@ export default function ActiveCommands({ detail, currentStop, userId, role, conn
         <div className="flex flex-wrap gap-2 border-t border-slate-800/80 pt-3">
           {!currentStop && (
             <Button type="button" size="sm" variant="primary" disabled={disabled} onClick={() => setConfirmEnd("finish")}>
-              <Flag size={14} aria-hidden /> Clôturer
+              <Flag size={14} aria-hidden /> Clôturer le barathon
             </Button>
           )}
           <Button type="button" size="sm" variant="destructive" disabled={disabled} onClick={() => setConfirmEnd("stop")}>
-            <Square size={12} aria-hidden /> Arrêter
+            <Square size={12} aria-hidden /> Arrêter le barathon
           </Button>
         </div>
       )}

@@ -127,18 +127,18 @@ function SpotlightActive({
           <div className="flex flex-wrap items-center gap-2">
             <Button asChild variant="primary" size="sm">
               <Link href={`/app/active/${item.id}`}>
-                <Radio size={14} aria-hidden /> Reprendre
+                <Radio size={14} aria-hidden /> Reprendre le barathon
               </Link>
             </Button>
             <Button asChild size="sm">
               <Link href={participants(item.id)}>
-                <Users size={14} aria-hidden /> Participants
+                <Users size={14} aria-hidden /> Voir les participants
               </Link>
             </Button>
           </div>
         </>
       ) : (
-        <p className="text-sm text-slate-400">Aucun barathon en cours pour le moment.</p>
+        <p className="text-sm text-slate-400">Aucun barathon en cours.</p>
       ))}
     </section>
   );
@@ -198,7 +198,7 @@ function SpotlightNext({
             ) : null}
             <Button asChild size="sm">
               <Link href={participants(item.id)}>
-                <Users size={14} aria-hidden /> Participants
+                <Users size={14} aria-hidden /> Voir les participants
               </Link>
             </Button>
           </div>
@@ -280,12 +280,12 @@ function DashboardContent(props: MemberProps) {
         <div className="flex flex-wrap gap-2">
           <Button asChild variant="primary" size="sm">
             <Link href="/app/create">
-              <Plus size={15} aria-hidden /> Créer
+              <Plus size={15} aria-hidden /> Créer un barathon
             </Link>
           </Button>
           <Button asChild variant="invite" size="sm">
             <Link href="/join">
-              <KeyRound size={15} aria-hidden /> Rejoindre
+              <KeyRound size={15} aria-hidden /> Rejoindre en invité
             </Link>
           </Button>
         </div>
@@ -348,7 +348,7 @@ function DashboardContent(props: MemberProps) {
                 {visiblePast.map(item => (
                   <li key={item.id} className="flex items-center justify-between gap-3 py-2.5 first:pt-0 last:pb-0">
                     <div className="min-w-0">
-                      <p className="truncate text-sm font-bold text-white">{item.name}</p>
+                      <h3 className="truncate text-sm font-bold text-white">{item.name}</h3>
                       <p className="mt-0.5 flex flex-wrap items-center gap-x-2.5 text-xs text-slate-400">
                         <span>{formatFrDateTime(item.start_datetime)}</span>
                         <span>{item.stops.length} étape{item.stops.length > 1 ? "s" : ""}</span>

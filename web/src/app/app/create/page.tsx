@@ -208,7 +208,7 @@ function Planner({ user, onSessionLost }: MemberProps) {
               />
             </label>
             <label className="grid gap-1 text-sm font-medium text-slate-200">
-              Admission
+              Mode d’admission
               <select className="pr-field" value={mode} onChange={event => setMode(event.target.value as Mode)}>
                 <option value="open_code">Code ouvert</option>
                 <option value="manual_approval">Validation manuelle</option>

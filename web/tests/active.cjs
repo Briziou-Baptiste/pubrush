@@ -43,6 +43,7 @@ async function active({ WEB, context, account, request, webLogin }) {
     page.on('dialog', dialog => dialog.accept());
     await page.goto(WEB + `/app/planned/${item.id}`);
     await button(page, 'Démarrer le barathon').click();
+    await page.getByRole('dialog').getByRole('button', { name: 'Confirmer le départ', exact: true }).click();
     await page.waitForURL(WEB + `/app/active/${item.id}`);
     await ready(page);
     await page.getByRole('heading', { name: 'Premier bar' }).waitFor();
@@ -125,6 +126,7 @@ async function active({ WEB, context, account, request, webLogin }) {
     await page.getByText('Étape 3 sur 3', { exact: true }).waitFor();
     await button(page, 'Valider l’étape').click();
     await button(page, 'Clôturer le barathon').click();
+    await page.getByRole('dialog').getByRole('button', { name: 'Confirmer', exact: true }).click();
     await page.getByText('Terminé', { exact: true }).waitFor();
     assert.equal((await read()).status, 'completed');
     assert.equal(await button(page, 'Activer GPS').count(), 0);

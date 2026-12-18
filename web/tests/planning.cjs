@@ -13,7 +13,11 @@ async function planning({ WEB, context, account, request, webLogin }) {
     await page.goto(WEB + '/app');
     await page.getByRole('link', { name: 'Créer un barathon' }).click();
     await page.getByLabel('Nom du barathon').fill('Circuit des amis');
-    await page.getByLabel('Date et heure de début').fill('2030-06-15T20:00');
+    await page.getByRole('button', { name: /Choisir date et heure/i }).click();
+    await page.getByRole('gridcell', { name: '15' }).first().getByRole('button').click();
+    await page.getByLabel('Heure').selectOption('20');
+    await page.getByLabel('Minutes').selectOption('0');
+    await page.getByRole('button', { name: 'OK', exact: true }).click();
     await page.getByLabel('Mode d’admission').selectOption('manual_approval');
     if (process.env.PUBRUSH_SHOTS) await page.screenshot({path: join(process.env.PUBRUSH_SHOTS, 'pubrush-configuration-1280.png'), fullPage: true});
     await page.getByRole('button', { name: 'Préparer le parcours' }).click();
@@ -42,7 +46,11 @@ async function planning({ WEB, context, account, request, webLogin }) {
     assert.deepEqual(detail.stops.sort((a,b) => a.stop_order-b.stop_order).map(stop => stop.name), ['Le Second', 'Le Premier']);
     assert.equal(detail.created_by_user_id, organizer.id);
     assert.equal((await browser.request.post(WEB + '/api/barathons', { data: {} })).status(), 403);
-    await page.getByLabel('Date et heure de début').fill('2030-06-16T21:00');
+    await page.getByRole('button', { name: /20:00/ }).click();
+    await page.getByRole('gridcell', { name: '16' }).first().getByRole('button').click();
+    await page.getByLabel('Heure').selectOption('21');
+    await page.getByLabel('Minutes').selectOption('0');
+    await page.getByRole('button', { name: 'OK', exact: true }).click();
     await page.getByRole('button', { name: 'Enregistrer la date' }).click();
     await page.getByText('Date modifiée.').waitFor();
     const updated = await (await request('/barathons/' + id, { token: organizer.token })).json();
