@@ -111,7 +111,14 @@ def create_barathon(
             detail="Chaque stop doit avoir un stop_order unique dans le barathon.",
         )
 
-    if payload.end_datetime <= payload.start_datetime:
+    # Naive historical timestamps already represent UTC; normalize explicit offsets.
+    start = payload.start_datetime
+    end = payload.end_datetime
+    if start.tzinfo is not None:
+        start = start.astimezone(timezone.utc).replace(tzinfo=None)
+    if end.tzinfo is not None:
+        end = end.astimezone(timezone.utc).replace(tzinfo=None)
+    if end <= start:
         raise HTTPException(
             status_code=400,
             detail="La date de fin doit être strictement après la date de début.",
@@ -135,8 +142,8 @@ def create_barathon(
 
     barathon = Barathon(
         name=payload.name,
-        start_datetime=payload.start_datetime,
-        end_datetime=payload.end_datetime,
+        start_datetime=start,
+        end_datetime=end,
         has_started=False,
         status="planned",
         travel_time_between_bars_minutes=payload.travel_time_between_bars_minutes,
@@ -1060,6 +1067,12 @@ async def replace_barathon_stop(
     if not admissions.is_member(db, barathon, current_user.id):
         raise admissions.error(403, "Accès interdit.")
 
+    if not check_is_maitre_du_trajet(barathon, current_user, db):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Seul le créateur du barathon (Maître du trajet) peut modifier les étapes.",
+        )
+
     if planned_only and barathon.status != "planned":
         raise HTTPException(status_code=409, detail="Le barathon n’est plus planifié.")
 
@@ -1067,12 +1080,6 @@ async def replace_barathon_stop(
         raise HTTPException(
             status_code=400,
             detail="Seuls les barathons en cours ou planifiés peuvent avoir leurs étapes modifiées.",
-        )
-
-    if not check_is_maitre_du_trajet(barathon, current_user, db):
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Seul le créateur du barathon (Maître du trajet) peut modifier les étapes.",
         )
 
     stop = next((s for s in barathon.stops if s.id == stop_id), None)
@@ -1150,6 +1157,12 @@ async def add_barathon_stop(
     if not admissions.is_member(db, barathon, current_user.id):
         raise admissions.error(403, "Accès interdit.")
 
+    if not check_is_maitre_du_trajet(barathon, current_user, db):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Seul le créateur du barathon (Maître du trajet) peut ajouter des étapes.",
+        )
+
     if planned_only and barathon.status != "planned":
         raise HTTPException(status_code=409, detail="Le barathon n’est plus planifié.")
 
@@ -1157,12 +1170,6 @@ async def add_barathon_stop(
         raise HTTPException(
             status_code=400,
             detail="Impossible d'ajouter une étape à un barathon terminé ou arrêté.",
-        )
-
-    if not check_is_maitre_du_trajet(barathon, current_user, db):
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Seul le créateur du barathon (Maître du trajet) peut ajouter des étapes.",
         )
 
     if planned_only and len(barathon.stops) >= 50:

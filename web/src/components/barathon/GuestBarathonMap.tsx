@@ -579,7 +579,7 @@ export default function GuestBarathonMap({
             <span>Parcours</span>
           </button>
 
-          {currentStop && (
+          {!planning && currentStop && (
             <button
               type="button"
               onClick={handleCenterOnCurrentStop}

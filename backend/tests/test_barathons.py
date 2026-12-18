@@ -301,3 +301,19 @@ def test_advance_next_step_permissions(client, user_auth_headers, user_2_auth_he
     assert advance_res_ok.json()["next_stop_index"] == 1
 
 
+
+@pytest.mark.parametrize("start,end,expected_status", [
+    ("2030-06-15T22:00:00+02:00", "2030-06-15T21:40:00Z", 201),
+    ("2030-06-15T20:00:00", "2030-06-15T23:40:00+02:00", 201),
+    ("2030-06-15T22:00:00+02:00", "2030-06-15T20:00:00", 400),
+])
+def test_create_barathon_normalizes_utc(client, user_auth_headers, start, end, expected_status):
+    response = client.post("/barathons", headers=user_auth_headers, json={
+        "name": "UTC", "start_datetime": start, "end_datetime": end,
+        "travel_time_between_bars_minutes": 10, "max_time_in_bar_minutes": 45,
+        "participant_user_ids": [], "stops": [],
+    })
+    assert response.status_code == expected_status
+    if expected_status == 201:
+        assert response.json()["start_datetime"] == "2030-06-15T20:00:00"
+        assert response.json()["end_datetime"] == "2030-06-15T21:40:00"
