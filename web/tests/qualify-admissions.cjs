@@ -201,6 +201,13 @@ async function main() {
     return payload;
   }
 
+  if (process.env.PUBRUSH_PLANNING_ONLY === "1") {
+    phase = "qualification planification";
+    try { await require('./planning.cjs').planning({ WEB, context, account, request, webLogin }); }
+    finally { await browser.close(); }
+    return;
+  }
+
   const guestContext = await context();
   try {
     phase = "compatibilité des routes historiques";

@@ -2,7 +2,7 @@ import { fetchJsonWithTimeout } from "./http";
 import type { BarathonDetail } from "./types";
 import { sessionHeaders, WEB_API, WebApiError } from "../webSession";
 
-export type Summary = Pick<BarathonDetail, "id" | "name" | "status" | "start_datetime" | "stops"> & {
+export type Summary = Pick<BarathonDetail, "id" | "name" | "status" | "start_datetime" | "stops" | "created_by_user_id"> & {
   participants_count: number;
 };
 

@@ -220,6 +220,11 @@ def test_guest_web_session_follows_invite_ownership_and_revocation(client, manua
         "X-Client-Platform": "ios",
     }
     assert client.get(HOST + f"/barathons/{manual.id}").status_code == 200
+    assert client.post(HOST + "/barathons", headers=spoof_mobile_headers, json={
+        "name": "Guest creation", "start_datetime": "2030-01-01T20:00:00Z",
+        "end_datetime": "2030-01-01T22:00:00Z",
+        "travel_time_between_bars_minutes": 10, "max_time_in_bar_minutes": 45,
+    }).status_code == 403
     assert client.delete(HOST + "/me", headers=spoof_mobile_headers).status_code == 403
     assert client.put(HOST + "/me", headers=spoof_mobile_headers, json={"username": "NotAllowed"}).status_code == 403
     assert client.post(HOST + "/change-password", headers=spoof_mobile_headers, json={
@@ -308,3 +313,62 @@ def test_logging_redacts_new_credentials():
         f"Sec-WebSocket-Protocol: pubrush.v1, ticket.{secret} ['pubrush.v1', 'ticket.{secret}'] ?ticket={secret}"
     )
     assert secret not in logs and csrf_value not in logs
+
+
+@pytest.mark.parametrize("mode", ["open_code", "manual_approval", "closed"])
+def test_member_web_planning(client, test_user, test_user_2, user_auth_headers, mode):
+    login = sign_in(client, test_user)
+    headers = csrf(login)
+    payload = {
+        "name": "Planning web",
+        "start_datetime": "2030-06-15T20:00:00Z",
+        "end_datetime": "2030-06-15T21:40:00Z",
+        "max_time_in_bar_minutes": 45,
+        "travel_time_between_bars_minutes": 10,
+        "invitation_mode": mode,
+        "stops": [
+            {"name": "Second", "latitude": 47.4, "longitude": 0.7, "stop_order": 1},
+            {"name": "First", "latitude": 47.39, "longitude": 0.69, "stop_order": 2},
+        ],
+    }
+    assert client.post(HOST + "/barathons", headers=ORIGIN, json=payload).status_code == 403
+    response = client.post(HOST + "/barathons", headers=headers, json=payload)
+    assert response.status_code == 201
+    detail = response.json()
+    assert detail["invitation_mode"] == mode
+    assert detail["join_code"]
+    assert detail["created_by_user_id"] == test_user.id
+    path = f"/barathons/{detail['id']}"
+    updated = client.patch(HOST + path + "/start-datetime", headers=headers, json={
+        "start_datetime": "2030-06-16T23:00:00+02:00",
+    })
+    assert updated.status_code == 200
+    assert updated.json()["start_datetime"] == "2030-06-16T21:00:00"
+    assert updated.json()["end_datetime"] == "2030-06-16T22:40:00"
+    first_stop = updated.json()["stops"][0]["id"]
+    venue = {"name": "Replacement", "latitude": 47.42, "longitude": 0.71}
+    assert client.post(HOST + path + f"/stops/{first_stop}/replace?planned_only=true",
+                       headers=headers, json={**venue, "reason": "planning"}).status_code == 200
+    assert client.post(HOST + path + "/stops/add?planned_only=true", headers=headers,
+                       json={**venue, "position": "at_end"}).status_code == 201
+    latest = client.get(HOST + path).json()
+    assert len(latest["stops"]) == 3
+    assert latest["end_datetime"] == "2030-06-16T23:35:00"
+    client.cookies.clear()
+    mobile = client.get(path, headers=user_auth_headers)
+    assert mobile.status_code == 200
+    assert mobile.json() == latest
+    outsider = sign_in(client, test_user_2, password="password456")
+    assert client.get(HOST + path).status_code == 403
+    assert client.patch(HOST + path + "/start-datetime", headers=csrf(outsider), json={
+        "start_datetime": "2030-07-01T20:00:00Z",
+    }).status_code == 403
+    assert client.post(HOST + path + "/stops/add?planned_only=true", headers=csrf(outsider),
+                       json={**venue, "position": "at_end"}).status_code == 403
+    client.cookies.clear()
+    assert client.post(path + "/start", headers=user_auth_headers).status_code == 200
+    owner = sign_in(client, test_user)
+    assert client.post(HOST + path + "/stops/add?planned_only=true", headers=csrf(owner),
+                       json={**venue, "position": "at_end"}).status_code == 409
+    assert client.post(HOST + path + f"/stops/{first_stop}/replace?planned_only=true",
+                       headers=csrf(owner), json={**venue, "reason": "planning"}).status_code == 409

@@ -109,6 +109,7 @@ function Events({ kind, ...props }: MemberProps & { kind: "upcoming" | "past" })
                 <Link href={participants(item.id)} className="inline-flex min-h-11 items-center gap-1 text-sm font-bold text-rose-400 hover:underline">
                   Voir les participants <ChevronRight size={16} />
                 </Link>}
+              {!past && item.created_by_user_id === props.user.id && <Link href={`/app/planned/${item.id}`} className="pr-button ml-2">Gérer le barathon</Link>}
             </li>
           ))}
         </ul>)}
@@ -124,14 +125,14 @@ export default function Dashboard() {
           <p className="pr-kicker">Salut, {props.user.username}</p>
           <h1 className="pr-title mt-2">Mes barathons</h1>
         </div>
-        <Link href="/join" className="pr-button pr-invite"><KeyRound size={17} /> Rejoindre en invité</Link>
+        <div className="flex flex-wrap gap-2"><Link href="/app/create" className="pr-button pr-primary">Créer un barathon</Link><Link href="/join" className="pr-button pr-invite"><KeyRound size={17} /> Rejoindre en invité</Link></div>
       </div>
       <Active {...props} />
       <div className="grid items-start gap-5 md:grid-cols-2">
         <Events kind="upcoming" {...props} />
         <Events kind="past" {...props} />
       </div>
-      <p className="text-sm text-slate-400">La création de barathons est disponible dans l’application mobile PubRush.</p>
+
     </main>
   )}</MemberSpace>;
 }

@@ -56,7 +56,7 @@ async function memberSpace({ WEB, context, account, barathon, request, staff }) 
     await page.getByRole('button', { name: 'Continuer', exact: true }).click();
     await link('Retour à mon espace').click();
     await heading(upcoming.name).waitFor();
-    await page.getByRole('listitem').filter({ hasText: upcoming.name }).getByRole('link').click();
+    await page.getByRole('listitem').filter({ hasText: upcoming.name }).getByRole('link', { name: 'Voir les participants' }).click();
     await page.getByRole('button', { name: 'Régénérer le code' }).waitFor();
     assert.equal(await page.getByRole('combobox', { name: 'Barathon' }).inputValue(), String(upcoming.id));
     await responsive(page, 'participants');

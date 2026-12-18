@@ -24,7 +24,7 @@ from app.models import (
 from app.services import admission_service as admissions
 from app.services.websocket_service import websocket_service
 from app.websocket.registry import ws_manager
-from app.api.deps.auth import get_current_user
+from app.api.deps.auth import get_current_user, get_account_management_user
 from app.api.deps.barathons import get_barathon_with_access
 from app.schemas import (
     ActiveBarathonRead,
@@ -102,7 +102,7 @@ def serialize_barathon_summary(barathon: Barathon, current_user_id: int) -> dict
 def create_barathon(
     payload: BarathonCreate,
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(get_account_management_user),
 ):
     existing_orders = [stop.stop_order for stop in payload.stops]
     if len(existing_orders) != len(set(existing_orders)):
@@ -362,12 +362,9 @@ def update_barathon_start_datetime(
     barathon_id: int,
     payload: UpdateBarathonStartDatetime,
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(get_account_management_user),
 ):
-    barathon = db.get(Barathon, barathon_id)
-
-    if not barathon:
-        raise HTTPException(status_code=404, detail="Barathon introuvable")
+    barathon = admissions.lock_barathon(db, barathon_id)
 
     if barathon.created_by_user_id != current_user.id:
         raise HTTPException(
@@ -381,7 +378,12 @@ def update_barathon_start_datetime(
             detail="Seuls les barathons planifiés peuvent être modifiés",
         )
 
-    barathon.start_datetime = payload.start_datetime
+    start = payload.start_datetime
+    if start.tzinfo is not None:
+        start = start.astimezone(timezone.utc).replace(tzinfo=None)
+    if barathon.end_datetime is not None:
+        barathon.end_datetime = start + (barathon.end_datetime - barathon.start_datetime)
+    barathon.start_datetime = start
     db.commit()
     db.refresh(barathon)
 
@@ -1050,12 +1052,16 @@ async def replace_barathon_stop(
     barathon_id: int,
     stop_id: int,
     payload: ReplaceBarathonStopPayload,
+    planned_only: bool = False,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
     barathon = lock_barathon_for_stop_update(db, barathon_id)
     if not admissions.is_member(db, barathon, current_user.id):
         raise admissions.error(403, "Accès interdit.")
+
+    if planned_only and barathon.status != "planned":
+        raise HTTPException(status_code=409, detail="Le barathon n’est plus planifié.")
 
     if barathon.status not in ("started", "planned"):
         raise HTTPException(
@@ -1136,12 +1142,16 @@ async def replace_barathon_stop(
 async def add_barathon_stop(
     barathon_id: int,
     payload: AddBarathonStopPayload,
+    planned_only: bool = False,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
     barathon = lock_barathon_for_stop_update(db, barathon_id)
     if not admissions.is_member(db, barathon, current_user.id):
         raise admissions.error(403, "Accès interdit.")
+
+    if planned_only and barathon.status != "planned":
+        raise HTTPException(status_code=409, detail="Le barathon n’est plus planifié.")
 
     if barathon.status not in ("started", "planned"):
         raise HTTPException(
@@ -1154,6 +1164,9 @@ async def add_barathon_stop(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Seul le créateur du barathon (Maître du trajet) peut ajouter des étapes.",
         )
+
+    if planned_only and len(barathon.stops) >= 50:
+        raise HTTPException(status_code=400, detail="Le parcours est limité à 50 étapes.")
 
     existing_stops = sorted(barathon.stops, key=lambda s: s.stop_order)
 
@@ -1201,6 +1214,12 @@ async def add_barathon_stop(
     if current_stop is not None and target_order < current_stop.stop_order:
         current_stop.timer_version += 1
     db.add(new_stop)
+    if planned_only and barathon.end_datetime is not None:
+        extra_minutes = barathon.max_time_in_bar_minutes
+        if existing_stops:
+            extra_minutes += barathon.travel_time_between_bars_minutes
+        barathon.end_datetime += timedelta(minutes=extra_minutes)
+
 
     log = AppUsageLog(
         user_id=current_user.id,
