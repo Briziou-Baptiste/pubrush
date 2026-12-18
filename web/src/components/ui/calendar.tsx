@@ -38,7 +38,7 @@ function Calendar({ className, classNames, labels, showOutsideDays = true, ...pr
         day_button:
           "inline-flex h-8 w-8 cursor-pointer items-center justify-center rounded-lg font-medium text-slate-100 transition-colors hover:bg-slate-800 hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-400",
         selected:
-          "[&>button]:bg-linear-to-r [&>button]:from-rose-600 [&>button]:to-violet-700 [&>button]:font-bold [&>button]:text-white [&>button]:hover:from-rose-500 [&>button]:hover:to-violet-600",
+          "[&>button]:bg-linear-to-r [&>button]:from-rose-700 [&>button]:to-violet-700 [&>button]:font-bold [&>button]:text-white [&>button]:hover:from-rose-800 [&>button]:hover:to-violet-800",
         today: "[&>button]:border [&>button]:border-rose-400/70 [&>button]:text-rose-200",
         outside: "[&>button]:text-slate-400",
         disabled: "[&>button]:cursor-not-allowed [&>button]:opacity-35",

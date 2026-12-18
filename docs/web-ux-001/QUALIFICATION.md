@@ -50,3 +50,8 @@ Adopted `shadcn/ui` conventions (`web/components.json`, `web/src/components/ui/`
 
 - Execution duration: ~5 minutes wall-clock
 - Exact token / Helium quota counters: not exposed inside the agent runtime environment (zero extra AI calls performed).
+
+## 6. Correctif final C2
+
+- **Contraste jour sélectionné au survol** (`web/src/components/ui/calendar.tsx`) : dégradé ajusté à `from-rose-700 to-violet-700` (**6,29:1** à **7,10:1** vs `#ffffff`) et au survol `hover:from-rose-800 hover:to-violet-800` (**8,02:1** à **8,98:1** vs `#ffffff`), les autres états restant inchangés. Capture : `docs/web-ux-001/calendar-selected-hover-desktop.png`.
+- **Tests DST obligatoires en CI** (`.github/workflows/deploy.yml`) : exécution systématique de `(cd web && TZ=Europe/Paris node --test tests/datetime-dst.test.cjs)` dans le job `Web TypeScript Check`.
