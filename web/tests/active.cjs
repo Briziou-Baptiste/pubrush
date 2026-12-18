@@ -32,7 +32,7 @@ async function active({ WEB, context, account, request, webLogin }) {
     const page = await organizer.newPage();
     const co = await cohost.newPage();
     const other = await ordinary.newPage();
-    const ready = p => p.getByText('En direct', { exact: true }).waitFor();
+    const ready = p => p.locator('header').getByText('En direct', { exact: true }).waitFor();
     const button = (p, name) => p.getByRole('button', { name, exact: true });
     const screenshot = async (p, name) => {
       if (!process.env.PUBRUSH_SHOTS) return;
