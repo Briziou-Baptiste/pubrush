@@ -372,3 +372,39 @@ def test_member_web_planning(client, test_user, test_user_2, user_auth_headers, 
                        json={**venue, "position": "at_end"}).status_code == 409
     assert client.post(HOST + path + f"/stops/{first_stop}/replace?planned_only=true",
                        headers=csrf(owner), json={**venue, "reason": "planning"}).status_code == 409
+
+
+def test_active_web_and_mobile_same_server_state(client, test_user, test_user_2, user_auth_headers, user_2_auth_headers):
+    login = sign_in(client, test_user)
+    headers = csrf(login)
+    payload = {
+        "name": "Active cross-client", "start_datetime": "2030-06-15T20:00:00Z",
+        "end_datetime": "2030-06-15T22:00:00Z", "max_time_in_bar_minutes": 45,
+        "travel_time_between_bars_minutes": 10, "participant_user_ids": [test_user_2.id],
+        "stops": [{"name": name, "latitude": 43.6, "longitude": 1.44, "stop_order": i}
+                  for i, name in enumerate(["First", "Second"], 1)],
+    }
+    created = client.post(HOST + "/barathons", headers=headers, json=payload).json()
+    path = f"/barathons/{created['id']}"
+    first, second = sorted(created["stops"], key=lambda stop: stop["stop_order"])
+    assert client.post(HOST + path + "/start", headers=ORIGIN).status_code == 403
+    assert client.post(HOST + path + "/start", headers=headers).status_code == 200
+    assert client.patch(HOST + path + f"/participants/{test_user_2.id}/role", headers=headers, json={"role": "co_host"}).status_code == 200
+    assert client.post(HOST + path + f"/stops/{first['id']}/timer", headers=headers, json={"action": "start", "version": 0}).status_code == 204
+    client.cookies.clear()
+    mobile = client.get(path, headers=user_2_auth_headers).json()
+    assert mobile["stop_timer"]["stop_id"] == first["id"]
+    timer = path + f"/stops/{first['id']}/timer"
+    assert client.post(timer, headers=user_2_auth_headers, json={"action": "pause", "version": 1}).status_code == 204
+    step = path + f"/next-step?expected_stop_id={first['id']}"
+    assert client.post(step, headers=user_2_auth_headers).status_code == 200
+    login = sign_in(client, test_user)
+    headers = csrf(login)
+    assert client.post(HOST + step, headers=headers).status_code == 409
+    assert client.get(HOST + path).json()["stop_timer"]["stop_id"] == second["id"]
+    assert client.patch(HOST + path + f"/participants/{test_user_2.id}/role", headers=headers, json={"role": "participant"}).status_code == 200
+    client.cookies.clear()
+    assert client.post(path + f"/next-step?expected_stop_id={second['id']}", headers=user_2_auth_headers).status_code == 403
+    login = sign_in(client, test_user)
+    assert client.post(HOST + path + "/finish", headers=csrf(login)).status_code == 200
+    assert client.get(HOST + path).json()["status"] == "completed"

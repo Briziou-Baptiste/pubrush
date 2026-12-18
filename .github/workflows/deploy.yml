@@ -186,7 +186,16 @@ jobs:
           "$admissions_test_dir/node_modules/.bin/playwright" install --with-deps chromium
           node --test web/tests/invite-admission.test.cjs
           npm run build --prefix web
-          PUBRUSH_PLAYWRIGHT_MODULE="$admissions_test_dir/node_modules/playwright" PUBRUSH_TEST_PYTHON=python node web/tests/qualify-admissions.cjs
+          PUBRUSH_SHOTS="$RUNNER_TEMP/pubrush-active-shots" PUBRUSH_PLAYWRIGHT_MODULE="$admissions_test_dir/node_modules/playwright" PUBRUSH_TEST_PYTHON=python node web/tests/qualify-admissions.cjs
+
+      - name: Archiver les captures du pilotage web
+        if: github.event_name == 'pull_request'
+        uses: actions/upload-artifact@v4
+        with:
+          name: pubrush-active-captures
+          path: ${{ runner.temp }}/pubrush-active-shots/pubrush-actif-*.png
+          if-no-files-found: warn
+          retention-days: 7
 
   # --- PHASE 4 : PUBLICATION TEST EXPO GO (MOBILE PREVIEW) ---
   deploy-mobile-test:

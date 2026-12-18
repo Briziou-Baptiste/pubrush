@@ -2,12 +2,14 @@
 
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import Link from "next/link";
-import { useParams } from "next/navigation";
+import { useParams, useRouter } from "next/navigation";
 import MemberSpace, { type MemberProps } from "@/components/MemberSpace";
 import { request } from "@/lib/barathon/member";
 import type { BarathonDetail } from "@/lib/barathon/types";
 import { WebApiError } from "@/lib/webSession";
 import VenueSearch, { type Venue } from "@/components/planning/VenueSearch";
+
+type StartConfig = { participants: {user_id: number; username: string}[]; roles: {id:number; name:string; description?: string}[] };
 
 function localDate(value?: string | null) {
   if (!value) return "";
@@ -22,12 +24,15 @@ export default function PlannedPage() {
 }
 
 function Planned({ id, user, onSessionLost }: MemberProps & { id: string }) {
+  const router = useRouter();
   const [detail, setDetail] = useState<BarathonDetail>();
   const [date, setDate] = useState("");
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
   const [revision, setRevision] = useState(0);
   const [busy, setBusy] = useState(false);
+  const [startConfig, setStartConfig] = useState<StartConfig>();
+  const [assignments, setAssignments] = useState<Record<number, number>>({});
   const [targetStop, setTargetStop] = useState<number | "add" | null>(null);
   const active = useRef<AbortController | null>(null);
   useEffect(() => {
@@ -43,6 +48,29 @@ function Planned({ id, user, onSessionLost }: MemberProps & { id: string }) {
     });
     return () => { current = false; controller.abort(); active.current?.abort(); };
   }, [id, revision, onSessionLost]);
+  async function loadStartConfig() {
+    if (active.current) return;
+    const controller = new AbortController(); active.current = controller; setBusy(true); setError("");
+    try {
+      const config = await request<StartConfig>(`/barathons/${id}/start-config`, controller);
+      setStartConfig(config); setAssignments({});
+    } catch (err) {
+      if (err instanceof WebApiError && err.status === 401) onSessionLost();
+      else setError("Impossible de charger les rôles.");
+    } finally { active.current = null; setBusy(false); }
+  }
+  async function start(withRoles = false) {
+    if (active.current || !detail || !window.confirm("Démarrer ce barathon maintenant ?")) return;
+    const controller = new AbortController(); active.current = controller; setBusy(true); setError("");
+    try {
+      const data = withRoles && startConfig ? { assignments: startConfig.participants.map(p => ({ user_id: p.user_id, role_id: assignments[p.user_id] })) } : undefined;
+      await request(`/barathons/${id}/${withRoles ? "assign-roles-and-start" : "start"}`, controller, "POST", data, user.id);
+      router.replace(`/app/active/${id}`);
+    } catch (err) {
+      if (err instanceof WebApiError && err.status === 401) onSessionLost();
+      else { setError("Démarrage non confirmé. L’état est actualisé."); setRevision(value => value + 1); }
+    } finally { active.current = null; setBusy(false); }
+  }
   async function save(event: FormEvent) {
     event.preventDefault();
     if (active.current) return;
@@ -93,6 +121,22 @@ function Planned({ id, user, onSessionLost }: MemberProps & { id: string }) {
     {notice && <p role="status">{notice}</p>}
     {!detail && !error && <p role="status">Chargement…</p>}
     {detail && detail.status === "planned" && detail.created_by_user_id === user.id && <>
+      <section className="pr-card grid gap-3">
+        <h2 className="text-xl font-bold">Départ</h2>
+        <div className="flex flex-wrap gap-2">
+          <button className="pr-button pr-primary" disabled={busy} onClick={() => void start()}>Démarrer le barathon</button>
+          <button className="pr-button" disabled={busy} onClick={() => void loadStartConfig()}>Attribuer les rôles</button>
+        </div>
+        {startConfig && <div className="grid gap-3">
+          {startConfig.roles.length < startConfig.participants.length ? <p>Pas assez de rôles disponibles pour tous les participants.</p> : <>
+            {startConfig.participants.map(p => <label key={p.user_id}>{p.username}<select className="pr-field mt-1" value={assignments[p.user_id] ?? ""} disabled={busy} onChange={event => setAssignments(prev => ({ ...prev, [p.user_id]: Number(event.target.value) }))}>
+              <option value="">Choisir un rôle</option>{startConfig.roles.map(role => <option key={role.id} value={role.id} disabled={Object.entries(assignments).some(([id, value]) => Number(id) !== p.user_id && value === role.id)}>{role.name}</option>)}
+            </select></label>)}
+            <button className="pr-button pr-primary" disabled={busy || startConfig.participants.some(p => !assignments[p.user_id]) || new Set(Object.values(assignments)).size !== startConfig.participants.length} onClick={() => void start(true)}>Démarrer avec les rôles</button>
+          </>}
+          <button className="pr-button" disabled={busy} onClick={() => setStartConfig(undefined)}>Annuler l’attribution</button>
+        </div>}
+      </section>
       <form className="pr-card grid gap-4" onSubmit={save}>
         <h2 className="text-xl font-bold">Planification</h2>
         <label>Date et heure de début<input type="datetime-local" className="pr-field mt-1" required value={date} onChange={event => setDate(event.target.value)} /></label>
@@ -117,6 +161,7 @@ function Planned({ id, user, onSessionLost }: MemberProps & { id: string }) {
         <Link className="pr-button" href={`/participants?barathon=${id}`}>Gérer les participants et les admissions</Link>
       </section>
     </>}
+    {detail?.status === "started" && <Link href={`/app/active/${id}`} className="pr-button pr-primary">Reprendre le barathon</Link>}
     {detail && (detail.status !== "planned" || detail.created_by_user_id !== user.id) && <p role="alert">La planification est réservée au créateur d’un barathon planifié.</p>}
   </main>;
 }
