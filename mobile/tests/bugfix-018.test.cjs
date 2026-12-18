@@ -168,8 +168,8 @@ for (const status of ['completed','stopped','failed',undefined]) test(`list and 
   assert.ok(detailText.includes(outcome.progressLabel)); assert.ok(cardText.includes(outcome.progressLabel));
   assert.doesNotMatch(detailText+cardText,/Mission failed|Tournée accomplie/);
 });
-async function active({ failCompletion=false,invitationState='started' }={}) {
-  const data={ ...item,status:'started',stops:[{ id:5,name:'Dernier bar',is_completed:false }] };
+async function active({ failCompletion=false,invitationState='started',canEnd=true }={}) {
+  const data={ ...item,can_end:canEnd,status:'started',stops:[{ id:5,name:'Dernier bar',is_completed:false }] };
   const h=harness('ios'),calls=[],navigations=[];
   let fetchCount=0;
   const Screen=load('features/active_barathon/screens/ActiveBarathonScreen.tsx',{ ...base(h),
@@ -183,7 +183,7 @@ async function active({ failCompletion=false,invitationState='started' }={}) {
         return { ...data,status:invitationState,join_code:'RUSH-FRESH' };
       },
       completeBarathonStop:async () => { calls.push('complete'); if (failCompletion) throw Error('completion failed'); },
-      markBarathonFinished:async () => { calls.push('finish'); return { status:'completed',ended_at:'2026-10-30T23:00:00Z' }; },
+      markBarathonFinished:async (_id,stopId) => { calls.push(['finish',stopId]); if (failCompletion) throw Error('completion failed'); return { status:'completed',ended_at:'2026-10-30T23:00:00Z' }; },
       stopBarathon:async () => { calls.push('stop'); return { status:'stopped',ended_at:'2026-10-30T23:00:00Z' }; },
     },
     '../hooks/useActiveBarathonTracking':{ useActiveBarathonTracking:() => ({ state:{ activeStopIndex:0,phase:'en_route' },activeStop:data.stops[0],stopTracking:async () => calls.push('trackingStopped') }) },
@@ -199,10 +199,19 @@ async function active({ failCompletion=false,invitationState='started' }={}) {
   assert.equal(fetchCount,1);
   return { ...h,calls,navigations,render:() => h.render(Screen) };
 }
-test('last-stop Finish validates the stop then calls /finish once and navigates on confirmation',async () => {
+test('last-stop Finish completes atomically through /finish once and navigates on confirmation',async () => {
   const a=await active(); find(a.render(),n => n.type==='Panel').props.onNextStep();
   const tree=a.render(),confirm=(button(tree,'Terminer') || button(tree,'Arrêter')).props.onPress; await Promise.all([confirm(),confirm()]);
-  assert.deepEqual(a.calls,['complete','finish','trackingStopped']); assert.equal(a.navigations.length,1); assert.equal(a.navigations[0].pathname,'/barathon-stop-summary');
+  assert.deepEqual(a.calls,[['finish',5],'trackingStopped']); assert.equal(a.navigations.length,1); assert.equal(a.navigations[0].pathname,'/barathon-stop-summary');
+});
+test('collective termination fails closed for unauthorized mobile members',async () => {
+  const a=await active({canEnd:false});
+  assert.equal(find(a.render(),n => n.type==='Header').props.onStopPress,undefined);
+  assert.equal(find(a.render(),n => n.type==='Panel').props.isLastStop,false);
+  assert.deepEqual(a.calls,[]);
+  find(a.render(),n => n.type==='Header').props.onLeavePress();
+  assert.deepEqual(a.calls,['trackingStopped']);
+  assert.deepEqual(a.navigations,['/planned']);
 });
 test('explicit Stop at last stop calls /stop without fabricating completion',async () => {
   const a=await active(); find(a.render(),n => n.type==='Header').props.onStopPress(); await button(a.render(),'Arrêter').props.onPress();
@@ -210,7 +219,7 @@ test('explicit Stop at last stop calls /stop without fabricating completion',asy
 });
 test('failed final-stop validation prevents finish and summary navigation',async () => {
   const a=await active({ failCompletion:true }); find(a.render(),n => n.type==='Panel').props.onNextStep(); await button(a.render(),'Terminer').props.onPress();
-  assert.deepEqual(a.calls,['complete']); assert.equal(a.navigations.length,0); assert.equal(a.alerts.at(-1)[0],'Erreur');
+  assert.deepEqual(a.calls,[['finish',5]]); assert.equal(a.navigations.length,0); assert.equal(a.alerts.at(-1)[0],'Erreur');
 });
 
 for (const state of ['started','completed','stopped','failed','deleted']) test(`active invitation ${state} revalidates lifecycle and code`,async () => {

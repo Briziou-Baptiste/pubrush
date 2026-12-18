@@ -7,7 +7,7 @@ from starlette.websockets import WebSocketDisconnect
 
 from app.core.lifespan import revalidate_web_sessions
 from app.core.logging_filter import SensitiveDataFilter
-from app.models import BarathonJoinRequest, PasswordResetToken, User, WebSession, WsTicket, utc_now
+from app.models import BarathonParticipant, BarathonParticipantRole, BarathonJoinRequest, PasswordResetToken, User, WebSession, WsTicket, utc_now
 from app.services import web_auth
 from test_invite_control import decision_path, key_headers, manual, submit_guest
 
@@ -372,3 +372,88 @@ def test_member_web_planning(client, test_user, test_user_2, user_auth_headers, 
                        json={**venue, "position": "at_end"}).status_code == 409
     assert client.post(HOST + path + f"/stops/{first_stop}/replace?planned_only=true",
                        headers=csrf(owner), json={**venue, "reason": "planning"}).status_code == 409
+
+
+def test_active_web_and_mobile_same_server_state(client, test_user, test_user_2, user_auth_headers, user_2_auth_headers):
+    login = sign_in(client, test_user)
+    headers = csrf(login)
+    payload = {
+        "name": "Active cross-client", "start_datetime": "2030-06-15T20:00:00Z",
+        "end_datetime": "2030-06-15T22:00:00Z", "max_time_in_bar_minutes": 45,
+        "travel_time_between_bars_minutes": 10, "participant_user_ids": [test_user_2.id],
+        "stops": [{"name": name, "latitude": 43.6, "longitude": 1.44, "stop_order": i}
+                  for i, name in enumerate(["First", "Second"], 1)],
+    }
+    created = client.post(HOST + "/barathons", headers=headers, json=payload).json()
+    path = f"/barathons/{created['id']}"
+    first, second = sorted(created["stops"], key=lambda stop: stop["stop_order"])
+    assert client.post(HOST + path + "/start", headers=ORIGIN).status_code == 403
+    assert client.post(HOST + path + "/start", headers=headers).status_code == 200
+    assert client.patch(HOST + path + f"/participants/{test_user_2.id}/role", headers=headers, json={"role": "co_host"}).status_code == 200
+    assert client.post(HOST + path + f"/stops/{first['id']}/timer", headers=headers, json={"action": "start", "version": 0}).status_code == 204
+    client.cookies.clear()
+    mobile = client.get(path, headers=user_2_auth_headers).json()
+    assert mobile["stop_timer"]["stop_id"] == first["id"]
+    timer = path + f"/stops/{first['id']}/timer"
+    assert client.post(timer, headers=user_2_auth_headers, json={"action": "pause", "version": 1}).status_code == 204
+    step = path + f"/next-step?expected_stop_id={first['id']}"
+    assert client.post(step, headers=user_2_auth_headers).status_code == 200
+    login = sign_in(client, test_user)
+    headers = csrf(login)
+    assert client.post(HOST + step, headers=headers).status_code == 409
+    assert client.get(HOST + path).json()["stop_timer"]["stop_id"] == second["id"]
+    assert client.patch(HOST + path + f"/participants/{test_user_2.id}/role", headers=headers, json={"role": "participant"}).status_code == 200
+    client.cookies.clear()
+    assert client.post(path + f"/next-step?expected_stop_id={second['id']}", headers=user_2_auth_headers).status_code == 403
+    login = sign_in(client, test_user)
+    assert client.post(HOST + path + "/finish", headers=csrf(login)).status_code == 200
+    assert client.get(HOST + path).json()["status"] == "completed"
+
+@pytest.mark.parametrize("terminal", ["stop", "finish"])
+def test_collective_end_permissions_cookie_and_bearer(
+    terminal, client, db_session, manual, test_user, test_user_2, test_roles, user_auth_headers, user_2_auth_headers,
+):
+    path = f"/barathons/{manual.id}"
+    stop_id = manual.stops[0].id
+    end = f"{path}/{terminal}?complete_stop_id={stop_id}"
+    db_session.add(BarathonParticipant(barathon_id=manual.id, user_id=test_user_2.id, role="participant"))
+    db_session.commit()
+    pending_key = key_headers()
+    pending = submit_guest(client, manual, pending_key).json()
+    key = key_headers()
+    guest = submit_guest(client, manual, key).json()
+    assert client.post(decision_path(manual, guest["id"]), headers=user_auth_headers,
+                       json={"decision": "approve"}).status_code == 200
+    guest_path = f"/barathons/admissions/{guest['id']}"
+    guest_token = client.post(guest_path + "/session", headers=key).json()["access_token"]
+    guest_login = client.post(HOST + guest_path + "/web-session", headers={**key, **ORIGIN})
+    assert guest_login.status_code == 200
+    # Even a guest assigned Capitaine cannot terminate collectively.
+    db_session.add(BarathonParticipantRole(barathon_id=manual.id, user_id=guest_login.json()["user"]["id"],
+                                           role_id=test_roles[0].id))
+    db_session.commit()
+    owner_before = client.get(path, headers=user_auth_headers).json()
+    assert owner_before["can_end"] is True
+    assert client.get(HOST + path).json()["can_end"] is False
+    assert client.post(HOST + end, headers=csrf(guest_login)).status_code == 403
+    assert client.post(end, headers={"Authorization": f"Bearer {guest_token}"}).status_code == 403
+    client.cookies.clear()
+    login = sign_in(client, test_user_2, password="password456")
+    role_path = f"{path}/participants/{test_user_2.id}/role"
+    for role in ("participant", "co_host", "participant"):
+        assert client.patch(role_path, headers=user_auth_headers, json={"role": role}).status_code == 200
+        assert client.get(HOST + path).json()["can_end"] is False
+        assert client.get(path + "/active-view", headers=user_2_auth_headers).json()["can_end"] is False
+        assert client.post(HOST + end, headers=csrf(login)).status_code == 403
+        assert client.post(end, headers=user_2_auth_headers).status_code == 403
+    after = client.get(path, headers=user_auth_headers).json()
+    for field in ("status", "ended_at", "stops"):
+        assert after[field] == owner_before[field]
+    assert client.get(f"/barathons/admissions/{pending['id']}", headers=pending_key).json()["status"] == "pending"
+    client.cookies.clear()
+    owner = sign_in(client, test_user)
+    assert client.post(HOST + end, headers=csrf(owner)).status_code == 200
+    final = client.get(HOST + path).json()
+    assert final["status"] == ("stopped" if terminal == "stop" else "completed")
+    assert final["ended_at"] and final["stops"][0]["is_completed"]
+    assert client.get(f"/barathons/admissions/{pending['id']}", headers=pending_key).json()["status"] == "cancelled"

@@ -276,7 +276,7 @@ def get_my_active_barathon(
         db.commit()
         db.refresh(barathon)
 
-    return barathon
+    return ActiveBarathonRead.model_validate(barathon).model_copy(update={"can_end": can_end_barathon(barathon, current_user, db)})
 
 
 @router.get("/my/balances", response_model=list[MyBarathonBalanceRead])
@@ -329,12 +329,13 @@ def get_barathon(
     response: Response,
     barathon: Barathon = Depends(get_barathon_with_access),
     db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
 ):
     response.headers["Cache-Control"] = "no-store"
     if ensure_legacy_join_code(db, barathon):
         db.commit()
         db.refresh(barathon)
-    return barathon
+    return BarathonRead.model_validate(barathon).model_copy(update={"can_end": can_end_barathon(barathon, current_user, db)})
 
 
 @router.delete("/{barathon_id}", status_code=status.HTTP_204_NO_CONTENT)
@@ -570,6 +571,7 @@ def get_active_barathon_by_id(
     response: Response,
     barathon: Barathon = Depends(get_barathon_with_access),
     db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
 ):
     response.headers["Cache-Control"] = "no-store"
     if barathon.status != "started":
@@ -582,19 +584,20 @@ def get_active_barathon_by_id(
         db.commit()
         db.refresh(barathon)
 
-    return barathon
+    return ActiveBarathonRead.model_validate(barathon).model_copy(update={"can_end": can_end_barathon(barathon, current_user, db)})
 
 
 @router.post("/{barathon_id}/finish", response_model=BarathonRead)
 async def finish_barathon(
     barathon_id: int,
+    complete_stop_id: Optional[int] = None,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
     barathon = lock_barathon_for_stop_update(db, barathon_id)
     require_member_or_admin(db, barathon, current_user)
 
-    if not current_user.is_admin and not check_is_maitre_du_trajet(barathon, current_user, db):
+    if not can_end_barathon(barathon, current_user, db):
         raise HTTPException(status_code=403, detail="Seul le créateur ou le Maître du trajet peut terminer le barathon.")
 
     if barathon.status != "started":
@@ -604,6 +607,7 @@ async def finish_barathon(
         )
 
     now = utc_now()
+    complete_stop_for_terminal_action(barathon, complete_stop_id, now)
     barathon.status = "completed"
     barathon.ended_at = now
     barathon.updated_at = now
@@ -772,12 +776,15 @@ async def assign_roles_and_start_barathon(
 
 @router.post("/{barathon_id}/stop")
 async def stop_barathon(
+    barathon_id: int,
     current_user: User = Depends(get_current_user),
-    barathon: Barathon = Depends(get_barathon_with_access),
+    complete_stop_id: Optional[int] = None,
     db: Session = Depends(get_db),
 ):
-    barathon = lock_barathon_for_stop_update(db, barathon.id)
+    barathon = lock_barathon_for_stop_update(db, barathon_id)
     require_member_or_admin(db, barathon, current_user)
+    if not can_end_barathon(barathon, current_user, db):
+        raise HTTPException(status_code=403, detail="Seul le créateur ou le Maître du trajet peut arrêter le barathon.")
     if barathon.status != "started":
         raise HTTPException(
             status_code=400,
@@ -785,6 +792,7 @@ async def stop_barathon(
         )
 
     now = utc_now()
+    complete_stop_for_terminal_action(barathon, complete_stop_id, now)
     barathon.status = "stopped"
     barathon.ended_at = now
     barathon.updated_at = now
@@ -863,6 +871,26 @@ def check_is_maitre_du_trajet(barathon: Barathon, current_user: User, db: Sessio
         )
     )
     return has_role is not None
+
+
+def can_end_barathon(barathon: Barathon, user: User, db: Session) -> bool:
+    # Admission and festive roles alone never grant guests collective termination.
+    return not user.is_guest and (user.is_admin or check_is_maitre_du_trajet(barathon, user, db))
+
+
+def complete_stop_for_terminal_action(barathon: Barathon, stop_id: Optional[int], now) -> None:
+    """Optional mobile completion, committed atomically with authorized termination."""
+    if stop_id is None:
+        return
+    stop = next((s for s in barathon.stops if s.id == stop_id), None)
+    if stop is None:
+        raise HTTPException(status_code=404, detail="Étape introuvable.")
+    if not stop.is_completed:
+        current = next((s for s in sorted(barathon.stops, key=lambda s: s.stop_order) if not s.is_completed), None)
+        if current is None or current.id != stop_id:
+            raise HTTPException(status_code=409, detail="L’étape en cours a changé.")
+        stop.is_completed = True
+        stop.completed_at = now
 
 
 def lock_barathon_for_stop_update(db: Session, barathon_id: int) -> Barathon:

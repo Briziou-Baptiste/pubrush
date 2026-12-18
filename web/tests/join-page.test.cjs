@@ -2810,3 +2810,45 @@ test('guest chronometer ticks locally, reanchors after suspension, and never app
   assert.match(container.textContent, /Chrono en attente10:00/);
   assert.doesNotMatch(container.textContent, /Chrono en pause05:40/);
 });
+
+test('timer commands and duration form are fail-closed during disconnection and reconciliation', async (t) => {
+  let posts = 0;
+  let releaseHeaders;
+  const Timer = loadTsModule(path.join(WEB_SRC, 'components/barathon/StopTimer.tsx'), {
+    '@/lib/webSession': { sessionHeaders: async () => new Promise(resolve => { releaseHeaders = resolve; }) },
+    '@/lib/barathon/http': { fetchJsonWithTimeout: async () => { posts++; return { ok: true }; } },
+  }).default;
+  const container = document.createElement('div');
+  document.body.appendChild(container);
+  const root = createRoot(container);
+  t.after(async () => { await flush(() => root.unmount()); document.body.removeChild(container); });
+  const base = { stop_id: 1, version: 1, started_at_ms: null, deadline_at_ms: null,
+    paused_at_ms: null, duration_seconds: 600, server_now_ms: 1000 };
+  const render = (connected, snapshot = base) => flush(() => root.render(React.createElement(Timer, {
+    endpoint: '/timer', userId: 1, snapshot, seconds: 600, canManage: true, connected, refresh: async () => {},
+  })));
+  const button = name => nodes(container, n => n.nodeName === 'BUTTON' && n.textContent === name)[0];
+  const input = () => nodes(container, n => n.nodeName === 'INPUT')[0];
+  const form = () => nodes(container, n => n.nodeName === 'FORM')[0];
+  await render(false);
+  assert.equal(reactProps(button('Lancer le chrono')).disabled, true);
+  assert.equal(reactProps(button('Modifier la durée')).disabled, true);
+  assert.equal(reactProps(input()).disabled, true);
+  await flush(() => reactProps(button('Lancer le chrono')).onClick());
+  await flush(() => reactProps(form()).onSubmit({ preventDefault() {} }));
+  assert.equal(posts, 0);
+  await render(false, { ...base, deadline_at_ms: 7000 });
+  assert.equal(reactProps(button('Pause')).disabled, true);
+  await render(false, { ...base, deadline_at_ms: 7000, paused_at_ms: 1000 });
+  assert.equal(reactProps(button('Reprendre')).disabled, true);
+  await render(true);
+  assert.equal(reactProps(button('Lancer le chrono')).disabled, false);
+  await flush(() => reactProps(button('Lancer le chrono')).onClick());
+  await render(false);
+  await flush(() => releaseHeaders({}));
+  assert.equal(posts, 0, 'disconnect during session verification must prevent POST');
+  await render(true);
+  await flush(() => reactProps(button('Lancer le chrono')).onClick());
+  await flush(() => releaseHeaders({}));
+  assert.equal(posts, 1);
+});

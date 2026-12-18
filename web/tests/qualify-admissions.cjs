@@ -201,6 +201,13 @@ async function main() {
     return payload;
   }
 
+  if (process.env.PUBRUSH_ACTIVE_ONLY === "1") {
+    phase = "qualification barathon actif";
+    try { await require('./active.cjs').active({ WEB, context, account, request, webLogin }); }
+    finally { await browser.close(); }
+    return;
+  }
+
   if (process.env.PUBRUSH_PLANNING_ONLY === "1") {
     phase = "qualification planification";
     try { await require('./planning.cjs').planning({ WEB, context, account, request, webLogin }); }
@@ -362,6 +369,8 @@ async function main() {
       'with sqlite3.connect(sys.argv[1]) as db:',
       '    db.execute("UPDATE users SET is_admin = 1 WHERE id = ?", (int(sys.argv[2]),))',
     ].join('\n'), join(workspace, 'admissions.sqlite'), String(staff.id)], { stdio: 'ignore' });
+    phase = 'pilotage du barathon actif';
+    await require('./active.cjs').active({ WEB, context, account, request, webLogin });
     phase = 'tableau de bord et navigation membre';
     await require('./member-space.cjs').memberSpace({ WEB, context, account, barathon, request, staff });
     phase = 'autorisation administrateur et suppression de compte web';

@@ -49,6 +49,7 @@ spec:
   tls:
     certResolver: le
   routes:
+    # Lot 3: /app/active/<id> is already covered by this private prefix.
     - kind: Rule
       match: Host(`pubrush.com`) && (Path(`/app`) || PathPrefix(`/app/`) || Path(`/login`) || Path(`/profile`) || Path(`/join`) || PathPrefix(`/join/`) || Path(`/participants`) || PathPrefix(`/participants/`) || Path(`/admin`) || PathPrefix(`/admin/`))
       priority: 210
@@ -75,6 +76,7 @@ spec:
       services:
         - name: backend-service
           port: 80
+    # Lot 3: numeric barathon paths include start, timer, next-step, finish and stop.
     - kind: Rule
       match: Host(`pubrush.com`) && (Path(`/api/auth/ws-ticket`) || PathPrefix(`/api/admin/`) || Path(`/api/bars/search`) || Path(`/api/barathons`) || PathRegexp(`^/api/barathons/(invitations/lookup|my/(active|upcoming|past)|[0-9]+(/.*)?)$`))
       priority: 210

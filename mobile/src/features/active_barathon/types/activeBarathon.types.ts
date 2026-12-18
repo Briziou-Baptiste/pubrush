@@ -22,6 +22,7 @@ export type ActiveBarathonParticipant = {
 };
 
 export type ActiveBarathonData = {
+  can_end?: boolean;
   id: number;
   name: string;
   status: 'started';

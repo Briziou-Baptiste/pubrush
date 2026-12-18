@@ -876,7 +876,18 @@ class DeploymentScripts(unittest.TestCase):
             self.assertNotIn("permissions", job)
             for step in job["steps"]:
                 if "uses" in step:
-                    self.assertIn(step["uses"], allowed_actions)
+                    if step["uses"] == "actions/upload-artifact@v4":
+                        # Only synthetic Playwright screenshots from the isolated PR runner.
+                        self.assertEqual(job_name, "run-web-typecheck")
+                        self.assertEqual(step["if"], "github.event_name == 'pull_request'")
+                        self.assertEqual(step["with"], {
+                            "name": "pubrush-active-captures",
+                            "path": "${{ runner.temp }}/pubrush-active-shots/pubrush-actif-*.png",
+                            "if-no-files-found": "warn",
+                            "retention-days": 7,
+                        })
+                    else:
+                        self.assertIn(step["uses"], allowed_actions)
                 if "run" in step:
                     if job_name == "deploy-mobile-test":
                         self.assertNotRegex(step["run"], r"(?i)docker|kubectl|ssh|alembic")

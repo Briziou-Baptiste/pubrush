@@ -65,6 +65,8 @@ import {
   sampleStopTimerClock,
   type StopTimerSample,
 } from "@/lib/barathon/stopTimer";
+import ActiveCommands, { memberCapabilities } from "@/components/barathon/ActiveCommands";
+import { listenForAdmissions } from "@/lib/barathon/admissionSocket";
 import StopTimer from "@/components/barathon/StopTimer";
 import { authenticatedSocket, WEB_API } from "@/lib/webSession";
 import type { ConfirmedGuest } from "@/components/admissions/GuestAdmission";
@@ -89,11 +91,14 @@ function makeSessionKey(session: GuestSession | null): string | null {
   return `${session.user_id}:${session.barathon_id}`;
 }
 
-export default function GuestBarathon({ code, initial, onReset }: {
+export default function GuestBarathon({ code, initial, onReset, member }: {
   code: string;
   initial: ConfirmedGuest;
   onReset: () => void;
+  member?: { initialDetail: BarathonDetail; onSessionLost: () => void };
 }) {
+  const memberEnabledRef = useRef(Boolean(member));
+  const [memberDetail, setMemberDetail] = useState(member?.initialDetail);
   const [preview, setPreview] = useState(initial.preview);
   const [session, setSession] = useState(initial.session);
   const [stops, setStops] = useState(initial.stops);
@@ -253,6 +258,7 @@ export default function GuestBarathon({ code, initial, onReset }: {
         clearTimeout(startedReconcileTimerRef.current);
         startedReconcileTimerRef.current = null;
       }
+      setMemberDetail(undefined);
       setRevokedMessage(null);
       clearPendingLocations();
       setSharedLocations({});
@@ -284,6 +290,7 @@ export default function GuestBarathon({ code, initial, onReset }: {
         clearTimeout(startedReconcileTimerRef.current);
         startedReconcileTimerRef.current = null;
       }
+      setMemberDetail(undefined);
       setRevokedMessage(message);
       clearPendingLocations();
       setSharedLocations({});
@@ -481,6 +488,7 @@ export default function GuestBarathon({ code, initial, onReset }: {
             if (value) setTimerSeconds(remainingStopSeconds(value, received.monoMs));
           }
 
+          if (memberEnabledRef.current) setMemberDetail(detail);
           stopsRef.current = orderedStops;
           needsCatchupReconcileRef.current = false;
           setStops(orderedStops);
@@ -648,6 +656,22 @@ export default function GuestBarathon({ code, initial, onReset }: {
     };
   }, [session.user_id, isTerminal, isRevoked, reconcileBarathonState]);
 
+  const memberEnabled = Boolean(member);
+  const onMemberSessionLost = member?.onSessionLost;
+  useEffect(() => {
+    if (!memberEnabled || isTerminal || isRevoked) return;
+    return listenForAdmissions({
+      target: signal => authenticatedSocket({ scope: "me" }, signal, session.user_id),
+      onSessionLost: onMemberSessionLost,
+      onSignal: message => {
+        // Route/timer events are already reconciled by the barathon socket.
+        if (!message || (message.type === "BARATHON_ADMISSIONS_CHANGED" && message.barathon_id === session.barathon_id)) {
+          if (message) setMemberDetail(undefined);
+          void reconcileBarathonState("manual");
+        }
+      },
+    });
+  }, [memberEnabled, isTerminal, isRevoked, session.user_id, session.barathon_id, onMemberSessionLost, reconcileBarathonState]);
   const timer = timerSample?.epoch === sessionEpochRef.current ? timerSample.value : null;
   useEffect(() => {
     if (!timer || isTerminal || isRevoked ||
@@ -1073,6 +1097,8 @@ export default function GuestBarathon({ code, initial, onReset }: {
     return () => clearTimeout(timer);
   }, [sharedLocations, clearPendingLocations, getClockTracker]);
 
+  const commandsConnected = wsConnected && !reconciling && !needsCatchupReconcileRef.current;
+  const capabilities = memberCapabilities(memberDetail, session.user_id, session.assigned_role);
   const orderedStops = useMemo(() => sortStops(stops), [stops]);
   const currentStop = useMemo(
     () => findCurrentStop(orderedStops),
@@ -1193,8 +1219,8 @@ export default function GuestBarathon({ code, initial, onReset }: {
       )}
 
       {/* Main Top Header */}
-      <header className="w-full max-w-md px-5 py-3.5 flex items-center justify-between border-b border-slate-900/60">
-        <Brand compact />
+      <header className={`w-full ${member ? "max-w-4xl" : "max-w-md"} px-5 py-3.5 flex items-center justify-between border-b border-slate-900/60`}>
+        {member ? <Link href="/app" className="text-rose-300 font-bold">← Mes barathons</Link> : <Brand compact />}
 
         <div className="flex items-center gap-2">
           {session && (
@@ -1216,7 +1242,7 @@ export default function GuestBarathon({ code, initial, onReset }: {
       </header>
 
       {/* Main Content Area */}
-      <main className="w-full max-w-md px-4 py-5 flex-1 flex flex-col">
+      <main className={`w-full ${member ? "max-w-4xl" : "max-w-md"} px-4 py-5 flex-1 flex flex-col`}>
           <div className="flex flex-col gap-4">
             {/* Identity & Barathon Header */}
             <div className="flex items-center justify-between gap-3 bg-slate-900/80 border border-slate-800/80 px-4 py-3 rounded-2xl">
@@ -1228,7 +1254,7 @@ export default function GuestBarathon({ code, initial, onReset }: {
                 <div className="text-sm font-bold text-white flex items-center gap-1.5 mt-0.5">
                   <span className="truncate">{session.username}</span>
                   <span className="text-[10px] px-1.5 py-0.5 rounded bg-amber-500/10 text-amber-400 font-semibold border border-amber-500/20 shrink-0">
-                    Invité
+                    {member ? (capabilities.creator ? "Organisateur" : capabilities.coHost ? "Co-hôte" : "Membre") : "Invité"}
                   </span>
                 </div>
               </div>
@@ -1272,10 +1298,10 @@ export default function GuestBarathon({ code, initial, onReset }: {
                     onClick={onReset}
                     className="min-h-[44px] px-4 py-2 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 text-xs font-bold cursor-pointer transition"
                   >
-                    Rejoindre à nouveau
+                    {member ? "Retour à mon espace" : "Rejoindre à nouveau"}
                   </button>
                   <Link
-                    href="/"
+                    href={member ? "/app" : "/"}
                     className="min-h-[44px] px-4 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-semibold inline-flex items-center transition"
                   >
                     Retour accueil
@@ -1403,7 +1429,7 @@ export default function GuestBarathon({ code, initial, onReset }: {
                 )}
 
                 <Link
-                  href="/"
+                  href={member ? "/app" : "/"}
                   className="min-h-[48px] w-full py-3 rounded-2xl bg-slate-800 hover:bg-slate-700 text-slate-200 text-sm font-semibold flex items-center justify-center transition"
                 >
                   Retourner à l&apos;accueil PubRush
@@ -1414,6 +1440,10 @@ export default function GuestBarathon({ code, initial, onReset }: {
               /* ACTIVE / PLANNED VIEW                                            */
               /* ================================================================ */
               <>
+                {member && memberDetail && preview.status === "started" && <ActiveCommands
+                  detail={memberDetail} currentStop={currentStop ?? null} userId={session.user_id}
+                  role={session.assigned_role} connected={commandsConnected}
+                  refresh={refreshTimer} onSessionLost={member.onSessionLost} />}
                 {/* Hero Current Stop Card */}
                 {currentStop ? (
                   <div className="relative overflow-hidden rounded-3xl bg-gradient-to-b from-slate-900 via-slate-900/95 to-slate-950 border border-amber-500/30 p-5 shadow-2xl shadow-amber-500/5">
@@ -1443,7 +1473,8 @@ export default function GuestBarathon({ code, initial, onReset }: {
                         userId={session.user_id}
                         snapshot={timer?.snapshot.stop_id === currentStop.id ? timer.snapshot : null}
                         seconds={timerSeconds}
-                        canManage={/^(ma[iî]tre du trajet|capitaine)$/i.test(session.assigned_role ?? "")}
+                        connected={commandsConnected}
+                        canManage={member ? capabilities.pilot : /^(ma[iî]tre du trajet|capitaine)$/i.test(session.assigned_role ?? "")}
                         refresh={refreshTimer}
                       />
                     )}

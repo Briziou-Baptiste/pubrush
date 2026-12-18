@@ -75,7 +75,7 @@ function Active(props: MemberProps) {
                 {stop ? `Étape en cours · ${stop.name}` : dateLabel(item.start_datetime)}
               </p>
             </div>
-            <Link href={participants(item.id)} className="pr-button pr-primary"><Users size={17} /> Voir les participants</Link>
+            <div className="flex flex-wrap gap-2"><Link href={`/app/active/${item.id}`} className="pr-button pr-primary"><Radio size={17} /> Reprendre le barathon</Link><Link href={participants(item.id)} className="pr-button"><Users size={17} /> Voir les participants</Link></div>
           </div>
         ) : <p className="text-slate-400">Aucun barathon en cours.</p>)}
       </div>

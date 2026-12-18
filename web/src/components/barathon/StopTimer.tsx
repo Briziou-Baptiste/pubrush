@@ -9,12 +9,15 @@ type Props = {
   snapshot: StopTimerSnapshot | null;
   seconds: number;
   canManage: boolean;
+  connected: boolean;
   refresh: () => Promise<unknown>;
 };
 
 const buttonClass = "rounded-lg border border-slate-600 px-3 py-2 text-sm text-slate-100 disabled:opacity-50";
 
-export default function StopTimer({ endpoint, userId, snapshot, seconds, canManage, refresh }: Props) {
+export default function StopTimer({ endpoint, userId, snapshot, seconds, canManage, connected, refresh }: Props) {
+  const commandState = useRef({ connected, canManage });
+  commandState.current = { connected, canManage };
   const updating = useRef<AbortController | null>(null);
   useEffect(() => () => {
     updating.current?.abort();
@@ -25,17 +28,19 @@ export default function StopTimer({ endpoint, userId, snapshot, seconds, canMana
   const [duration, setDuration] = useState("");
 
   async function update(action: StopTimerAction, durationSeconds?: number) {
-    if (!snapshot || updating.current) return;
+    if (!snapshot || updating.current || !commandState.current.connected || (action !== "start" && !commandState.current.canManage)) return;
     const controller = new AbortController();
     updating.current = controller;
     setPending(true);
     setError(null);
     try {
+      const headers = await sessionHeaders(controller, userId);
+      if (!commandState.current.connected || (action !== "start" && !commandState.current.canManage) || controller.signal.aborted) return;
       const result = await fetchJsonWithTimeout(endpoint, {
         method: "POST",
         credentials: "same-origin",
         cache: "no-store",
-        headers: { ...await sessionHeaders(controller, userId), "Content-Type": "application/json" },
+        headers: { ...headers, "Content-Type": "application/json" },
         body: JSON.stringify({ action, version: snapshot.version, duration_seconds: durationSeconds }),
       }, controller, undefined, { parseSuccessBody: false });
       if (!result.ok) setError("Le chrono a changé ou l’action a été refusée.");
@@ -69,23 +74,23 @@ export default function StopTimer({ endpoint, userId, snapshot, seconds, canMana
         <span className="font-bold tabular-nums text-white">{snapshot ? time : "—"}</span>
       </div>
       {waiting && (
-        <button type="button" className={buttonClass} disabled={pending} onClick={() => void update("start")}>
+        <button type="button" className={buttonClass} disabled={pending || !connected} onClick={() => void update("start")}>
           Lancer le chrono
         </button>
       )}
       {canManage && snapshot && (
         <div className="flex flex-wrap gap-2">
           {!waiting && (paused || seconds > 0) && (
-            <button type="button" className={buttonClass} disabled={pending} onClick={() => void update(paused ? "resume" : "pause")}>
+            <button type="button" className={buttonClass} disabled={pending || !connected} onClick={() => void update(paused ? "resume" : "pause")}>
               {paused ? "Reprendre" : "Pause"}
             </button>
           )}
           <form onSubmit={saveDuration} className="flex gap-2">
             <input aria-label="Durée en minutes" type="number" min={1} max={1440} required
-              value={duration} onChange={(event) => setDuration(event.target.value)}
+              disabled={pending || !connected} value={duration} onChange={(event) => setDuration(event.target.value)}
               placeholder={String(snapshot.duration_seconds / 60)}
               className="w-24 rounded-lg bg-slate-950 px-2 text-sm text-white" />
-            <button className={buttonClass} disabled={pending}>Modifier la durée</button>
+            <button className={buttonClass} disabled={pending || !connected}>Modifier la durée</button>
           </form>
         </div>
       )}
