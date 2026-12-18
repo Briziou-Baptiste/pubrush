@@ -112,7 +112,7 @@ async function active({ WEB, context, account, request, webLogin }) {
     await page.getByLabel('Nom du bar').fill('Toulouse');
     await button(page, 'Rechercher').click();
     await button(page, 'Ajouter Bar remplacé').click();
-    await page.getByRole('heading', { name: 'Rechercher un bar' }).waitFor({ state: 'hidden' });
+    await page.getByRole('heading', { name: 'Rechercher des bars' }).waitFor({ state: 'hidden' });
     assert.equal((await read()).stops.length, 3);
     await co.reload();
     await ready(co);
