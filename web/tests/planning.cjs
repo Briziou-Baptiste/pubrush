@@ -16,7 +16,7 @@ async function planning({ WEB, context, account, request, webLogin }) {
     const picker = page.getByRole('button', { name: 'Date et heure de début', exact: true });
     await picker.click();
     await page.getByRole('button', { name: 'Mois suivant', exact: true }).click();
-    await page.locator('td:not([data-outside])').getByRole('button', { name: '15', exact: true }).click();
+    await page.locator('td:not([data-outside]) button', { hasText: /^15$/ }).click();
     await page.getByLabel('Heure', { exact: true }).selectOption('20');
     // Verify arbitrary minute selection (00-59) before setting exact 20:00 for the +25h delta assertion
     await page.getByLabel('Minutes', { exact: true }).selectOption('17');
@@ -62,7 +62,7 @@ async function planning({ WEB, context, account, request, webLogin }) {
     assert.equal(focusedAfterStartEsc, 'Démarrer le barathon');
     // Reschedule via DateTimePicker (+1 day +1 hour = +25h exact)
     await page.getByRole('button', { name: /^Date et heure de début/ }).click();
-    await page.locator('td:not([data-outside])').getByRole('button', { name: '16', exact: true }).click();
+    await page.locator('td:not([data-outside]) button', { hasText: /^16$/ }).click();
     await page.getByLabel('Heure', { exact: true }).selectOption('21');
     await page.getByLabel('Minutes', { exact: true }).selectOption('0');
     await page.getByRole('button', { name: 'OK', exact: true }).click();
