@@ -55,6 +55,7 @@ function Planned({ id, user, onSessionLost }: MemberProps & { id: string }) {
   const [assignments, setAssignments] = useState<Record<number, number>>({});
   const [targetStop, setTargetStop] = useState<number | "add" | null>(null);
   const [confirmStart, setConfirmStart] = useState<"simple" | "roles" | null>(null);
+  const startTriggerRef = useRef<HTMLButtonElement | null>(null);
   const active = useRef<AbortController | null>(null);
 
   useEffect(() => {
@@ -119,6 +120,14 @@ function Planned({ id, user, onSessionLost }: MemberProps & { id: string }) {
   async function save(event: FormEvent) {
     event.preventDefault();
     if (active.current || !date) return;
+    let startIso: string;
+    try {
+      startIso = localInputToUtcIso(date);
+    } catch (err) {
+      setNotice("");
+      setError(err instanceof Error ? err.message : "Date et heure invalides.");
+      return;
+    }
     const controller = new AbortController();
     active.current = controller;
     setBusy(true);
@@ -129,7 +138,7 @@ function Planned({ id, user, onSessionLost }: MemberProps & { id: string }) {
         `/barathons/${id}/start-datetime`,
         controller,
         "PATCH",
-        { start_datetime: localInputToUtcIso(date) },
+        { start_datetime: startIso },
         user.id,
       );
       setDetail(updated);
@@ -222,7 +231,16 @@ function Planned({ id, user, onSessionLost }: MemberProps & { id: string }) {
             <Button type="button" size="sm" variant="outline" disabled={busy} onClick={() => void loadStartConfig()}>
               <ShieldCheck size={14} aria-hidden /> Rôles
             </Button>
-            <Button type="button" size="sm" variant="primary" disabled={busy} onClick={() => setConfirmStart("simple")}>
+            <Button
+              type="button"
+              size="sm"
+              variant="primary"
+              disabled={busy}
+              onClick={event => {
+                startTriggerRef.current = event.currentTarget;
+                setConfirmStart("simple");
+              }}
+            >
               <Play size={14} aria-hidden /> Démarrer le barathon
             </Button>
           </div>
@@ -291,7 +309,10 @@ function Planned({ id, user, onSessionLost }: MemberProps & { id: string }) {
                         startConfig.participants.some(p => !assignments[p.user_id]) ||
                         new Set(Object.values(assignments)).size !== startConfig.participants.length
                       }
-                      onClick={() => setConfirmStart("roles")}
+                      onClick={event => {
+                        startTriggerRef.current = event.currentTarget;
+                        setConfirmStart("roles");
+                      }}
                     >
                       <Play size={14} aria-hidden /> Démarrer avec les rôles
                     </Button>
@@ -432,7 +453,15 @@ function Planned({ id, user, onSessionLost }: MemberProps & { id: string }) {
           )}
 
           <Dialog open={confirmStart !== null} onOpenChange={open => { if (!open) setConfirmStart(null); }}>
-            <DialogContent>
+            <DialogContent
+              onCloseAutoFocus={event => {
+                const target = startTriggerRef.current;
+                if (target && target.isConnected) {
+                  event.preventDefault();
+                  target.focus();
+                }
+              }}
+            >
               <DialogHeader>
                 <DialogTitle>Démarrer le barathon ?</DialogTitle>
                 <DialogDescription>

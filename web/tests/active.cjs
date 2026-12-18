@@ -125,6 +125,12 @@ async function active({ WEB, context, account, request, webLogin }) {
     await button(page, 'Valider l’étape').click();
     await page.getByText('Étape 3 sur 3', { exact: true }).waitFor();
     await button(page, 'Valider l’étape').click();
+    await button(page, 'Arrêter le barathon').focus();
+    await page.keyboard.press('Enter');
+    await page.getByRole('dialog').waitFor();
+    await page.keyboard.press('Escape');
+    await page.getByRole('dialog').waitFor({ state: 'hidden' });
+    assert.equal(await page.evaluate(() => document.activeElement?.textContent?.trim()), 'Arrêter le barathon');
     await button(page, 'Clôturer le barathon').click();
     await page.getByRole('dialog').getByRole('button', { name: 'Confirmer', exact: true }).click();
     await page.getByText('Terminé', { exact: true }).waitFor();

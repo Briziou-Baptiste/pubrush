@@ -149,8 +149,10 @@ function Planner({ user, onSessionLost }: MemberProps) {
           className="pr-card grid max-w-2xl gap-4"
           onSubmit={event => {
             event.preventDefault();
-            if (!parsedStart) {
-              setError("Choisis une date et une heure de début.");
+            try {
+              localInputToUtcIso(start);
+            } catch (err) {
+              setError(err instanceof Error ? err.message : "Choisis une date et une heure de début valides.");
               return;
             }
             setError("");

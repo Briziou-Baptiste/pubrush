@@ -34,6 +34,7 @@ export default function ActiveCommands({ detail, currentStop, userId, role, conn
   const [notice, setNotice] = useState("");
   const [target, setTarget] = useState<number | "add" | null>(null);
   const [confirmEnd, setConfirmEnd] = useState<"finish" | "stop" | null>(null);
+  const endTriggerRef = useRef<HTMLButtonElement | null>(null);
   const pending = useRef<AbortController | null>(null);
   useEffect(() => () => { pending.current?.abort(); pending.current = null; }, []);
   const disabled = busy || !connected;
@@ -163,11 +164,29 @@ export default function ActiveCommands({ detail, currentStop, userId, role, conn
       {canEnd && (
         <div className="flex flex-wrap gap-2 border-t border-slate-800/80 pt-3">
           {!currentStop && (
-            <Button type="button" size="sm" variant="primary" disabled={disabled} onClick={() => setConfirmEnd("finish")}>
+            <Button
+              type="button"
+              size="sm"
+              variant="primary"
+              disabled={disabled}
+              onClick={event => {
+                endTriggerRef.current = event.currentTarget;
+                setConfirmEnd("finish");
+              }}
+            >
               <Flag size={14} aria-hidden /> Clôturer le barathon
             </Button>
           )}
-          <Button type="button" size="sm" variant="destructive" disabled={disabled} onClick={() => setConfirmEnd("stop")}>
+          <Button
+            type="button"
+            size="sm"
+            variant="destructive"
+            disabled={disabled}
+            onClick={event => {
+              endTriggerRef.current = event.currentTarget;
+              setConfirmEnd("stop");
+            }}
+          >
             <Square size={12} aria-hidden /> Arrêter le barathon
           </Button>
         </div>
@@ -176,7 +195,15 @@ export default function ActiveCommands({ detail, currentStop, userId, role, conn
       {notice && <p role="status" className="text-xs text-amber-200">{notice}</p>}
 
       <Dialog open={confirmEnd !== null} onOpenChange={open => { if (!open) setConfirmEnd(null); }}>
-        <DialogContent>
+        <DialogContent
+          onCloseAutoFocus={event => {
+            const target = endTriggerRef.current;
+            if (target && target.isConnected) {
+              event.preventDefault();
+              target.focus();
+            }
+          }}
+        >
           <DialogHeader>
             <DialogTitle>
               {confirmEnd === "finish" ? "Clôturer ce barathon ?" : "Arrêter ce barathon ?"}
