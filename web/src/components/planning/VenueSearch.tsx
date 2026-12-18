@@ -47,6 +47,8 @@ export type Venue = {
 type SearchAnchor = "city" | "viewport" | "last_stop" | "geolocation";
 type GeoState = "idle" | "consent" | "locating" | "granted" | "denied" | "unavailable";
 
+const EMPTY_VENUES: Venue[] = [];
+
 export default function VenueSearch({
   onSelect,
   onSessionLost,
@@ -98,11 +100,13 @@ export default function VenueSearch({
   const [anchor, setAnchor] = useState<SearchAnchor>("city");
   const [radiusMinutes, setRadiusMinutes] = useState<number>(DEFAULT_RADIUS_MINUTES);
   const [results, setResults] = useState<Venue[]>([]);
+  const [resultsContextKey, setResultsContextKey] = useState<string | null>(null);
   const [searched, setSearched] = useState(false);
   const [searchMode, setSearchMode] = useState<"text" | "nearby" | null>(null);
   const [providerNotice, setProviderNotice] = useState("");
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(false);
+  const [loadingContextKey, setLoadingContextKey] = useState<string | null>(null);
 
   // Explicit opt-in geolocation (RAM only, never persisted)
   const [geoState, setGeoState] = useState<GeoState>("idle");
@@ -131,6 +135,7 @@ export default function VenueSearch({
     searchControllerRef.current = null;
     searchSeqRef.current += 1;
     setResults([]);
+    setResultsContextKey(null);
     setSearched(false);
     setSearchMode(null);
     setProviderNotice("");
@@ -179,15 +184,6 @@ export default function VenueSearch({
     };
   }, []);
 
-  // Propagate results & local GPS to parent/map
-  useEffect(() => {
-    onResultsChangeRef.current?.(results);
-  }, [results]);
-
-  useEffect(() => {
-    onLocalPositionRef.current?.(geoPosition);
-  }, [geoPosition]);
-
   const lastStop = selectedStops.length > 0 ? selectedStops[selectedStops.length - 1] : null;
 
   const anchorCoords = useMemo<LatLng | null>(() => {
@@ -199,7 +195,7 @@ export default function VenueSearch({
     if (activeCity) {
       return { latitude: activeCity.latitude, longitude: activeCity.longitude };
     }
-    return viewportCenter ?? (lastStop ? { latitude: lastStop.latitude, longitude: lastStop.longitude } : null);
+    return null;
   }, [anchor, geoPosition, lastStop, viewportCenter, activeCity]);
 
   const coordSource = useMemo<"city" | "viewport" | "stop" | "gps" | null>(() => {
@@ -207,8 +203,6 @@ export default function VenueSearch({
     if (anchor === "last_stop" && lastStop) return "stop";
     if (anchor === "viewport" && viewportCenter) return "viewport";
     if (activeCity) return "city";
-    if (viewportCenter) return "viewport";
-    if (lastStop) return "stop";
     return null;
   }, [anchor, geoPosition, lastStop, viewportCenter, activeCity]);
 
@@ -231,7 +225,15 @@ export default function VenueSearch({
   const currentContextKeyRef = useRef(searchContextKey);
   const previousContextKeyRef = useRef(searchContextKey);
 
-  // Immediately invalidate in-flight requests and clear stale results whenever effective search context changes.
+  // Derived synchronously: results from any other context (e.g. delayed Lyon or pre-pan viewport)
+  // can NEVER be rendered, even for a single frame, with zero microtask race conditions.
+  const visibleResults = resultsContextKey === searchContextKey ? results : EMPTY_VENUES;
+  const visibleSearched = resultsContextKey === searchContextKey && searched;
+  const visibleProviderNotice = resultsContextKey === searchContextKey ? providerNotice : "";
+  const visibleError = resultsContextKey === searchContextKey ? error : "";
+  const visibleLoading = loading && loadingContextKey === searchContextKey;
+
+  // Cancel any in-flight HTTP request when effective search context changes.
   useEffect(() => {
     currentContextKeyRef.current = searchContextKey;
     if (previousContextKeyRef.current !== searchContextKey) {
@@ -239,16 +241,17 @@ export default function VenueSearch({
       searchControllerRef.current?.abort();
       searchControllerRef.current = null;
       searchSeqRef.current += 1;
-      queueMicrotask(() => {
-        setResults([]);
-        setSearched(false);
-        setSearchMode(null);
-        setProviderNotice("");
-        setError("");
-        setLoading(false);
-      });
     }
   }, [searchContextKey]);
+
+  // Propagate ONLY context-matched results & local GPS to parent/map
+  useEffect(() => {
+    onResultsChangeRef.current?.(visibleResults);
+  }, [visibleResults]);
+
+  useEffect(() => {
+    onLocalPositionRef.current?.(geoPosition);
+  }, [geoPosition]);
 
   const radiusOption = RADIUS_OPTIONS.find((r) => r.maxTravelTimeMinutes === radiusMinutes) ?? RADIUS_OPTIONS[1];
 
@@ -370,6 +373,7 @@ export default function VenueSearch({
     setSearched(false);
     setSearchMode("text");
     setResults([]);
+    setLoadingContextKey(requestContextKey);
     setLoading(true);
 
     try {
@@ -390,6 +394,7 @@ export default function VenueSearch({
         return;
       }
       setResults(Array.isArray(venues) ? venues : []);
+      setResultsContextKey(requestContextKey);
       setSearched(true);
     } catch (err) {
       if (
@@ -402,8 +407,10 @@ export default function VenueSearch({
       if (err instanceof DOMException && err.name === "AbortError") return;
       if (err instanceof WebApiError && err.status === 401) onSessionLost();
       else if (err instanceof WebApiError && err.status === 429) {
+        setResultsContextKey(requestContextKey);
         setError("Limite de recherche atteinte. Patiente quelques secondes.");
       } else {
+        setResultsContextKey(requestContextKey);
         setError("Recherche indisponible. Réessaie.");
       }
     } finally {
@@ -430,6 +437,7 @@ export default function VenueSearch({
     setSearched(false);
     setSearchMode("nearby");
     setResults([]);
+    setLoadingContextKey(requestContextKey);
     setLoading(true);
 
     const timer = setTimeout(() => controller.abort(), 12_000);
@@ -460,6 +468,7 @@ export default function VenueSearch({
         return;
       }
       if (!res.ok) {
+        setResultsContextKey(requestContextKey);
         setProviderNotice(
           res.status === 404
             ? "Recherche à proximité indisponible sur cet environnement (utilise la recherche par nom)."
@@ -485,6 +494,7 @@ export default function VenueSearch({
 
       const list = Array.isArray(data) ? data : [];
       setResults(list);
+      setResultsContextKey(requestContextKey);
       setSearched(true);
       if (reason === "daily_budget_exhausted" || reason === "provider_rate_limited" || reason === "provider_busy") {
         setProviderNotice("Quota temporaire des fournisseurs cartographiques atteint. Essaie la recherche par nom.");
@@ -500,6 +510,7 @@ export default function VenueSearch({
       ) {
         return;
       }
+      setResultsContextKey(requestContextKey);
       if (err instanceof DOMException && err.name === "AbortError") {
         setProviderNotice("Délai dépassé pour la recherche à proximité. Essaie un rayon plus court ou la recherche par nom.");
         return;
@@ -722,7 +733,7 @@ export default function VenueSearch({
             type="button"
             size="sm"
             variant="outline"
-            disabled={loading || disabled || !anchorCoords}
+            disabled={visibleLoading || disabled || !anchorCoords}
             onClick={() => void findNearby()}
             className="min-h-8 text-xs"
           >
@@ -747,35 +758,35 @@ export default function VenueSearch({
           required
           minLength={2}
         />
-        <Button type="submit" disabled={loading || disabled}>
+        <Button type="submit" disabled={visibleLoading || disabled}>
           <Search size={14} aria-hidden />
-          {loading && searchMode === "text" ? "Recherche…" : "Rechercher"}
+          {visibleLoading && searchMode === "text" ? "Recherche…" : "Rechercher"}
         </Button>
       </form>
 
-      {error && (
+      {visibleError && (
         <p role="alert" className="text-xs text-rose-300">
-          {error}
+          {visibleError}
         </p>
       )}
-      {providerNotice && (
+      {visibleProviderNotice && (
         <p
           role="status"
           className="flex items-start gap-1.5 rounded-lg border border-amber-500/30 bg-amber-500/10 px-2.5 py-2 text-xs text-amber-200"
         >
           <AlertTriangle className="mt-0.5 size-3.5 shrink-0 text-amber-400" aria-hidden />
-          <span>{providerNotice}</span>
+          <span>{visibleProviderNotice}</span>
         </p>
       )}
-      {searched && !results.length && !providerNotice && (
+      {visibleSearched && !visibleResults.length && !visibleProviderNotice && (
         <p className="text-xs text-slate-400">
           Aucun bar trouvé. Essaie d’élargir le rayon, de déplacer la carte ou de changer de mot-clé.
         </p>
       )}
 
-      {results.length > 0 && (
+      {visibleResults.length > 0 && (
         <ul className="flex max-h-80 flex-col divide-y divide-slate-800/80 overflow-y-auto pr-1">
-          {results.map((venue, index) => {
+          {visibleResults.map((venue, index) => {
             const key = getVenueKey(venue);
             const alreadyAdded =
               disableDuplicates && selectedStops.some((stop) => isSameVenue(stop, venue));

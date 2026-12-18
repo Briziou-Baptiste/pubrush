@@ -18,9 +18,11 @@ def isolated(monkeypatch):
     monkeypatch.setenv('WALKING_ROUTING_ENABLED', 'true')  # production still forbids the demo
     bars.NEARBY_CACHE.clear()
     bars.SEARCH_CACHE.clear()
+    bars._reset_all_provider_budgets()
     yield
     bars.NEARBY_CACHE.clear()
     bars.SEARCH_CACHE.clear()
+    bars._reset_all_provider_budgets()
 
 
 def nearby(client, headers, filter_key='bar'):
