@@ -64,6 +64,17 @@ async function active({ WEB, context, account, request, webLogin }) {
     await screenshot(page, 'pubrush-actif-organisateur-1280.png');
     await screenshot(co, 'pubrush-actif-cohote-390.png');
     assert.equal(await co.evaluate(() => document.documentElement.scrollWidth > innerWidth), false);
+    // Browser GPS is opt-in. Coordinates are synthetic and never request an external tile.
+    await organizer.grantPermissions(['geolocation'], { origin: WEB });
+    await organizer.setGeolocation({ latitude: 43.6002, longitude: 1.4402, accuracy: 10 });
+    await button(page, 'Activer GPS').click();
+    await page.getByText(/Position partagée en direct/).waitFor();
+    await co.getByText(/Amis localisés \(1\)/).waitFor();
+    await co.getByRole('tab', { name: /Carte/ }).click();
+    await co.locator('#panel-map').waitFor();
+    await co.getByRole('tab', { name: /Parcours/ }).click();
+    await button(page, 'Désactiver').click();
+    await page.getByText('Partage GPS désactivé (facultatif)').waitFor();
     await button(page, 'Reprendre').click();
     await button(co, 'Pause').waitFor();
     const timerVersion = (await read()).stop_timer.version;
@@ -89,6 +100,12 @@ async function active({ WEB, context, account, request, webLogin }) {
     await button(page, 'Rechercher').click();
     await button(page, 'Choisir Bar remplacé').click();
     await page.getByRole('heading', { name: 'Bar remplacé' }).waitFor();
+    await button(page, 'Ajouter une étape').click();
+    await page.getByLabel('Nom ou ville du bar').fill('Toulouse');
+    await button(page, 'Rechercher').click();
+    await button(page, 'Ajouter Bar remplacé').click();
+    await page.getByRole('heading', { name: 'Rechercher un bar' }).waitFor({ state: 'hidden' });
+    assert.equal((await read()).stops.length, 3);
     await co.reload();
     await ready(co);
     await co.getByRole('heading', { name: 'Bar remplacé' }).waitFor();
@@ -96,6 +113,8 @@ async function active({ WEB, context, account, request, webLogin }) {
     assert.equal((await request(role, { token: owner.token, method: 'PATCH', data: { role: 'participant' } })).status, 200);
     await button(co, 'Valider l’étape').waitFor({ state: 'hidden' });
     assert.equal((await request(path + `/next-step?expected_stop_id=${second}`, { token: delegate.token, method: 'POST' })).status, 403);
+    await button(page, 'Valider l’étape').click();
+    await page.getByText('Étape 3 sur 3', { exact: true }).waitFor();
     await button(page, 'Valider l’étape').click();
     await button(page, 'Clôturer le barathon').click();
     await page.getByText('Terminé', { exact: true }).waitFor();

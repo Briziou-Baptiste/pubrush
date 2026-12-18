@@ -664,8 +664,9 @@ export default function GuestBarathon({ code, initial, onReset, member }: {
       target: signal => authenticatedSocket({ scope: "me" }, signal, session.user_id),
       onSessionLost: onMemberSessionLost,
       onSignal: message => {
-        if (!message || message.barathon_id === session.barathon_id) {
-          if (message?.type === "BARATHON_ADMISSIONS_CHANGED") setMemberDetail(undefined);
+        // Route/timer events are already reconciled by the barathon socket.
+        if (!message || (message.type === "BARATHON_ADMISSIONS_CHANGED" && message.barathon_id === session.barathon_id)) {
+          if (message) setMemberDetail(undefined);
           void reconcileBarathonState("manual");
         }
       },
