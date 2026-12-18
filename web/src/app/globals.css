@@ -1,8 +1,13 @@
 @import "tailwindcss";
 
 :root {
-  --background: #0a0a0a;
-  --foreground: #ededed;
+  --background: #07070c;
+  --foreground: #f1f5f9;
+  --surface: #0f121d;
+  --surface-elevated: #141928;
+  --border: #1e293b;
+  --accent-rose: #e11d48;
+  --accent-violet: #7c3aed;
   --font-geist-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
   --font-geist-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
 }
@@ -24,43 +29,45 @@ body {
 @layer components {
   .pr-shell {
     @apply min-h-screen flex flex-col bg-slate-950 text-slate-100 selection:bg-rose-500 selection:text-white;
+    background-image: radial-gradient(ellipse 80% 40% at 50% -10%, rgb(124 58 237 / 0.12), transparent 70%);
     overflow-wrap: anywhere;
   }
   .pr-header {
-    @apply relative z-20 border-b border-slate-800/80 bg-slate-950/80 backdrop-blur-md;
+    @apply sticky top-0 z-30 border-b border-slate-800/80 bg-slate-950/85 backdrop-blur-md;
   }
   .pr-bar {
-    @apply mx-auto flex max-w-7xl flex-wrap items-center justify-between gap-x-3 px-4 py-2 md:py-0 sm:px-6 min-h-16 lg:min-h-20;
+    @apply mx-auto flex max-w-6xl items-center justify-between gap-2 px-3 py-2 sm:px-5 min-h-14;
   }
   .pr-content {
-    @apply mx-auto w-full max-w-5xl flex-1 px-4 sm:px-6 py-7 sm:py-12;
+    @apply mx-auto w-full max-w-6xl flex-1 px-3 sm:px-5 py-5 sm:py-7;
   }
   .pr-title {
-    @apply text-3xl sm:text-4xl font-black tracking-tight text-white;
+    @apply text-2xl sm:text-3xl font-black tracking-tight text-white;
   }
   .pr-card {
-    @apply min-w-0 rounded-3xl border border-slate-800 bg-slate-900 p-5 sm:p-7;
+    @apply min-w-0 rounded-2xl border border-slate-800/90 bg-slate-900/90 p-4 sm:p-5;
   }
   .pr-field {
-    @apply block min-h-12 w-full min-w-0 rounded-xl bg-slate-950 border border-slate-700 px-3 py-2 text-base text-white placeholder:text-slate-500;
+    @apply block min-h-10 w-full min-w-0 rounded-xl bg-slate-950 border border-slate-700 px-3 py-2 text-sm text-white placeholder:text-slate-400 transition-colors hover:border-slate-600 focus-visible:border-rose-400;
   }
   .pr-button {
-    @apply inline-flex min-h-11 cursor-pointer items-center justify-center gap-2 rounded-xl border border-slate-700 bg-slate-800 px-4 py-2 text-sm font-semibold text-slate-100 transition-colors hover:bg-slate-700 disabled:cursor-not-allowed disabled:opacity-50;
+    @apply inline-flex min-h-10 cursor-pointer items-center justify-center gap-2 rounded-xl border border-slate-700/90 bg-slate-800/90 px-3.5 py-2 text-sm font-semibold text-slate-100 transition-colors hover:border-slate-600 hover:bg-slate-700/90 disabled:cursor-not-allowed disabled:opacity-50;
   }
   .pr-primary {
-    @apply border-transparent bg-linear-to-r from-rose-600 to-violet-700 text-white hover:from-rose-700 hover:to-violet-800;
+    @apply border-transparent bg-linear-to-r from-rose-600 to-violet-700 text-white shadow-sm shadow-rose-950/40 hover:from-rose-500 hover:to-violet-600;
   }
   .pr-invite {
-    @apply border-amber-500/35 bg-amber-500/15 text-amber-300 hover:bg-amber-500/25 hover:text-amber-200;
+    @apply border-amber-500/35 bg-amber-500/15 text-amber-200 hover:bg-amber-500/25 hover:text-amber-100;
   }
   .pr-continue {
     @apply border-transparent bg-amber-400 font-bold text-slate-950 hover:bg-amber-300;
   }
   .pr-kicker {
-    @apply text-xs uppercase tracking-widest font-bold text-rose-400;
+    @apply text-[11px] uppercase tracking-widest font-bold text-rose-400;
   }
 }
+
 :where(a, button, input, select, textarea):focus-visible {
   outline: 2px solid var(--color-rose-400);
-  outline-offset: 3px;
+  outline-offset: 2px;
 }

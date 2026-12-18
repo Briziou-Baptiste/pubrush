@@ -2,7 +2,18 @@
 
 import { useEffect, useRef, useState } from "react";
 import Link from "next/link";
+import { CheckCircle2, Flag, KeyRound, Plus, RefreshCw, Square, Users } from "lucide-react";
 import VenueSearch, { type Venue } from "@/components/planning/VenueSearch";
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
 import { request } from "@/lib/barathon/member";
 import type { BarathonDetail, BarathonStop } from "@/lib/barathon/types";
 import { sessionHeaders, WebApiError } from "@/lib/webSession";
@@ -22,14 +33,18 @@ export default function ActiveCommands({ detail, currentStop, userId, role, conn
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState("");
   const [target, setTarget] = useState<number | "add" | null>(null);
+  const [confirmEnd, setConfirmEnd] = useState<"finish" | "stop" | null>(null);
   const pending = useRef<AbortController | null>(null);
   useEffect(() => () => { pending.current?.abort(); pending.current = null; }, []);
   const disabled = busy || !connected;
   const id = detail.id;
+
   async function mutate(route: string, data?: object) {
     if (pending.current || !connected || ((route === "stop" || route === "finish") && !canEnd)) return;
     const controller = new AbortController();
-    pending.current = controller; setBusy(true); setNotice("");
+    pending.current = controller;
+    setBusy(true);
+    setNotice("");
     try {
       await request(`/barathons/${id}/${route}`, controller, "POST", data, userId);
     } catch (error) {
@@ -38,20 +53,31 @@ export default function ActiveCommands({ detail, currentStop, userId, role, conn
       else setNotice("Action non confirmée. Vérifie l’état actualisé avant de réessayer.");
     } finally {
       if (pending.current === controller) {
-        try { await refresh(); } finally {
-          if (pending.current === controller) { pending.current = null; setBusy(false); setTarget(null); }
+        try {
+          await refresh();
+        } finally {
+          if (pending.current === controller) {
+            pending.current = null;
+            setBusy(false);
+            setTarget(null);
+          }
         }
       }
     }
   }
+
   function selectVenue(venue: Venue) {
     if (target === null || !routeManager) return;
     const { name, latitude, longitude, stop_type } = venue;
     void mutate(target === "add" ? "stops/add" : `stops/${target}/replace`, {
-      name, latitude, longitude, stop_type,
+      name,
+      latitude,
+      longitude,
+      stop_type,
       ...(target === "add" ? { position: "at_end" } : { reason: "Modification du parcours actif" }),
     });
   }
+
   async function share() {
     try {
       const controller = new AbortController();
@@ -61,24 +87,125 @@ export default function ActiveCommands({ detail, currentStop, userId, role, conn
       if (fresh.status !== "started" || fresh.invitation_mode === "closed" || !fresh.join_code) throw new Error();
       const url = new URL(`/join/${encodeURIComponent(fresh.join_code)}`, window.location.origin).href;
       if (navigator.share) await navigator.share({ title: fresh.name, url });
-      else { await navigator.clipboard.writeText(url); setNotice("Lien d’invitation copié."); }
-    } catch { setNotice("Invitation indisponible ou partage annulé."); }
+      else {
+        await navigator.clipboard.writeText(url);
+        setNotice("Lien d’invitation copié.");
+      }
+    } catch {
+      setNotice("Invitation indisponible ou partage annulé.");
+    }
   }
-  return <section className="pr-card grid gap-3" aria-label="Pilotage du barathon">
-    <h2 className="text-xl font-bold">Pilotage du barathon</h2>
-    {!connected && <p className="text-sm text-slate-400">Commandes suspendues pendant la synchronisation.</p>}
-    <div className="flex flex-wrap gap-2">
-      <Link href={`/participants?barathon=${id}`} className="pr-button">Participants et admissions</Link>
-      {detail.invitation_mode !== "closed" && detail.join_code && <button className="pr-button pr-invite" disabled={disabled} onClick={() => void share()}>Partager l’invitation</button>}
-      {pilot && currentStop && <button className="pr-button pr-primary" disabled={disabled} onClick={() => void mutate(`next-step?expected_stop_id=${currentStop.id}`)}>Valider l’étape</button>}
-      {routeManager && currentStop && <button className="pr-button" disabled={disabled} onClick={() => setTarget(currentStop.id)}>Remplacer l’étape</button>}
-      {routeManager && <button className="pr-button" disabled={disabled} onClick={() => setTarget("add")}>Ajouter une étape</button>}
-    </div>
-    {target !== null && routeManager && <><button className="pr-button" disabled={busy} onClick={() => setTarget(null)}>Annuler</button><VenueSearch onSelect={selectVenue} disabled={disabled} onSessionLost={onSessionLost} action={target === "add" ? "Ajouter" : "Choisir"} /></>}
-    <div className="flex flex-wrap gap-2 border-t border-slate-800 pt-3">
-      {canEnd && !currentStop && <button className="pr-button pr-primary" disabled={disabled} onClick={() => { if (window.confirm("Clôturer ce barathon ?")) void mutate("finish"); }}>Clôturer le barathon</button>}
-      {canEnd && <button className="pr-button text-rose-300" disabled={disabled} onClick={() => { if (window.confirm("Arrêter ce barathon ?")) void mutate("stop"); }}>Arrêter le barathon</button>}
-    </div>
-    {notice && <p role="status">{notice}</p>}
-  </section>;
+
+  return (
+    <section className="pr-card grid gap-3" aria-label="Pilotage du barathon">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <h2 className="text-sm font-bold text-white">Pilotage du barathon</h2>
+        <Badge variant={connected ? "success" : "invite"}>
+          {connected ? "Synchronisé" : "Reconnexion…"}
+        </Badge>
+      </div>
+      {!connected && (
+        <p className="text-xs text-slate-400">Commandes suspendues pendant la synchronisation.</p>
+      )}
+      <div className="flex flex-wrap gap-2">
+        {pilot && currentStop && (
+          <Button
+            type="button"
+            size="sm"
+            variant="primary"
+            disabled={disabled}
+            onClick={() => void mutate(`next-step?expected_stop_id=${currentStop.id}`)}
+          >
+            <CheckCircle2 size={14} aria-hidden /> Valider l’étape
+          </Button>
+        )}
+        <Button asChild size="sm">
+          <Link href={`/participants?barathon=${id}`}>
+            <Users size={14} aria-hidden /> Participants
+          </Link>
+        </Button>
+        {detail.invitation_mode !== "closed" && detail.join_code && (
+          <Button type="button" size="sm" variant="invite" disabled={disabled} onClick={() => void share()}>
+            <KeyRound size={14} aria-hidden /> Inviter
+          </Button>
+        )}
+        {routeManager && currentStop && (
+          <Button type="button" size="sm" variant="outline" disabled={disabled} onClick={() => setTarget(currentStop.id)}>
+            <RefreshCw size={13} aria-hidden /> Remplacer
+          </Button>
+        )}
+        {routeManager && (
+          <Button type="button" size="sm" variant="outline" disabled={disabled} onClick={() => setTarget("add")}>
+            <Plus size={14} aria-hidden /> Étape
+          </Button>
+        )}
+      </div>
+
+      {target !== null && routeManager && (
+        <div className="grid gap-2 border-t border-slate-800 pt-3">
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-xs font-semibold text-slate-300">
+              {target === "add" ? "Ajouter une étape" : "Remplacer l’étape en cours"}
+            </span>
+            <Button type="button" size="sm" variant="ghost" disabled={busy} onClick={() => setTarget(null)}>
+              Annuler
+            </Button>
+          </div>
+          <VenueSearch
+            onSelect={selectVenue}
+            disabled={disabled}
+            onSessionLost={onSessionLost}
+            action={target === "add" ? "Ajouter" : "Choisir"}
+          />
+        </div>
+      )}
+
+      {canEnd && (
+        <div className="flex flex-wrap gap-2 border-t border-slate-800/80 pt-3">
+          {!currentStop && (
+            <Button type="button" size="sm" variant="primary" disabled={disabled} onClick={() => setConfirmEnd("finish")}>
+              <Flag size={14} aria-hidden /> Clôturer
+            </Button>
+          )}
+          <Button type="button" size="sm" variant="destructive" disabled={disabled} onClick={() => setConfirmEnd("stop")}>
+            <Square size={12} aria-hidden /> Arrêter
+          </Button>
+        </div>
+      )}
+
+      {notice && <p role="status" className="text-xs text-amber-200">{notice}</p>}
+
+      <Dialog open={confirmEnd !== null} onOpenChange={open => { if (!open) setConfirmEnd(null); }}>
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>
+              {confirmEnd === "finish" ? "Clôturer ce barathon ?" : "Arrêter ce barathon ?"}
+            </DialogTitle>
+            <DialogDescription>
+              {confirmEnd === "finish"
+                ? "Le barathon sera marqué comme terminé pour tous les participants."
+                : "Cette action interrompt définitivement la session en cours pour tout le groupe."}
+            </DialogDescription>
+          </DialogHeader>
+          <DialogFooter>
+            <Button type="button" variant="ghost" onClick={() => setConfirmEnd(null)}>
+              Annuler
+            </Button>
+            <Button
+              type="button"
+              variant={confirmEnd === "finish" ? "primary" : "destructive"}
+              disabled={disabled}
+              onClick={() => {
+                const action = confirmEnd;
+                setConfirmEnd(null);
+                if (action) void mutate(action);
+              }}
+            >
+              Confirmer
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+    </section>
+  );
 }
