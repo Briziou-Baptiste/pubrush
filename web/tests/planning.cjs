@@ -78,9 +78,30 @@ async function planning({ WEB, context, account, request, webLogin }) {
     assert.equal(await page.getByText('Ancien ancrage C3', { exact: true }).count(), 0);
     assert.equal(await page.getByRole('button', { name: 'Rechercher', exact: true }).isEnabled(), true);
 
+    let autocompleteCalls = 0;
+    const autoHandler = async route => {
+      const params = new URL(route.request().url()).searchParams;
+      if (params.get('autocomplete') !== 'true') return route.fallback();
+      autocompleteCalls++;
+      assert.equal(params.get('coord_source'), 'gps');
+      assert.equal(params.get('lat'), '47.394');
+      await route.fulfill({ json: [...venues, { ...venues[0], name: 'Troisième', latitude: 47.42 }, { ...venues[1], name: 'Quatrième', latitude: 47.43 }] });
+    };
+    await page.route('**/api/bars/search?*', autoHandler);
+    await barQuery.fill('To');
+    await page.waitForTimeout(500);
+    assert.equal(autocompleteCalls, 0);
+    await barQuery.fill('Tour');
+    await page.getByRole('listbox', { name: 'Suggestions d’établissements' }).waitFor();
+    assert.equal(await page.getByRole('option').filter({ hasText: /Le Premier|Le Second|Troisième|Quatrième/ }).count(), 3);
+    assert.equal(autocompleteCalls, 1);
+    await barQuery.press('ArrowDown');
+    await barQuery.press('Enter');
+    await page.getByRole('button', { name: 'Retirer Le Premier' }).waitFor();
+    await page.unroute('**/api/bars/search?*', autoHandler);
     await page.getByLabel('Nom du bar').fill('Tours');
     await page.getByRole('button', { name: 'Rechercher' }).click();
-    for (const venue of venues) await page.getByRole('button', { name: 'Ajouter ' + venue.name }).click();
+    await page.getByRole('button', { name: 'Ajouter Le Second' }).click();
     await page.getByRole('button', { name: 'Monter Le Second' }).click();
     await page.setViewportSize({ width: 390, height: 844 });
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false);

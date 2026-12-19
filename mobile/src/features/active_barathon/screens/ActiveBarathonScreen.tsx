@@ -950,6 +950,8 @@ export default function ActiveBarathonScreen() {
         joinCode={barathon.join_code || ''}
         barathonName={barathon.name}
         participantsCount={barathon.participants?.length ?? (roles.length || 1)}
+        organizer={barathon.participants?.find(p => p.user.id === barathon.created_by_user_id)?.user.username}
+        date={barathon.start_datetime}
       />
 
       <PhotoMysteryModal

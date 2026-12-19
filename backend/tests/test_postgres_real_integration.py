@@ -187,6 +187,7 @@ def test_rgpd_schema_invariant_no_user_gps_columns(pg_engine):
             "barathon_stops",
             "partner_event_spots",
             "saved_barathon_stops",
+            "places_public_venues",  # WEB-ROUTING-001: verified public OSM venues only.
         })
 
         # S'assurer formellement que users et barathon_participants ne possèdent pas de coordonnées

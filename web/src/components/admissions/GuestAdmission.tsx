@@ -1,6 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
+import { formatFrDateTime } from "@/lib/dateTime";
 import { PublicForm } from "@/components/Brand";
 import Link from "next/link";
 import { listenForAdmissions } from "@/lib/barathon/admissionSocket";
@@ -51,8 +52,9 @@ export default function GuestAdmission({
   code: string;
   onConfirmed: (value: ConfirmedGuest) => void;
   allowMemberReplace?: boolean;
-  onMemberSession?: () => void;
+  onMemberSession?: (id: number) => void;
 }) {
+  const [previewInfo, setPreviewInfo] = useState<{ name?: string; start_datetime?: string; creator_username?: string }>();
   const [mode, setMode] = useState<Mode | null>(null);
   const [state, setState] = useState<State | null>(null);
   const [username, setUsername] = useState("");
@@ -67,7 +69,7 @@ export default function GuestAdmission({
     if (allowMemberReplace || !onMemberSession) return false;
     const session = await readWebSession(controller);
     if (session && !session.user.is_guest) {
-      onMemberSession();
+      onMemberSession(session.user.id);
       return true;
     }
     return false;
@@ -108,7 +110,7 @@ export default function GuestAdmission({
         }
         if (result.data?.attempt === false) {
           if (action === "prepare") throw new Error("Autorise les cookies de session pour rejoindre le barathon.");
-          const lookup = await fetchJsonWithTimeout<{ mode?: Mode }>(`${WEB_API}/barathons/invitations/lookup`, {
+          const lookup = await fetchJsonWithTimeout<{ mode?: Mode; name?: string; start_datetime?: string; creator_username?: string }>(`${WEB_API}/barathons/invitations/lookup`, {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({ join_code: code }),
@@ -119,6 +121,7 @@ export default function GuestAdmission({
             throw new Error(lookup.status === 404 ? "Cette invitation n’est plus disponible." : "Impossible de vérifier l’invitation.");
           }
           setMode(lookup.data?.mode ?? null);
+          setPreviewInfo(lookup.data ?? undefined);
         } else if (result.ok && result.data?.status) {
           const current = result.data;
           requestId.current = current.id;
@@ -203,6 +206,7 @@ export default function GuestAdmission({
         {state?.status === "cancelled" && <p role="status">Cette demande est annulée, expirée ou son accès a été retiré.</p>}
         {state?.status === "approved" && <p role="status">Accès accepté. Ouverture du barathon…</p>}
         {error && <p role="alert" className="mt-4 text-rose-300">{error}</p>}
+        {previewInfo?.name && !state && <p className="text-sm text-slate-300 mb-3">{previewInfo.name}{previewInfo.creator_username ? ` · Invitation de ${previewInfo.creator_username}` : ""}{previewInfo.start_datetime ? ` · ${formatFrDateTime(previewInfo.start_datetime)}` : ""}</p>}
         {mode && !state && (
           <form className="mt-4 grid gap-3" onSubmit={(event) => {
             event.preventDefault();

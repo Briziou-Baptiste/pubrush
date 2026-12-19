@@ -651,6 +651,9 @@ export default function PlanningMap({
       .setPopup(popup)
       .addTo(map);
     selfMarkersRef.current.push(marker);
+    // A successful explicit geolocation recentres once; a pan never changes localPosition.
+    hasAutoFitStopsRef.current = true;
+    map.jumpTo({ center: [localPosition.longitude, localPosition.latitude], zoom: 16 });
   }, [mapReady, localPosition]);
 
   function handleFitStops() {

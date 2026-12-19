@@ -2,6 +2,7 @@
 
 import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import Link from "next/link";
+import { invitationMessage, shareInvitation } from "@/lib/barathon/invitationMessage";
 import { useParams, useRouter } from "next/navigation";
 import {
   ArrowLeft,
@@ -40,6 +41,7 @@ import {
   pruneExpiredWalkingSegments,
   ROUTE_REFRESH_MS,
   type RoutePoint,
+  type LatLng,
   type RouteSegment,
 } from "@/lib/barathon/routing";
 import type { BarathonDetail } from "@/lib/barathon/types";
@@ -66,7 +68,13 @@ function Planned({ id, user, onSessionLost }: MemberProps & { id: string }) {
   const [busy, setBusy] = useState(false);
   const [startConfig, setStartConfig] = useState<StartConfig>();
   const [assignments, setAssignments] = useState<Record<number, number>>({});
-  const [targetStop, setTargetStop] = useState<number | "add" | null>(null);
+  const [targetStop, setSearchTarget] = useState<number | "add" | null>(null);
+  const [localPosition, setLocalPosition] = useState<LatLng | null>(null);
+  const [viewportCenter, setViewportCenter] = useState<LatLng | null>(null);
+  function setTargetStop(target: number | "add" | null) {
+    setLocalPosition(null);
+    setSearchTarget(target);
+  }
   const [confirmStart, setConfirmStart] = useState<"simple" | "roles" | null>(null);
   const [highlightedKey, setHighlightedKey] = useState<string | null>(null);
   const [walkingSegments, setWalkingSegments] = useState<Record<string, RouteSegment>>({});
@@ -286,13 +294,13 @@ function Planned({ id, user, onSessionLost }: MemberProps & { id: string }) {
 
   async function share() {
     if (!detail?.join_code) return;
-    const url = new URL(`/join/${encodeURIComponent(detail.join_code)}`, window.location.origin).href;
     try {
-      if (navigator.share) await navigator.share({ title: detail.name, url });
-      else {
-        await navigator.clipboard.writeText(url);
-        setNotice("Lien d’invitation copié.");
-      }
+      const current = await request<BarathonDetail>(`/barathons/${id}`, new AbortController());
+      if (current.status !== "planned" || current.invitation_mode === "closed" || !current.join_code || current.created_by_user_id !== user.id) throw new Error();
+      const url = new URL(`/join/${encodeURIComponent(current.join_code)}`, window.location.origin).href;
+      const organizer = current.participants?.find(p => p.user.id === current.created_by_user_id)?.user.username;
+      const text = invitationMessage({ title: current.name, organizer, date: current.start_datetime, url });
+      if (await shareInvitation(current.name, text) === "copied") setNotice("Message d’invitation copié.");
     } catch {
       setNotice("Utilise le lien d’invitation ci-dessous pour le partager.");
     }
@@ -523,7 +531,7 @@ function Planned({ id, user, onSessionLost }: MemberProps & { id: string }) {
                     </p>
                   )}
                   <Button asChild size="sm" variant="outline" className="w-full justify-center">
-                    <Link href={`/participants?barathon=${id}`}>
+                    <Link href={`/participants?barathon=${id}&from=planned`}>
                       <Users size={14} aria-hidden /> Participants et admissions
                     </Link>
                   </Button>
@@ -562,6 +570,8 @@ function Planned({ id, user, onSessionLost }: MemberProps & { id: string }) {
               <PlanningMap
                 stops={orderedStops}
                 segments={segments}
+                localPosition={targetStop !== null ? localPosition : null}
+                onViewportChange={setViewportCenter}
                 highlightedKey={highlightedKey}
                 onHighlight={setHighlightedKey}
                 heightClassName="h-[340px] sm:h-[400px] lg:h-[580px]"
@@ -588,6 +598,9 @@ function Planned({ id, user, onSessionLost }: MemberProps & { id: string }) {
                 </Button>
               </div>
               <VenueSearch
+                key={String(targetStop)}
+                viewportCenter={viewportCenter}
+                onLocalPositionChange={setLocalPosition}
                 onSessionLost={onSessionLost}
                 disabled={busy}
                 disableDuplicates={targetStop === "add"}

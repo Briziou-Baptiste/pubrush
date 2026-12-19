@@ -79,14 +79,18 @@ for (const status of ['planned','started','completed','stopped','failed','delete
   } else { assert.equal(qr,null); assert.equal(h.alerts.at(-1)[0],'Invitation indisponible'); }
 });
 test('shared QR encodes and shares the actual URL; image failure ends loading; missing code cannot invite', async () => {
-  const h = harness(), shared=[]; h.RN.Share = { share: async value => shared.push(value) };
-  const { InviteFriendsContent, default: Modal } = load('features/active_barathon/components/InviteFriendsModal.tsx', { ...base(h), 'expo-image': { Image:'Image' } });
+  const h = harness(), shared=[], copied=[]; h.RN.Share = { share: async value => shared.push(value) };
+  const { InviteFriendsContent, default: Modal } = load('features/active_barathon/components/InviteFriendsModal.tsx', { ...base(h), 'expo-image': { Image:'Image' }, 'expo-clipboard': { setStringAsync: async message => { copied.push(message); return true; } } });
   const props={ joinCode:'RUSH-TEST',barathonName:item.name,onClose() {} };
   let tree = h.render(() => InviteFriendsContent(props));
   const img = find(tree,n => n.type === 'Image');
   const url = new URL(img.props.source.uri);
   assert.equal(url.searchParams.get('data'),'https://pubrush.com/join/RUSH-TEST');
-  await button(tree,'Partager le lien').props.onPress(); assert.equal(shared[0].url,url.searchParams.get('data'));
+  await button(tree,'Partager le lien').props.onPress(); assert.ok(shared[0].message.endsWith(url.searchParams.get('data')));
+  assert.match(shared[0].message,/Des bars, des amis/);
+  h.RN.Share.share = async () => { throw new Error('share unavailable'); };
+  await button(tree,'Partager le lien').props.onPress();
+  assert.equal(copied[0], shared[0].message);
   img.props.onError(); tree=h.render(() => InviteFriendsContent(props));
   assert.match(textOf(tree),/QR indisponible/); assert.equal(find(tree,n => n.type === 'Spinner'),null);
   tree=h.render(() => InviteFriendsContent({ ...props,joinCode:'' }));

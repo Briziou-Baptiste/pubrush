@@ -243,3 +243,36 @@ def test_watcher_cancels_before_failed_barathon_can_admit(client, db_session, ma
     assert manual.status == "failed"
     assert client.get(f"{SUBMIT}/{request_id}", headers=key).json()["status"] == "cancelled"
     assert client.post(decision_path(manual, request_id), headers=user_auth_headers, json={"decision": "approve"}).status_code == 409
+
+
+def test_recipe_lookup_discloses_only_open_invitation_preview(client, db_session, manual):
+    path = "/barathons/invitations/lookup"
+    payload = {"join_code": manual.join_code}
+    assert client.post(path, json=payload).json() == {"mode": "manual_approval"}
+    manual.invitation_mode = "open_code"
+    db_session.commit()
+    response = client.post(path, json=payload)
+    assert response.status_code == 200
+    assert response.headers["cache-control"] == "no-store"
+    assert set(response.json()) == {"mode", "name", "start_datetime", "creator_username"}
+    assert response.json()["name"] == manual.name
+    manual.invitation_mode = "closed"
+    db_session.commit()
+    assert client.post(path, json=payload).status_code == 404
+
+
+def test_recipe_participant_removal_refreshes_remaining_non_manager(
+    client, db_session, manual, test_user_2, user_auth_headers, user_2_auth_headers,
+):
+    db_session.add(BarathonParticipant(barathon_id=manual.id, user_id=test_user_2.id, role="participant"))
+    db_session.commit()
+    guest = submit_guest(client, manual, key_headers()).json()
+    assert client.post(decision_path(manual, guest["id"]), headers=user_auth_headers,
+                       json={"decision": "approve"}).status_code == 200
+    view = client.get(f"/barathons/{manual.id}", headers=user_auth_headers).json()
+    guest_id = next(item["user"]["id"] for item in view["participants"] if item["user"]["is_guest"])
+    with client.websocket_connect("/ws/me?token=" + user_2_auth_headers["Authorization"].split()[-1]) as remaining:
+        assert client.delete(f"/barathons/{manual.id}/participants/{guest_id}", headers=user_auth_headers).status_code == 200
+        assert remaining.receive_json() == {"type": "BARATHON_LIST_REFRESH", "barathon_id": manual.id}
+        current = client.get(f"/barathons/{manual.id}", headers=user_2_auth_headers).json()
+        assert all(item["user"]["id"] != guest_id for item in current["participants"])

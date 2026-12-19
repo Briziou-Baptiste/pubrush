@@ -258,6 +258,8 @@ export default function ManageParticipantsModal({
           joinCode={fullBarathon?.join_code || ''}
           barathonName={fullBarathon?.name || ''}
           participantsCount={fullBarathon?.participants?.length}
+          organizer={fullBarathon?.participants?.find((p: any) => p.user.id === fullBarathon?.created_by_user_id)?.user.username}
+          date={fullBarathon?.start_datetime}
         />
       ) : <SafeAreaView style={styles.overlay}>
         <View style={styles.card}>

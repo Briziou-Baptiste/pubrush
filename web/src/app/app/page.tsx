@@ -76,7 +76,7 @@ function useList<K extends keyof Lists>(kind: K, { user, onSessionLost }: Member
 }
 
 function participants(id: number) {
-  return `/participants?barathon=${id}`;
+  return `/participants?barathon=${id}&from=home`;
 }
 
 function statusBadge(status: Summary["status"]) {
@@ -285,7 +285,7 @@ function DashboardContent(props: MemberProps) {
           </Button>
           <Button asChild variant="invite" size="sm">
             <Link href="/join">
-              <KeyRound size={15} aria-hidden /> Rejoindre en invité
+              <KeyRound size={15} aria-hidden /> Rejoindre un barathon
             </Link>
           </Button>
         </div>

@@ -68,11 +68,15 @@ export default function MemberSpace({ children }: { children: (props: MemberProp
     };
   }, [onSessionLost, retry]);
 
+  const originMatch = pathname.match(/^\/app\/(active|planned)\/([1-9]\d*)$/);
+  const participantsHref = originMatch ? `/participants?barathon=${originMatch[2]}&from=${originMatch[1]}`
+    : pathname === "/profile" ? "/participants?from=profile"
+    : pathname === "/app/create" ? "/participants?from=create" : "/participants";
   const initial = user?.username?.trim().charAt(0).toUpperCase() || "P";
 
   return (
     <div className="pr-shell">
-      <Header brandHref="/app">
+      <Header>
         {user && (
           <div className="flex items-center gap-2">
             {/* Compact desktop primary navigation; secondary & admin links live in the menu */}
@@ -82,7 +86,7 @@ export default function MemberSpace({ children }: { children: (props: MemberProp
                 return (
                   <Link
                     key={href}
-                    href={href}
+                    href={href === "/participants" ? participantsHref : href}
                     prefetch={false}
                     aria-current={active ? "page" : undefined}
                     className="inline-flex min-h-9 items-center gap-1.5 rounded-lg px-2.5 text-sm font-medium text-slate-300 transition-colors hover:bg-slate-800/70 hover:text-white aria-[current=page]:bg-rose-500/15 aria-[current=page]:text-rose-300"
@@ -99,7 +103,7 @@ export default function MemberSpace({ children }: { children: (props: MemberProp
                 <button
                   type="button"
                   aria-label="Menu utilisateur"
-                  className="inline-flex h-10 cursor-pointer items-center gap-2 rounded-full border border-slate-700/80 bg-slate-900/90 py-1 pl-1 pr-2.5 text-sm font-medium text-slate-100 transition-colors hover:border-slate-600 hover:bg-slate-800 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-400"
+                  className="inline-flex min-h-11 md:min-h-10 cursor-pointer items-center gap-2 rounded-full border border-slate-700/80 bg-slate-900/90 py-1 pl-1 pr-2.5 text-sm font-medium text-slate-100 transition-colors hover:border-slate-600 hover:bg-slate-800 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-400"
                 >
                   <span className="inline-flex size-7 items-center justify-center rounded-full bg-linear-to-br from-rose-600 to-violet-700 text-xs font-bold text-white">
                     {initial}
@@ -108,7 +112,7 @@ export default function MemberSpace({ children }: { children: (props: MemberProp
                   <Menu size={16} className="text-slate-300" aria-hidden />
                 </button>
               </DropdownMenuTrigger>
-              <DropdownMenuContent align="end" className="w-56">
+              <DropdownMenuContent align="end" className="w-56 [&_[role=menuitem]]:min-h-11 md:[&_[role=menuitem]]:min-h-9">
                 <DropdownMenuLabel className="flex flex-col gap-0.5">
                   <span className="truncate text-sm font-bold text-white">{user.username}</span>
                   <span className="truncate text-[11px] font-normal text-slate-400">{user.email}</span>
@@ -121,7 +125,7 @@ export default function MemberSpace({ children }: { children: (props: MemberProp
                     </Link>
                   </DropdownMenuItem>
                   <DropdownMenuItem asChild>
-                    <Link href="/participants" prefetch={false}>
+                    <Link href={participantsHref} prefetch={false}>
                       <Users size={15} className="text-slate-400" aria-hidden /> Participants
                     </Link>
                   </DropdownMenuItem>

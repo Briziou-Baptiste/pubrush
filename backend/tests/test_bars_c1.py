@@ -277,3 +277,26 @@ def test_overpass_mirror_budgets_are_independent(db_session):
         assert "overpass-api.de" in http.call_args.args[0]
     counts = dict(db_session.execute(select(PlacesProviderDailyBudget.provider, PlacesProviderDailyBudget.reservations)).all())
     assert counts == {primary[0]: primary[1], secondary[0]: 1}
+
+
+def test_recipe_autocomplete_is_bounded_and_never_uses_google_or_gps_cache(db_session, monkeypatch):
+    monkeypatch.setenv("PLACE_SEARCH_PROVIDER", "google")
+    sample = _sample_bar()[0]
+    options = dict(lat=48.849, lon=2.377, filter_key=None, coord_source="gps",
+                   autocomplete=True, db=db_session, current_user=MagicMock())
+    with patch.object(bars, "search_photon", return_value=[sample] * 5) as photon, \
+         patch.object(bars, "search_google_places") as google:
+        assert bars.search_bars(q="ab", **options) == []
+        photon.assert_not_called()
+        assert len(bars.search_bars(q="abc", **options)) == 3
+        photon.assert_called_once_with("abc", 48.849, 2.377, "venue")
+        assert len(bars.SEARCH_CACHE) == 0
+        google.assert_not_called()
+        assert bars.PROVIDER_BUDGETS["photon_autocomplete"].daily_budget == 400
+        assert bars.PROVIDER_BUDGETS["photon"].daily_budget == 2000
+        for query in ("abcd", "abcde"):
+            bars.search_bars(q=query, **options)
+        with pytest.raises(HTTPException) as limited:
+            bars.search_bars(q="abcdef", **options)
+        assert limited.value.status_code == 429
+        assert photon.call_count == 3
