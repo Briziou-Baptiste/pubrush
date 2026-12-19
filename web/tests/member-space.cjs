@@ -52,7 +52,9 @@ async function memberSpace({ WEB, context, account, barathon, request, staff }) 
     for (const item of [past, upcoming, active]) await heading(item.name).waitFor();
     assert.equal(await link('Administration').count(), 0);
     await responsive(page, 'tableau');
-    await page.getByRole('link', {name: 'PubRush', exact: true}).click();
+    const brand = page.locator('header').getByRole('link', {name: 'PubRush', exact: true});
+    assert.equal(await brand.getAttribute('href'), '/');
+    await brand.click();
     await page.waitForURL(WEB + '/');
     await link('Mon espace').click();
     await heading('Mes barathons').waitFor();

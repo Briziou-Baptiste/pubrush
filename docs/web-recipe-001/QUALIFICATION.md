@@ -17,8 +17,15 @@ Base exacte : `3de192e0b135243420d7952e877ad53e6511b4ed`. Clone de travail isol�
 - Backend obligatoire : 380 PASS, 12 skipped après redirection du cache Python dans /tmp et mise à jour de la liste des tables de lieux publics autorisées par le test RGPD (nouvelle table déjà introduite par WEB-ROUTING-001, pas de changement de schéma).
 - Tests ciblés backend après ajout des cas recette : 30 PASS.
 - Mobile TypeScript : PASS ; déclaration de l'import CSS existant pour TypeScript 6. Tests Node : 171 PASS.
-- Web TypeScript et build : PASS (avant les dernières retouches de présentation). Suite Node complète locale : 49 PASS, 1 échec d'environnement (deux instances React issues des dépendances réutilisées dans deux worktrees, test historique chrono).
+- Web TypeScript local : PASS au HEAD publié ; build Next : PASS en CI. Suite Node complète locale : 49 PASS, 1 échec d'environnement (deux instances React issues des dépendances réutilisées dans deux worktrees, test historique chrono).
 - Chromium local : démarrage impossible dans la sandbox ; scénarios ajoutés au harnais isolé CI existant. Pas de prétention à une recette visuelle locale réussie. Le workflow archive les captures 320/390/1280 produites si la recette complète réussit.
 - Avant : captures de WEB-MAP-001/WEB-ROUTING-001 conservées dans les dossiers de preuves historiques ; elles ne constituent pas une nouvelle campagne avant/après exhaustive.
 
 La recette indépendante reste subordonnée à une CI verte et à la vérification des captures nouvelles. Aucun fournisseur ORS réel appelé.
+
+## CI initiale 50491386106
+
+- Backend applicatif : 367 PASS, 27 skipped ; PostgreSQL séparé PASS ; mobile PASS ; aucun EAS.
+- Chromium : routage simulé, nouveau scénario admissions membre (reprise, approbation, identité inchangée), planification avec suggestions clavier et pilotage actif PASS ; arrêt pendant la navigation membre (clic expiré).
+- C1 : nom accessible explicite du logo et assertion de sa véritable destination, précision du diagnostic de test ; ajustement exact du test d’invariant CI au chemin des captures synthétiques, sans élargir les actions ni les permissions.
+- Preuve avant : artefact `pubrush-active-captures` du run 50486853218 (HEAD 65ba2a8, arbre strictement identique à 3de192e), captures actif desktop et mobile.

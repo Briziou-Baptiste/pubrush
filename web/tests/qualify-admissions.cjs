@@ -314,6 +314,7 @@ async function main() {
       await hostPage.setViewportSize({ width: 390, height: 844 });
       await hostPage.screenshot({path: join(process.env.PUBRUSH_SHOTS, 'pubrush-admissions-recette-390.png'), fullPage:true});
     }
+    console.log('PASS WEB-RECIPE-001: member admission, pending cookie resume, live queue, approval, open preview and unchanged member identity');
   } finally { await hostBrowser.close(); await memberBrowser.close(); }
   const guestContext = await context();
   try {
@@ -535,7 +536,7 @@ async function main() {
 
 main().catch(failure => {
   // Avoid printing Playwright request details, which may contain a session token or short ticket.
-  const location = failure.stack?.split('\n').find(line => line.includes('qualify-admissions.cjs:'));
+  const location = failure.stack?.split('\n').find(line => /(?:member-space|planning|active|qualify-admissions)\.cjs:\d+/.test(line));
   console.error(phase, failure.name, failure.message.split('\n')[0], location?.trim() ?? '');
   process.exitCode = 1;
 }).finally(stop);

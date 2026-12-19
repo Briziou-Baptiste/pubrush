@@ -882,7 +882,7 @@ class DeploymentScripts(unittest.TestCase):
                         self.assertEqual(step["if"], "github.event_name == 'pull_request'")
                         self.assertEqual(step["with"], {
                             "name": "pubrush-active-captures",
-                            "path": "${{ runner.temp }}/pubrush-active-shots/pubrush-actif-*.png",
+                            "path": "${{ runner.temp }}/pubrush-active-shots/pubrush-*.png",
                             "if-no-files-found": "warn",
                             "retention-days": 7,
                         })
