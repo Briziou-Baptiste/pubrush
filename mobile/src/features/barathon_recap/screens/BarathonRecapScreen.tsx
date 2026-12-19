@@ -37,7 +37,8 @@ import {
 } from '../../create_barathon/types/createBarathon.types';
 import { getCurrentUser, getAccessToken } from '../../../lib/authStorage';
 import { fetchBarathonExpenses } from '../../../lib/api';
-import { fetchWalkingRoutesInParallel, getRouteSegmentKey, RouteSegment } from '../../create_barathon/services/routing.service';
+import { getRouteSegmentKey, RouteSegment } from '../../create_barathon/services/routing.service';
+import { fetchBackendWalkingRoutes } from '../../create_barathon/services/backendRouting.service';
 import { calculateSimplifiedDebts, DebtSettlement } from '../utils/debt.utils';
 
 type ExistingParticipant = {
@@ -387,7 +388,7 @@ export default function BarathonRecapScreen() {
   const [routeSegments, setRouteSegments] = useState<Record<string, RouteSegment>>({});
   useEffect(() => {
     let active = true;
-    void fetchWalkingRoutesInParallel(routePoints).then(segments => {
+    void fetchBackendWalkingRoutes(routePoints).then(segments => {
       if (active) setRouteSegments(segments);
     });
     return () => { active = false; };
@@ -1084,7 +1085,7 @@ export default function BarathonRecapScreen() {
               </TouchableOpacity>
             </View>
           </View>
-          <RoutingAttribution />
+          <RoutingAttribution hasWalkingRoute={Object.values(routeSegments).some(s => s.status === 'walking')} />
           <Text style={{ fontSize: 11, color: '#6B7280', textAlign: 'center', marginTop: 6 }}>
             Pincez l’écran ou utilisez + / − pour zoomer sur la carte.
           </Text>

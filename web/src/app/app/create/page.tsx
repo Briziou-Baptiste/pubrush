@@ -32,14 +32,13 @@ import {
   isSameVenue,
   optimizeStopOrder,
   summarizeRoute,
-  WALKING_ROUTING_ENABLED,
   type LatLng,
   type RoutePoint,
   type RouteSegment,
 } from "@/lib/barathon/routing";
 import type { BarathonDetail } from "@/lib/barathon/types";
 import { localInputToUtcIso, parseLocalDateTimeValue } from "@/lib/dateTime";
-import { WebApiError } from "@/lib/webSession";
+import { sessionHeaders, WebApiError } from "@/lib/webSession";
 
 type Stop = Venue & { key: number };
 type Mode = NonNullable<BarathonDetail["invitation_mode"]>;
@@ -123,7 +122,10 @@ function Planner({ user, onSessionLost }: MemberProps) {
     const seq = ++routeSeqRef.current;
     const controller = new AbortController();
     const timer = window.setTimeout(() => {
-      void fetchWalkingRoutes(routePoints, controller.signal).then((map) => {
+      void fetchWalkingRoutes(routePoints, {
+        signal: controller.signal,
+        getHeaders: () => sessionHeaders(new AbortController(), user.id),
+      }).then((map) => {
         if (controller.signal.aborted || routeSeqRef.current !== seq) return;
         setWalkingSegments(map);
       });
@@ -132,7 +134,7 @@ function Planner({ user, onSessionLost }: MemberProps) {
       window.clearTimeout(timer);
       controller.abort();
     };
-  }, [routePoints]);
+  }, [routePoints, user.id]);
 
   const segments = useMemo<RouteSegment[]>(() => {
     if (routePoints.length < 2) return [];

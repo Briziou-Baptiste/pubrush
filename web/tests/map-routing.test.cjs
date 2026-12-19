@@ -243,3 +243,71 @@ test('createBackendWalkingRouter caches walking segments and falls back cleanly 
   assert.ok(seg.distanceMeters > 0);
   assert.ok(seg.durationMinutes >= 1);
 });
+
+test('createBackendWalkingRouter sends CSRF header, coalesces safely across distinct IDs and aborts', async () => {
+  const a1 = { id: 'first-a', latitude: 43.6045, longitude: 1.444 };
+  const b1 = { id: 'first-b', latitude: 43.6062, longitude: 1.4465 };
+  const a2 = { id: 'second-a', latitude: 43.6045, longitude: 1.444 };
+  const b2 = { id: 'second-b', latitude: 43.6062, longitude: 1.4465 };
+
+  let release;
+  let calls = 0;
+  let seenHeaders = null;
+  let seenBody = null;
+  let boundSignal = 'unset';
+
+  const router = routing.createBackendWalkingRouter({
+    now: () => 1000,
+    fetch: async (_url, init) => {
+      calls += 1;
+      seenHeaders = init.headers;
+      seenBody = JSON.parse(init.body);
+      boundSignal = init.signal;
+      await new Promise((r) => { release = r; });
+      return {
+        ok: true,
+        json: async () => ({
+          provider: 'openrouteservice',
+          reason: 'ok',
+          attribution: '© openrouteservice by HeiGIT | Data from OpenStreetMap',
+          segments: [
+            {
+              status: 'walking',
+              coordinates: [a1, b1],
+              distance_meters: 350,
+              duration_minutes: 5,
+              provider: 'openrouteservice',
+            },
+          ],
+        }),
+      };
+    },
+  });
+
+  const c1 = new AbortController();
+  const c2 = new AbortController();
+
+  const p1 = router.fetchRoutes([a1, b1], {
+    signal: c1.signal,
+    getHeaders: async () => ({ 'X-CSRF-Token': 'csrf-123' }),
+  });
+  const p2 = router.fetchRoutes([a2, b2], {
+    signal: c2.signal,
+    getHeaders: async () => ({ 'X-CSRF-Token': 'csrf-123' }),
+  });
+
+  // Allow async getHeaders() to resolve and start the single in-flight fetch.
+  await Promise.resolve();
+  await Promise.resolve();
+  c1.abort();
+  release();
+
+  const [res1, res2] = await Promise.all([p1, p2]);
+  assert.equal(calls, 1);
+  assert.equal(seenHeaders['X-CSRF-Token'], 'csrf-123');
+  assert.equal(boundSignal, undefined);
+  assert.equal(seenBody.waypoints.length, 2);
+  assert.deepEqual(res1, {});
+  assert.equal(res2[routing.getRouteSegmentKey(a2, b2)].status, 'walking');
+  assert.equal(res2[routing.getRouteSegmentKey(a2, b2)].distanceMeters, 350);
+});

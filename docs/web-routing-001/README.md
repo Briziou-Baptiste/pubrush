@@ -1,20 +1,34 @@
-# WEB-ROUTING-001 — Routage piéton mutualisé & finitions cartographiques
+# WEB-ROUTING-001 (C1) — Routage piéton mutualisé, provenance publique & finitions cartographiques
 
-## 1. Admissibilité openrouteservice (ORS / HeiGIT)
+## 1. Évaluation officielle openrouteservice (ORS / HeiGIT)
 
-| Critère | Constat vérifié |
+| Critère | Constat vérifié (sources officielles HeiGIT / ORS) |
 |---|---|
-| **Gratuité / Facturation** | Plan **Standard** public à **0 €**, sans carte bancaire ni facturation automatique. Dépassement bloqué par HTTP 429/403. |
-| **Usage commercial** | Autorisé sur le plan Standard public sous réserve du respect des quotas, CGU et attribution. |
-| **Quotas Directions V2 (`foot-walking`)** | **2 000 requêtes / jour** et **40 requêtes / minute** (plafond dur fournisseur). |
-| **Budget interne PubRush (`ProviderBudget`)** | Conservateur : `max_concurrent=2`, `30 req / 60 s`, **`1 800 req / jour` UTC** (compteurs PostgreSQL durables via `places_provider_daily_budgets`), timeout `6 s`, `max_attempts=1`. |
-| **Confidentialité** | Seules les coordonnées **publiques des bars** sont transmises (jamais de GPS utilisateur, nom, email ou ID utilisateur). Clé API exclusivement côté serveur. |
-| **Attribution** | Affichée dans `PlanningMap.tsx` dès qu'un segment réel est actif : `© openrouteservice by HeiGIT \| Data from OpenStreetMap` (CC-BY-SA 4.0 / ODbL). |
-| **Point d'attention utilisateur** | Nécessite la création manuelle d'un compte gratuit sur `account.heigit.org` pour obtenir `OPENROUTESERVICE_API_KEY`. **Aucune souscription ni clé n'a été créée automatiquement.** |
+| **URL officielle actuelle** | `https://api.heigit.org/openrouteservice/v2/directions/foot-walking/geojson` |
+| **Limites publiques Directions V2** | Maximum **50 waypoints** (aligné sur la limite de 50 étapes PubRush), **6 000 km** max par itinéraire piéton. |
+| **Quotas plan Standard** | **2 000 req / jour** et **40 req / minute** (plafond dur HTTP 429/403). |
+| **Facturation / usage commercial** | Le plan public gratuit n'entraîne pas de facturation automatique. Toutefois, les mentions légales HeiGIT encadrent l'usage commercial / support sans accord préalable (`enquiry@openrouteservice.org`). **Par prudence, `OPENROUTESERVICE_ENABLED` reste `"false"` par défaut dans Kubernetes** jusqu'à confirmation explicite des conditions commerciales et fourniture sécurisée de la clé. |
+| **Licence & attribution** | Données dérivées OpenStreetMap / CC-BY-SA 4.0 & ODbL. Attribution web et mobile : `© openrouteservice by HeiGIT \| Data from OpenStreetMap` (affichée uniquement lorsque des segments piétons réels sont présentés). |
+| **Confidentialité (P0)** | `POST /bars/route` exige la **provenance publique vérifiée côté serveur** (`PUBLIC_VENUE_REGISTRY` alimenté uniquement par `/bars/search` et `/bars/nearby`, ou résolution serveur `barathon_id`/`stop_ids` filtrée sur `stop_type in {"bar", "food"}` et vérifiée dans le registre). Les coordonnées privées, GPS, `meeting_point`, arbitraires ou déclarées par le client ne sont **jamais** transmises à ORS ni lues/écrites dans `ROUTE_SEGMENT_CACHE`. |
+| **Budget interne PubRush** | `ProviderBudget("openrouteservice")` : `max_concurrent=2`, `30 req / 60 s`, `1 800 req / jour` UTC (compteurs PostgreSQL durables `places_provider_daily_budgets`, jamais décrémentés lors des replis), timeout `6 s`, `max_attempts=1`. |
+| **Tolérance de snapping** | **150 m** max entre un établissement demandé et les extrémités du tracé retourné (les centroïdes OSM d'établissements ou grandes places peuvent se situer à ~100–150 m du chemin piéton routable). Toute géométrie incohérente, inversée ou métrique aberrante est rejetée et jamais mise en cache. |
 
 ---
 
-## 2. Delta Traefik préparé (non appliqué en production)
+## 2. Configuration Kubernetes (préparée, non appliquée)
+
+- [`pubrush-k8s/pubrush-config.yaml`](../../pubrush-k8s/pubrush-config.yaml) : `OPENROUTESERVICE_ENABLED: "false"` (désactivé par défaut).
+- [`pubrush-k8s/pubrush-secrets.template.yaml`](../../pubrush-k8s/pubrush-secrets.template.yaml) : placeholder `OPENROUTESERVICE_API_KEY: "CHANGE_ME_OPTIONAL_ORS_API_KEY"` (aucun secret versionné).
+- [`pubrush-k8s/backend-deployment.yaml`](../../pubrush-k8s/backend-deployment.yaml) : injection via `configMapKeyRef` et `secretKeyRef` (`optional: true`) sur l'ancre `&backend-env`.
+- **Renouvellement de processus obligatoire** : les variables d'environnement Kubernetes (`ConfigMap` / `Secret`) ne sont lues qu'au démarrage du conteneur. Toute modification de `OPENROUTESERVICE_ENABLED` ou `OPENROUTESERVICE_API_KEY` nécessite un redémarrage contrôlé du pod :
+  ```bash
+  kubectl rollout restart deployment/pubrush-backend -n default
+  ```
+- **Cache lorsque ORS est désactivé** : dès que `OPENROUTESERVICE_ENABLED=false` (ou clé absente), `compute_pedestrian_route` n'interroge **plus** `ROUTE_SEGMENT_CACHE` et retourne immédiatement un repli Haversine explicite (`reason="disabled"` ou `"not_configured"`).
+
+---
+
+## 3. Delta Traefik préparé (non appliqué en production)
 
 Dans `docs/sec-web-auth-001/traefik-web-recette.yaml` (règle `pubrush-web-secure`) :
 
@@ -27,21 +41,8 @@ Conserve `observability.accessLogs: false`, `tracing: false`, rate-limiting et m
 
 ---
 
-## 3. Procédure de déploiement & garanties de repli
+## 4. Distinction qualification simulée vs réelle
 
-### Prérequis
-1. **Migration Alembic `c3f19e8a7b62`** appliquée sur PostgreSQL (crée `places_provider_daily_budgets` utilisé par `ProviderBudget` pour `"openrouteservice"`).
-2. **Delta Traefik** appliqué pour exposer `POST /api/bars/route` vers le backend FastAPI.
-3. **Secret K8s (optionnel pour activer le routage réel)** :
-   - `OPENROUTESERVICE_API_KEY` : clé gratuite issue de `account.heigit.org` (jamais exposée côté client).
-   - `OPENROUTESERVICE_ENABLED` : `"true"` par défaut dès qu'une clé est présente ; `"false"` coupe immédiatement les appels externes.
-
-### Garanties de repli
-- Si `OPENROUTESERVICE_API_KEY` est absent, `OPENROUTESERVICE_ENABLED=false`, le quota journalier/minute est épuisé, ou le fournisseur renvoie une erreur :
-  - `POST /bars/route` retourne HTTP `200` avec `provider="haversine"`, `status="straight_line"`, distances et durées estimées (4,8 km/h).
-  - Si certains segments sont déjà en cache et un nouveau segment échoue/épuise le quota : mode **`mixed`** (conserve les segments réels en cache + repli Haversine uniquement sur le segment manquant).
-  - Si ORS renvoie HTTP `404` (aucun itinéraire piéton) : `status="unavailable"` distinct du repli Haversine.
-  - Les segments réels sont mis en cache par paire de coordonnées publiques (`ROUTE_SEGMENT_CACHE`, TTL 30 min, purgé activement par `places_cache_purge_watcher`). Les fallbacks Haversine ne sont pas mis en cache afin de permettre une reprise automatique ultérieure.
-
-### Rollback
-- Désactivation immédiate sans redéploiement de code : définir `OPENROUTESERVICE_ENABLED=false` (ou retirer `OPENROUTESERVICE_API_KEY`). L'application bascule instantanément sur Haversine sans erreur.
+- **Qualification actuelle (C1)** : toutes les réponses ORS sont **simulées** (tests unitaires/CI Python + Node, aucun appel réseau réel vers HeiGIT, aucun compte fournisseur créé).
+- **Qualification réelle authentifiée** : **reportée** après validation formelle des conditions commerciales HeiGIT et injection sécurisée de `OPENROUTESERVICE_API_KEY` en environnement privé.
+- **Prérequis production** : migration Alembic `c3f19e8a7b62` appliquée + delta Traefik + `OPENROUTESERVICE_ENABLED="true"` uniquement après validation.

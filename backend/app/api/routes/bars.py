@@ -19,7 +19,7 @@ from sqlalchemy.orm import Session
 from app import db as database
 from app.db import get_db
 from app.api.deps.auth import get_current_user
-from app.models import User, MapFilter
+from app.models import User, MapFilter, Barathon, BarathonStop, BarathonParticipant
 import time
 from app.schemas import BarSearchResult
 
@@ -139,6 +139,9 @@ NEARBY_CACHE = ExpiringCache(max_size=300, ttl_seconds=300)
 SEARCH_CACHE = ExpiringCache(max_size=300, ttl_seconds=300)
 CITY_CACHE = ExpiringCache(max_size=200, ttl_seconds=600)
 ROUTE_SEGMENT_CACHE = ExpiringCache(max_size=500, ttl_seconds=1800)
+# Server-side registry of public establishment coordinates returned by external venue providers.
+# Never populated from client input, GPS, or unverified assertions.
+PUBLIC_VENUE_REGISTRY = ExpiringCache(max_size=2000, ttl_seconds=7200)
 
 
 def purge_all_places_caches(now: Optional[float] = None) -> int:
@@ -148,6 +151,7 @@ def purge_all_places_caches(now: Optional[float] = None) -> int:
         + SEARCH_CACHE.purge_expired(now)
         + CITY_CACHE.purge_expired(now)
         + ROUTE_SEGMENT_CACHE.purge_expired(now)
+        + PUBLIC_VENUE_REGISTRY.purge_expired(now)
     )
 
 
@@ -479,6 +483,7 @@ def search_bars(
         if local_results:
             results = local_results
 
+    _register_public_venues(results)
     if cacheable:
         SEARCH_CACHE.set(cache_key, results)
     return results
@@ -818,6 +823,7 @@ def get_nearby_bars(
     routing_complete = (not _walking_routing_enabled()) or all(c.estimated_minutes is not None for c in res)
     if cacheable and len(res) > 0 and not res.limited and routing_complete:
         NEARBY_CACHE.set(cache_key, res)
+    _register_public_venues(res)
 
     return _nearby_response(res, response)
 
@@ -1069,9 +1075,16 @@ def search_google_nearby(lat: float, lon: float, radius: int, key: str, google_t
 # Mutualized Pedestrian Routing (openrouteservice + Haversine fallback)
 # ---------------------------------------------------------------------------
 
-OPENROUTESERVICE_DEFAULT_URL = "https://api.openrouteservice.org/v2/directions/foot-walking/geojson"
+OPENROUTESERVICE_DEFAULT_URL = "https://api.heigit.org/openrouteservice/v2/directions/foot-walking/geojson"
 OPENROUTESERVICE_ATTRIBUTION = "© openrouteservice by HeiGIT | Data from OpenStreetMap"
-MAX_ROUTE_WAYPOINTS = 25
+# Official hosted ORS Directions V2 public limit AND PubRush max barathon stops.
+MAX_ROUTE_WAYPOINTS = 50
+# Justified pedestrian snapping tolerance: OSM building centroids/entrances across plazas can sit
+# ~100-150 m from the nearest routable footway edge. Anything farther is rejected as incoherent.
+ORS_SNAP_TOLERANCE_METERS = 150
+# Hard cap on additional split calls per HTTP request when a grouped chain fails.
+MAX_CHAIN_RECOVERY_CALLS = 4
+PUBLIC_ROUTE_STOP_TYPES = frozenset({"bar", "food"})
 
 
 class RouteCoord(BaseModel):
@@ -1080,7 +1093,9 @@ class RouteCoord(BaseModel):
 
 
 class RouteRequest(BaseModel):
-    waypoints: list[RouteCoord]
+    waypoints: list[RouteCoord] = []
+    barathon_id: Optional[int] = None
+    stop_ids: Optional[list[int]] = None
 
 
 class RouteSegmentResponse(BaseModel):
@@ -1109,6 +1124,28 @@ class RouteResponse(BaseModel):
     attribution: Optional[str] = None
 
 
+def _public_venue_key(lat: float, lon: float) -> tuple[float, float]:
+    return (round(lat, 5), round(lon, 5))
+
+
+def _register_public_venues(venues) -> None:
+    """Record public establishment coordinates returned by server-side providers only."""
+    for venue in venues or ():
+        lat = getattr(venue, "latitude", None)
+        lon = getattr(venue, "longitude", None)
+        if (
+            isinstance(lat, (int, float)) and not isinstance(lat, bool) and math.isfinite(lat) and abs(lat) <= 90
+            and isinstance(lon, (int, float)) and not isinstance(lon, bool) and math.isfinite(lon) and abs(lon) <= 180
+        ):
+            PUBLIC_VENUE_REGISTRY.set(_public_venue_key(float(lat), float(lon)), True)
+
+
+def _is_verified_public_venue(coord: RouteCoord) -> bool:
+    if not _valid_coord(coord):
+        return False
+    return PUBLIC_VENUE_REGISTRY.get(_public_venue_key(coord.latitude, coord.longitude)) is True
+
+
 def _ors_api_key() -> str:
     return os.getenv("OPENROUTESERVICE_API_KEY", "").strip()
 
@@ -1117,10 +1154,16 @@ def _ors_url() -> str:
     return os.getenv("OPENROUTESERVICE_DIRECTIONS_URL", OPENROUTESERVICE_DEFAULT_URL).strip() or OPENROUTESERVICE_DEFAULT_URL
 
 
-def _ors_enabled() -> bool:
+def _ors_status() -> str:
     if os.getenv("OPENROUTESERVICE_ENABLED", "true").strip().lower() == "false":
-        return False
-    return bool(_ors_api_key())
+        return "disabled"
+    if not _ors_api_key():
+        return "not_configured"
+    return "enabled"
+
+
+def _ors_enabled() -> bool:
+    return _ors_status() == "enabled"
 
 
 def _valid_coord(coord: RouteCoord) -> bool:
@@ -1215,9 +1258,10 @@ def _summarize_route_segments(segments: list[RouteSegmentResponse]) -> RouteSumm
 
 
 def _fetch_ors_chain(chain: list[RouteCoord]) -> tuple[Optional[list[RouteSegmentResponse]], str]:
-    """Fetch a contiguous chain of waypoints from openrouteservice in a single API call."""
-    if not _ors_enabled():
-        return None, "not_configured"
+    """Fetch a contiguous chain of verified public waypoints from openrouteservice in one call."""
+    ors_state = _ors_status()
+    if ors_state != "enabled":
+        return None, ors_state
     if len(chain) < 2:
         return [], "ok"
 
@@ -1274,6 +1318,9 @@ def _fetch_ors_chain(chain: list[RouteCoord]) -> tuple[Optional[list[RouteSegmen
             or len(raw_segments) != expected_seg_count
             or not isinstance(way_points, list)
             or len(way_points) != len(chain)
+            or any(isinstance(wp, bool) or not isinstance(wp, int) for wp in way_points)
+            or way_points[0] != 0
+            or way_points[-1] != len(parsed_coords) - 1
         ):
             return None, "provider_error"
 
@@ -1286,14 +1333,24 @@ def _fetch_ors_chain(chain: list[RouteCoord]) -> tuple[Optional[list[RouteSegmen
             if (
                 isinstance(dist, bool) or not isinstance(dist, (int, float)) or not math.isfinite(dist) or dist < 0
                 or isinstance(dur, bool) or not isinstance(dur, (int, float)) or not math.isfinite(dur) or dur < 0
-                or not isinstance(start_wp, int) or not isinstance(end_wp, int)
-                or start_wp < 0 or end_wp < start_wp or end_wp >= len(parsed_coords)
+                or start_wp < 0 or end_wp <= start_wp or end_wp >= len(parsed_coords)
             ):
                 return None, "provider_error"
 
             seg_coords = parsed_coords[start_wp:end_wp + 1]
             if len(seg_coords) < 2:
-                seg_coords = [chain[idx], chain[idx + 1]]
+                return None, "provider_error"
+
+            # Verify spatial snapping & endpoint ordering against requested waypoints.
+            if (
+                _haversine_distance_meters(chain[idx], seg_coords[0]) > ORS_SNAP_TOLERANCE_METERS
+                or _haversine_distance_meters(chain[idx + 1], seg_coords[-1]) > ORS_SNAP_TOLERANCE_METERS
+            ):
+                return None, "provider_error"
+
+            direct_m = _haversine_distance_meters(chain[idx], chain[idx + 1])
+            if direct_m > 50 and (dist < direct_m * 0.5 or dur <= 0):
+                return None, "provider_error"
 
             out.append(RouteSegmentResponse(
                 status="walking",
@@ -1315,8 +1372,20 @@ def _fetch_ors_chain(chain: list[RouteCoord]) -> tuple[Optional[list[RouteSegmen
         budget.release()
 
 
-def compute_pedestrian_route(waypoints: list[RouteCoord]) -> RouteResponse:
-    """Compute pedestrian segments reusing per-segment cache, ORS batching, and Haversine fallback."""
+_BUDGET_STOP_REASONS = frozenset({
+    "daily_budget_exhausted",
+    "provider_rate_limited",
+    "provider_busy",
+    "budget_unavailable",
+})
+
+
+def compute_pedestrian_route(
+    waypoints: list[RouteCoord],
+    *,
+    verified_flags: Optional[list[bool]] = None,
+) -> RouteResponse:
+    """Compute pedestrian segments enforcing server-verified public provenance, cache, ORS & fallback."""
     if len(waypoints) < 2:
         return RouteResponse(
             segments=[],
@@ -1326,10 +1395,33 @@ def compute_pedestrian_route(waypoints: list[RouteCoord]) -> RouteResponse:
             attribution=None,
         )
 
+    flags = verified_flags if verified_flags is not None else [_is_verified_public_venue(w) for w in waypoints]
     seg_count = len(waypoints) - 1
     results: list[Optional[RouteSegmentResponse]] = [None] * seg_count
+    ors_state = _ors_status()
+
+    # When ORS is disabled or unconfigured, never serve stale ORS results from cache.
+    if ors_state != "enabled":
+        final_segments = [_build_straight_line_segment(waypoints[i], waypoints[i + 1]) for i in range(seg_count)]
+        summary = _summarize_route_segments(final_segments)
+        logging.getLogger("uvicorn.error").info(
+            "bars.route segments=%d cache_hits=0 walking=0 estimated=%d unavailable=%d provider=haversine reason=%s",
+            seg_count,
+            summary.straight_line_count,
+            summary.unavailable_count,
+            ors_state,
+        )
+        return RouteResponse(
+            segments=final_segments,
+            summary=summary,
+            provider="haversine" if summary.straight_line_count > 0 else "none",
+            reason=ors_state,
+            attribution=None,
+        )
+
     missing_indices: list[int] = []
     cache_hits = 0
+    unverified_segments = 0
 
     for i in range(seg_count):
         a, b = waypoints[i], waypoints[i + 1]
@@ -1342,6 +1434,11 @@ def compute_pedestrian_route(waypoints: list[RouteCoord]) -> RouteResponse:
                 provider="none",
             )
             continue
+        # Strictly forbid reading/writing ROUTE_SEGMENT_CACHE or calling ORS for any unverified coordinate.
+        if not (flags[i] and flags[i + 1]):
+            results[i] = _build_straight_line_segment(a, b)
+            unverified_segments += 1
+            continue
         key = _route_segment_cache_key(a, b)
         cached = ROUTE_SEGMENT_CACHE.get(key)
         if cached is not None:
@@ -1351,39 +1448,63 @@ def compute_pedestrian_route(waypoints: list[RouteCoord]) -> RouteResponse:
             missing_indices.append(i)
 
     reason = "ok"
-    # Group contiguous missing indices into minimal ORS batch requests.
     if missing_indices:
-        if not _ors_enabled():
-            reason = "not_configured"
-        else:
-            runs: list[list[int]] = [[missing_indices[0]]]
-            for idx in missing_indices[1:]:
-                if idx == runs[-1][-1] + 1:
-                    runs[-1].append(idx)
-                else:
-                    runs.append([idx])
+        # Group contiguous verified missing segments into minimal ORS batch requests.
+        runs: list[list[int]] = [[missing_indices[0]]]
+        for idx in missing_indices[1:]:
+            if idx == runs[-1][-1] + 1:
+                runs[-1].append(idx)
+            else:
+                runs.append([idx])
 
-            for run in runs:
-                chain = [waypoints[run[0]]] + [waypoints[idx + 1] for idx in run]
-                fetched, run_reason = _fetch_ors_chain(chain)
-                if fetched is not None and len(fetched) == len(run):
-                    for idx, seg in zip(run, fetched):
-                        results[idx] = seg
-                        ROUTE_SEGMENT_CACHE.set(_route_segment_cache_key(waypoints[idx], waypoints[idx + 1]), seg)
-                else:
-                    reason = run_reason
-                    if run_reason == "route_not_found":
-                        for idx in run:
-                            results[idx] = RouteSegmentResponse(
-                                status="unavailable",
-                                coordinates=[],
-                                duration_minutes=None,
-                                distance_meters=None,
-                                provider="none",
-                            )
-                    # Stop issuing further ORS calls in the same request once quota/budget/rate limit is hit.
-                    if run_reason in ("daily_budget_exhausted", "provider_rate_limited", "provider_busy", "budget_unavailable"):
-                        break
+        recovery_calls = 0
+        stop_all = False
+
+        def resolve_run(run: list[int], is_recovery: bool = False) -> None:
+            nonlocal reason, recovery_calls, stop_all
+            if stop_all or not run:
+                return
+            if is_recovery:
+                if recovery_calls >= MAX_CHAIN_RECOVERY_CALLS:
+                    return
+                recovery_calls += 1
+            chain = [waypoints[run[0]]] + [waypoints[idx + 1] for idx in run]
+            fetched, run_reason = _fetch_ors_chain(chain)
+            if fetched is not None and len(fetched) == len(run):
+                for idx, seg in zip(run, fetched):
+                    results[idx] = seg
+                    ROUTE_SEGMENT_CACHE.set(_route_segment_cache_key(waypoints[idx], waypoints[idx + 1]), seg)
+                return
+
+            reason = run_reason
+            if run_reason in _BUDGET_STOP_REASONS:
+                stop_all = True
+                return
+            if len(run) == 1:
+                if run_reason == "route_not_found":
+                    results[run[0]] = RouteSegmentResponse(
+                        status="unavailable",
+                        coordinates=[],
+                        duration_minutes=None,
+                        distance_meters=None,
+                        provider="none",
+                    )
+                return
+            # Binary split recovery (bounded by MAX_CHAIN_RECOVERY_CALLS) so one bad segment
+            # does not condemn the remaining routable segments in the chain.
+            if run_reason in ("route_not_found", "provider_error"):
+                mid = len(run) // 2
+                resolve_run(run[:mid], is_recovery=True)
+                if not stop_all:
+                    resolve_run(run[mid:], is_recovery=True)
+
+        for run in runs:
+            resolve_run(run)
+            if stop_all:
+                break
+
+    if unverified_segments > 0 and reason == "ok":
+        reason = "unverified_waypoints" if unverified_segments == seg_count else "partial_unverified"
 
     final_segments: list[RouteSegmentResponse] = []
     for i in range(seg_count):
@@ -1405,9 +1526,10 @@ def compute_pedestrian_route(waypoints: list[RouteCoord]) -> RouteResponse:
         provider = "none"
 
     logging.getLogger("uvicorn.error").info(
-        "bars.route segments=%d cache_hits=%d walking=%d estimated=%d unavailable=%d provider=%s reason=%s",
+        "bars.route segments=%d cache_hits=%d unverified=%d walking=%d estimated=%d unavailable=%d provider=%s reason=%s",
         seg_count,
         cache_hits,
+        unverified_segments,
         summary.walking_count,
         summary.straight_line_count,
         summary.unavailable_count,
@@ -1424,15 +1546,72 @@ def compute_pedestrian_route(waypoints: list[RouteCoord]) -> RouteResponse:
     )
 
 
+def _resolve_barathon_route_points(
+    barathon_id: int,
+    stop_ids: Optional[list[int]],
+    db: Session,
+    current_user: User,
+) -> tuple[list[RouteCoord], list[bool]]:
+    barathon = db.get(Barathon, barathon_id)
+    if barathon is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Barathon introuvable.")
+    if barathon.created_by_user_id != current_user.id:
+        is_participant = db.scalar(
+            select(BarathonParticipant.id).where(
+                BarathonParticipant.barathon_id == barathon_id,
+                BarathonParticipant.user_id == current_user.id,
+            )
+        )
+        if is_participant is None:
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Accès refusé à ce barathon.")
+
+    stops = list(
+        db.scalars(
+            select(BarathonStop)
+            .where(BarathonStop.barathon_id == barathon_id)
+            .order_by(BarathonStop.stop_order)
+        )
+    )
+    if stop_ids is not None:
+        by_id = {s.id: s for s in stops}
+        ordered: list[BarathonStop] = []
+        for sid in stop_ids:
+            stop = by_id.get(sid)
+            if stop is None:
+                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Étape introuvable.")
+            ordered.append(stop)
+        stops = ordered
+
+    if len(stops) > MAX_ROUTE_WAYPOINTS:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=f"Maximum {MAX_ROUTE_WAYPOINTS} étapes autorisées par calcul d'itinéraire.",
+        )
+
+    coords: list[RouteCoord] = []
+    verified: list[bool] = []
+    for stop in stops:
+        rc = RouteCoord(latitude=float(stop.latitude), longitude=float(stop.longitude))
+        coords.append(rc)
+        verified.append(stop.stop_type in PUBLIC_ROUTE_STOP_TYPES and _is_verified_public_venue(rc))
+    return coords, verified
+
+
 @router.post("/route", response_model=RouteResponse)
 def get_pedestrian_route(
     payload: RouteRequest,
+    db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
     """Mutualized pedestrian routing endpoint for web and mobile clients.
 
-    Only accepts public venue coordinates (never user GPS). API key stays server-side.
+    Enforces server-verified public venue provenance before any cache access or ORS request.
+    API key stays strictly server-side.
     """
+    if payload.barathon_id is not None:
+        coords, verified = _resolve_barathon_route_points(payload.barathon_id, payload.stop_ids, db, current_user)
+        return compute_pedestrian_route(coords, verified_flags=verified)
+
     if len(payload.waypoints) > MAX_ROUTE_WAYPOINTS:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,

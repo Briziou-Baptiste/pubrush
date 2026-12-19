@@ -44,11 +44,11 @@ import { getAccessToken } from '../../../lib/authStorage';
 import {
   getRouteSegmentKey,
   getRouteLabel,
-  fetchWalkingRoutesInParallel,
   RouteSegment,
   getRouteMidpoint,
   optimizeStopOrder,
 } from '../services/routing.service';
+import { fetchBackendWalkingRoutes } from '../services/backendRouting.service';
 
 type SelectedPoint = {
   id: string;
@@ -154,12 +154,12 @@ export default function CreateBarathonMapScreen() {
     // Debounce route queries by 250ms to prevent request storms and 429 errors
     const debounceTimer = setTimeout(async () => {
       try {
-        const updated = await fetchWalkingRoutesInParallel(points);
+        const updated = await fetchBackendWalkingRoutes(points);
         if (active) {
           setRouteSegments(updated);
         }
       } catch (err) {
-        console.error('[CreateMap] Failed to load routes in parallel:', err);
+        console.error('[CreateMap] Failed to load backend routes:', err);
       }
     }, 250);
 
@@ -1105,7 +1105,7 @@ export default function CreateBarathonMapScreen() {
         maxHeight: Math.min(360, Math.max(190, windowHeight - headerHeight - insets.top - topHeight - insets.bottom - 100)),
       }]} onLayout={event => setSheetHeight(event.nativeEvent.layout.height)}
         collapsed={isRouteListCollapsed} onCollapsedChange={collapsed => { setIsRouteListCollapsed(collapsed); if (!collapsed) setSelectedSuggestion(null); }} count={points.length}
-        attribution={<RoutingAttribution />}>
+        attribution={<RoutingAttribution hasWalkingRoute={Object.values(routeSegments).some(s => s.status === 'walking')} />}>
         <View style={[styles.sheetHeader, { flexWrap: 'wrap' }]}>
           <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
             {points.length <= 1 && suggestions.length >= 2 && (

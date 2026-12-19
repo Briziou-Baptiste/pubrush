@@ -6,7 +6,8 @@ import { Ionicons } from '@expo/vector-icons';
 import { ActiveBarathonStop, LatLng } from '../types/activeBarathon.types';
 import { ParticipantLocation } from '../types/webSocker.types';
 import { styles } from '../styles/activeBarathon.styles';
-import { fetchWalkingRoutesInParallel, RouteSegment, getRouteSegmentKey } from '../../create_barathon/services/routing.service';
+import { RouteSegment, getRouteSegmentKey } from '../../create_barathon/services/routing.service';
+import { fetchBackendWalkingRoutes } from '../../create_barathon/services/backendRouting.service';
 
 type Props = {
   initialRegion: Region;
@@ -51,12 +52,12 @@ function ActiveBarathonMap({
       }));
 
       try {
-        const updated = await fetchWalkingRoutesInParallel(points);
+        const updated = await fetchBackendWalkingRoutes(points);
         if (active) {
           setRouteSegments(updated);
         }
       } catch (err) {
-        console.error('[ActiveBarathonMap] Error fetching parallel routes:', err);
+        console.error('[ActiveBarathonMap] Error fetching backend routes:', err);
       }
     }
 

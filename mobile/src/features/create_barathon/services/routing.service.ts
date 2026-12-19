@@ -244,9 +244,16 @@ export type BackendRouteResponse = {
   attribution: string | null;
 };
 
+export type BackendRouteOptions = {
+  signal?: AbortSignal;
+  barathonId?: number;
+  stopIds?: number[];
+};
+
 /**
  * Shared client contract for the mutualized backend endpoint `POST /bars/route`
  * (openrouteservice + Haversine fallback). Keeps API keys strictly server-side.
+ * Coalesces identical in-flight requests without coupling callers' AbortSignals or stop IDs.
  */
 export function createBackendWalkingRouter(deps: {
   baseUrl: string;
@@ -256,12 +263,19 @@ export function createBackendWalkingRouter(deps: {
 }) {
   const nowFn = deps.now ?? Date.now;
   const cache = new Map<string, RouteSegment>();
+  const pending = new Map<string, Promise<RouteSegment[] | null>>();
   const endpoint = `${deps.baseUrl.replace(/\/+$/, '')}/bars/route`;
 
-  async function fetchRoutes(points: RoutePoint[], signal?: AbortSignal): Promise<Record<string, RouteSegment>> {
+  async function fetchRoutes(
+    points: RoutePoint[],
+    options?: BackendRouteOptions | AbortSignal,
+  ): Promise<Record<string, RouteSegment>> {
     if (points.length < 2) return {};
+    const opts: BackendRouteOptions =
+      options && 'aborted' in options ? { signal: options } : options ?? {};
+
     const out: Record<string, RouteSegment> = {};
-    const missingIndices: number[] = [];
+    let hasMissing = false;
 
     for (let i = 0; i < points.length - 1; i++) {
       const from = points[i];
@@ -273,11 +287,19 @@ export function createBackendWalkingRouter(deps: {
         out[segKey] = cached;
       } else {
         if (cached) cache.delete(reqKey);
-        missingIndices.push(i);
+        hasMissing = true;
       }
     }
 
-    if (missingIndices.length === 0) return out;
+    if (!hasMissing || opts.signal?.aborted) return out;
+
+    const useServerRefs =
+      typeof opts.barathonId === 'number' &&
+      Array.isArray(opts.stopIds) &&
+      opts.stopIds.length === points.length;
+    const batchKey = useServerRefs
+      ? `barathon:${opts.barathonId}:${opts.stopIds!.join(',')}`
+      : `coords:${points.map((p) => `${Number(p.latitude).toFixed(5)},${Number(p.longitude).toFixed(5)}`).join(';')}`;
 
     const buildFallback = (from: LatLng, to: LatLng): RouteSegment => ({
       status: 'straight_line',
@@ -288,68 +310,93 @@ export function createBackendWalkingRouter(deps: {
       fetchedAt: nowFn(),
     });
 
-    try {
-      const authHeaders = deps.getAuthHeader ? await deps.getAuthHeader() : {};
-      const response = await deps.fetch(endpoint, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', ...authHeaders },
-        signal,
-        body: JSON.stringify({
-          waypoints: points.map((p) => ({
-            latitude: Number(p.latitude),
-            longitude: Number(p.longitude),
-          })),
-        }),
+    let task = pending.get(batchKey);
+    if (!task) {
+      task = (async (): Promise<RouteSegment[] | null> => {
+        try {
+          const authHeaders = deps.getAuthHeader ? await deps.getAuthHeader() : {};
+          const bodyPayload = useServerRefs
+            ? { barathon_id: opts.barathonId, stop_ids: opts.stopIds }
+            : {
+                waypoints: points.map((p) => ({
+                  latitude: Number(p.latitude),
+                  longitude: Number(p.longitude),
+                })),
+              };
+          // Never bind caller 1's AbortSignal to the shared in-flight request.
+          const response = await deps.fetch(endpoint, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', ...authHeaders },
+            body: JSON.stringify(bodyPayload),
+          });
+          if (!response.ok) return null;
+          const data = (await response.json()) as BackendRouteResponse;
+          if (!Array.isArray(data?.segments) || data.segments.length !== points.length - 1) {
+            return null;
+          }
+          const ts = nowFn();
+          const parsed: RouteSegment[] = [];
+          for (let i = 0; i < data.segments.length; i++) {
+            const from = points[i];
+            const to = points[i + 1];
+            const raw = data.segments[i];
+            const reqKey = getRouteRequestKey(from, to);
+            if (raw.status === 'unavailable') {
+              parsed.push({
+                status: 'unavailable',
+                coordinates: [],
+                durationMinutes: null,
+                distanceMeters: null,
+                requestKey: reqKey,
+                fetchedAt: ts,
+              });
+              continue;
+            }
+            const status: RouteSegment['status'] = raw.status === 'walking' ? 'walking' : 'straight_line';
+            const seg: RouteSegment = {
+              status,
+              coordinates: Array.isArray(raw.coordinates) && raw.coordinates.length >= 2
+                ? raw.coordinates.map((c) => ({ latitude: Number(c.latitude), longitude: Number(c.longitude) }))
+                : [from, to],
+              durationMinutes: validMetric(raw.duration_minutes) ? raw.duration_minutes : getStraightLineWalkingMinutes(from, to),
+              distanceMeters: validMetric(raw.distance_meters) ? raw.distance_meters : Math.round(getHaversineDistanceKm(from, to) * 1000),
+              requestKey: reqKey,
+              fetchedAt: ts,
+            };
+            if (status === 'walking') {
+              if (cache.size >= CACHE_MAX_SIZE) cache.delete(cache.keys().next().value!);
+              cache.set(reqKey, seg);
+            }
+            parsed.push(seg);
+          }
+          return parsed;
+        } catch {
+          return null;
+        }
+      })();
+      pending.set(batchKey, task);
+      void task.finally(() => {
+        if (pending.get(batchKey) === task) pending.delete(batchKey);
       });
-      if (!response.ok) throw new Error(`route_http_${response.status}`);
-      const data = (await response.json()) as BackendRouteResponse;
-      if (!Array.isArray(data?.segments) || data.segments.length !== points.length - 1) {
-        throw new Error('route_invalid_shape');
-      }
-      const ts = nowFn();
-      for (let i = 0; i < data.segments.length; i++) {
-        const from = points[i];
-        const to = points[i + 1];
-        const raw = data.segments[i];
-        const reqKey = getRouteRequestKey(from, to);
-        const segKey = getRouteSegmentKey(from, to);
-        if (raw.status === 'unavailable') {
-          out[segKey] = {
-            status: 'unavailable',
-            coordinates: [],
-            durationMinutes: null,
-            distanceMeters: null,
-            requestKey: reqKey,
-            fetchedAt: ts,
-          };
-          continue;
-        }
-        const status: RouteSegment['status'] = raw.status === 'walking' ? 'walking' : 'straight_line';
-        const seg: RouteSegment = {
-          status,
-          coordinates: Array.isArray(raw.coordinates) && raw.coordinates.length >= 2
-            ? raw.coordinates.map((c) => ({ latitude: Number(c.latitude), longitude: Number(c.longitude) }))
-            : [from, to],
-          durationMinutes: validMetric(raw.duration_minutes) ? raw.duration_minutes : getStraightLineWalkingMinutes(from, to),
-          distanceMeters: validMetric(raw.distance_meters) ? raw.distance_meters : Math.round(getHaversineDistanceKm(from, to) * 1000),
-          requestKey: reqKey,
-          fetchedAt: ts,
-        };
-        if (status === 'walking') {
-          if (cache.size >= CACHE_MAX_SIZE) cache.delete(cache.keys().next().value!);
-          cache.set(reqKey, seg);
-        }
-        out[segKey] = seg;
-      }
-      return out;
-    } catch {
-      for (const i of missingIndices) {
-        const from = points[i];
-        const to = points[i + 1];
-        out[getRouteSegmentKey(from, to)] = buildFallback(from, to);
-      }
-      return out;
     }
+
+    const resolved = await task;
+    if (opts.signal?.aborted) return out;
+
+    for (let i = 0; i < points.length - 1; i++) {
+      const from = points[i];
+      const to = points[i + 1];
+      const segKey = getRouteSegmentKey(from, to);
+      if (resolved && resolved[i]) {
+        out[segKey] = {
+          ...resolved[i],
+          requestKey: getRouteRequestKey(from, to),
+        };
+      } else if (!out[segKey]) {
+        out[segKey] = buildFallback(from, to);
+      }
+    }
+    return out;
   }
 
   return { fetchRoutes };

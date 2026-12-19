@@ -87,7 +87,8 @@ function screen(fetchNearby, platform = 'ios', initial = [center]) {
     '../../home/hooks/useUserLocation': { useUserLocation: () => ({ location, permissionGranted: false }) },
     '../../../lib/api': { fetchNearbyBarsWithDiagnostics: fetchNearby, fetchMapFilters: async () => [], fetchBarsSearch: async () => [] },
     '../../../lib/authStorage': { getAccessToken: async () => 'test-token' },
-    '../services/routing.service': { ...load('features/create_barathon/services/routing.service.ts'), fetchWalkingRoutesInParallel: async () => ({}) },
+    '../services/routing.service': { ...load('features/create_barathon/services/routing.service.ts') },
+    '../services/backendRouting.service': { fetchBackendWalkingRoutes: async () => ({}) },
   }).default;
   function environment(fn) {
     const oldRAF = global.requestAnimationFrame, oldCancel = global.cancelAnimationFrame, oldInfo = console.info;

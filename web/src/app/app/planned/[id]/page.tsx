@@ -37,13 +37,12 @@ import {
   buildStraightLineSegment,
   fetchWalkingRoutes,
   getRouteSegmentKey,
-  WALKING_ROUTING_ENABLED,
   type RoutePoint,
   type RouteSegment,
 } from "@/lib/barathon/routing";
 import type { BarathonDetail } from "@/lib/barathon/types";
 import { formatFrDateTime, formatLocalInputValue, localInputToUtcIso } from "@/lib/dateTime";
-import { WebApiError } from "@/lib/webSession";
+import { sessionHeaders, WebApiError } from "@/lib/webSession";
 
 type StartConfig = {
   participants: { user_id: number; username: string }[];
@@ -113,8 +112,15 @@ function Planned({ id, user, onSessionLost }: MemberProps & { id: string }) {
     if (routePoints.length < 2) return;
     const seq = ++routeSeqRef.current;
     const controller = new AbortController();
+    const stopIds = orderedStops.map((s) => Number(s.id)).filter((n) => Number.isFinite(n));
+    const barathonIdNum = Number(id);
     const timer = window.setTimeout(() => {
-      void fetchWalkingRoutes(routePoints, controller.signal).then((map) => {
+      void fetchWalkingRoutes(routePoints, {
+        signal: controller.signal,
+        getHeaders: () => sessionHeaders(new AbortController(), user.id),
+        barathonId: Number.isFinite(barathonIdNum) ? barathonIdNum : undefined,
+        stopIds: stopIds.length === routePoints.length ? stopIds : undefined,
+      }).then((map) => {
         if (controller.signal.aborted || routeSeqRef.current !== seq) return;
         setWalkingSegments(map);
       });
@@ -123,7 +129,7 @@ function Planned({ id, user, onSessionLost }: MemberProps & { id: string }) {
       window.clearTimeout(timer);
       controller.abort();
     };
-  }, [routePoints]);
+  }, [routePoints, orderedStops, id, user.id]);
 
   const segments = useMemo<RouteSegment[]>(() => {
     if (routePoints.length < 2) return [];
@@ -443,36 +449,10 @@ function Planned({ id, user, onSessionLost }: MemberProps & { id: string }) {
           )}
 
           <div className="grid items-start gap-4 lg:grid-cols-[minmax(0,1fr)_minmax(0,1.25fr)]">
-            {/* Left column on desktop: Route timeline + Planning/Invitations.
-                On mobile: Planning/Invitations appear first, before the map. */}
-            <div className="flex flex-col gap-4 lg:order-1">
-              <section className="pr-card order-2 flex flex-col gap-3 lg:order-1">
-                <div className="flex items-center justify-between gap-2">
-                  <h2 className="flex items-center gap-2 text-base font-bold text-white">
-                    <Route size={16} className="text-rose-400" aria-hidden /> Parcours
-                  </h2>
-                  <Button
-                    type="button"
-                    size="sm"
-                    variant="outline"
-                    disabled={busy || detail.stops.length >= 50}
-                    onClick={() => setTargetStop("add")}
-                  >
-                    <Plus size={14} aria-hidden /> Ajouter une étape
-                  </Button>
-                </div>
-                <RouteTimeline
-                  stops={orderedStops}
-                  segments={segments}
-                  mode="planned"
-                  busy={busy}
-                  highlightedKey={highlightedKey}
-                  onHighlight={setHighlightedKey}
-                  onReplace={(stop) => setTargetStop(Number(stop.id))}
-                />
-              </section>
-
-              <Tabs defaultValue="schedule" className="pr-card order-1 lg:order-2">
+            {/* Left column on desktop & first on mobile: DOM order matches visual order
+                for logical keyboard Tab navigation on every viewport. */}
+            <div className="flex flex-col gap-4">
+              <Tabs defaultValue="schedule" className="pr-card">
                 <TabsList className="grid w-full grid-cols-2">
                   <TabsTrigger value="schedule">
                     <CalendarDays size={13} aria-hidden /> Planification
@@ -539,10 +519,36 @@ function Planned({ id, user, onSessionLost }: MemberProps & { id: string }) {
                   </Button>
                 </TabsContent>
               </Tabs>
+
+              <section className="pr-card flex flex-col gap-3">
+                <div className="flex items-center justify-between gap-2">
+                  <h2 className="flex items-center gap-2 text-base font-bold text-white">
+                    <Route size={16} className="text-rose-400" aria-hidden /> Parcours
+                  </h2>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    disabled={busy || detail.stops.length >= 50}
+                    onClick={() => setTargetStop("add")}
+                  >
+                    <Plus size={14} aria-hidden /> Ajouter une étape
+                  </Button>
+                </div>
+                <RouteTimeline
+                  stops={orderedStops}
+                  segments={segments}
+                  mode="planned"
+                  busy={busy}
+                  highlightedKey={highlightedKey}
+                  onHighlight={setHighlightedKey}
+                  onReplace={(stop) => setTargetStop(Number(stop.id))}
+                />
+              </section>
             </div>
 
             {/* Right column on desktop: Large sticky map */}
-            <div className="lg:sticky lg:top-20 lg:order-2">
+            <div className="lg:sticky lg:top-20">
               <PlanningMap
                 stops={orderedStops}
                 segments={segments}
