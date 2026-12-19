@@ -179,6 +179,7 @@ jobs:
           python-version: '3.11'
 
       - name: Qualifier les admissions dans Chromium isolé
+        timeout-minutes: 6
         if: github.event_name == 'pull_request'
         env:
           NEXT_TELEMETRY_DISABLED: '1'

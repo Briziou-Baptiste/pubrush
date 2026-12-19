@@ -42,18 +42,22 @@ async function assertHeroNotClipped(page, width) {
 async function responsive(page, name, widths = [320, 390, 768, 1024, 1280]) {
   for (const width of widths) {
     await page.setViewportSize({ width, height: width < 768 ? 844 : 900 });
-    await page.evaluate(() => document.fonts.ready);
+    if (name === 'accueil') await page.waitForFunction(() => document.fonts.status === 'loaded', null, {timeout: 5000});
     const overflow = await page.evaluate(() => document.documentElement.scrollWidth > innerWidth);
     assert.equal(overflow, false, name + ' déborde à ' + width + ' px');
     if (name === 'accueil') await assertHeroNotClipped(page, width);
     if (process.env.PUBRUSH_SHOTS && ([320, 390, 1280].includes(width) || (name === 'accueil' && width === 375))) {
-      await page.evaluate(() => Promise.all(Array.from(document.images, image => image.decode().catch(() => {}))));
+      await page.evaluate(() => Promise.race([
+        Promise.all(Array.from(document.images, image => image.decode().catch(() => {}))),
+        new Promise((_, reject) => setTimeout(() => reject(new Error('Délai de décodage des images dépassé')), 5000)),
+      ]));
       await page.screenshot({
         path: join(process.env.PUBRUSH_SHOTS, `pubrush-${name}-${width}.png`),
         fullPage: name !== 'accueil', animations: 'disabled',
       });
     }
   }
+  console.log('PASS responsive ' + name + ': ' + widths.join(', ') + ' px');
 }
 
 async function memberSpace({ WEB, context, account, barathon, request, staff }) {
