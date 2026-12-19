@@ -209,7 +209,7 @@ export default function RouteTimeline({
                           type="button"
                           variant="ghost"
                           size="icon"
-                          className="size-8"
+                          className="size-11 sm:size-9"
                           disabled={index === 0}
                           onClick={() => onMove(index, index - 1)}
                           aria-label={`Monter ${stop.name}`}
@@ -220,7 +220,7 @@ export default function RouteTimeline({
                           type="button"
                           variant="ghost"
                           size="icon"
-                          className="size-8"
+                          className="size-11 sm:size-9"
                           disabled={index === stops.length - 1}
                           onClick={() => onMove(index, index + 1)}
                           aria-label={`Descendre ${stop.name}`}
@@ -234,7 +234,7 @@ export default function RouteTimeline({
                         type="button"
                         variant="ghost"
                         size="icon"
-                        className="size-8 text-rose-300 hover:bg-rose-500/15 hover:text-rose-200"
+                        className="size-11 text-rose-300 hover:bg-rose-500/15 hover:text-rose-200 sm:size-9"
                         onClick={() => onRemove(stop)}
                         aria-label={`Retirer ${stop.name}`}
                       >
@@ -249,7 +249,7 @@ export default function RouteTimeline({
                     type="button"
                     size="sm"
                     variant="ghost"
-                    className="shrink-0 text-slate-300 hover:text-white"
+                    className="min-h-11 min-w-11 shrink-0 text-slate-300 hover:text-white sm:min-h-9 sm:min-w-0"
                     disabled={busy}
                     aria-label={`Remplacer ${stop.name}`}
                     onClick={() => onReplace(stop)}

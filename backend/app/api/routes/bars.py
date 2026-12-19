@@ -2,6 +2,7 @@ import os
 import json
 import urllib.request
 import urllib.parse
+import urllib.error
 import ssl
 import math
 import re
@@ -137,6 +138,7 @@ class ExpiringCache:
 NEARBY_CACHE = ExpiringCache(max_size=300, ttl_seconds=300)
 SEARCH_CACHE = ExpiringCache(max_size=300, ttl_seconds=300)
 CITY_CACHE = ExpiringCache(max_size=200, ttl_seconds=600)
+ROUTE_SEGMENT_CACHE = ExpiringCache(max_size=500, ttl_seconds=1800)
 
 
 def purge_all_places_caches(now: Optional[float] = None) -> int:
@@ -145,6 +147,7 @@ def purge_all_places_caches(now: Optional[float] = None) -> int:
         NEARBY_CACHE.purge_expired(now)
         + SEARCH_CACHE.purge_expired(now)
         + CITY_CACHE.purge_expired(now)
+        + ROUTE_SEGMENT_CACHE.purge_expired(now)
     )
 
 
@@ -243,6 +246,10 @@ PROVIDER_BUDGETS: dict[str, ProviderBudget] = {
     "osrm": ProviderBudget(
         "osrm", max_concurrent=1, rate_per_window=1, rate_window_seconds=1.1,
         daily_budget=300, timeout_seconds=5.0, max_attempts=1,
+    ),
+    "openrouteservice": ProviderBudget(
+        "openrouteservice", max_concurrent=2, rate_per_window=30, rate_window_seconds=60.0,
+        daily_budget=1800, timeout_seconds=6.0, max_attempts=1,
     ),
     "google": ProviderBudget(
         "google", max_concurrent=2, rate_per_window=10, rate_window_seconds=10.0,
@@ -1056,3 +1063,380 @@ def search_google_nearby(lat: float, lon: float, radius: int, key: str, google_t
         return search_overpass_nearby(lat, lon, radius, None, filter_key)
     finally:
         budget.release()
+
+
+# ---------------------------------------------------------------------------
+# Mutualized Pedestrian Routing (openrouteservice + Haversine fallback)
+# ---------------------------------------------------------------------------
+
+OPENROUTESERVICE_DEFAULT_URL = "https://api.openrouteservice.org/v2/directions/foot-walking/geojson"
+OPENROUTESERVICE_ATTRIBUTION = "© openrouteservice by HeiGIT | Data from OpenStreetMap"
+MAX_ROUTE_WAYPOINTS = 25
+
+
+class RouteCoord(BaseModel):
+    latitude: float
+    longitude: float
+
+
+class RouteRequest(BaseModel):
+    waypoints: list[RouteCoord]
+
+
+class RouteSegmentResponse(BaseModel):
+    status: str  # "walking" | "straight_line" | "unavailable"
+    coordinates: list[RouteCoord]
+    duration_minutes: Optional[int] = None
+    distance_meters: Optional[int] = None
+    provider: str  # "openrouteservice" | "haversine" | "none"
+
+
+class RouteSummaryResponse(BaseModel):
+    total_distance_meters: int
+    total_duration_minutes: int
+    walking_count: int
+    straight_line_count: int
+    unavailable_count: int
+    is_partial: bool
+    mode: str  # "walking" | "estimated" | "mixed" | "unavailable" | "empty"
+
+
+class RouteResponse(BaseModel):
+    segments: list[RouteSegmentResponse]
+    summary: RouteSummaryResponse
+    provider: str  # "openrouteservice" | "haversine" | "mixed" | "none"
+    reason: str
+    attribution: Optional[str] = None
+
+
+def _ors_api_key() -> str:
+    return os.getenv("OPENROUTESERVICE_API_KEY", "").strip()
+
+
+def _ors_url() -> str:
+    return os.getenv("OPENROUTESERVICE_DIRECTIONS_URL", OPENROUTESERVICE_DEFAULT_URL).strip() or OPENROUTESERVICE_DEFAULT_URL
+
+
+def _ors_enabled() -> bool:
+    if os.getenv("OPENROUTESERVICE_ENABLED", "true").strip().lower() == "false":
+        return False
+    return bool(_ors_api_key())
+
+
+def _valid_coord(coord: RouteCoord) -> bool:
+    return (
+        math.isfinite(coord.latitude)
+        and math.isfinite(coord.longitude)
+        and abs(coord.latitude) <= 90
+        and abs(coord.longitude) <= 180
+    )
+
+
+def _haversine_distance_meters(a: RouteCoord, b: RouteCoord) -> int:
+    rad = math.radians
+    dlat = rad(b.latitude - a.latitude)
+    dlon = rad(b.longitude - a.longitude)
+    h = (
+        math.sin(dlat / 2) ** 2
+        + math.cos(rad(a.latitude)) * math.cos(rad(b.latitude)) * math.sin(dlon / 2) ** 2
+    )
+    return int(round(6371000.0 * 2.0 * math.asin(math.sqrt(min(1.0, h)))))
+
+
+def _build_straight_line_segment(a: RouteCoord, b: RouteCoord) -> RouteSegmentResponse:
+    if not _valid_coord(a) or not _valid_coord(b):
+        return RouteSegmentResponse(
+            status="unavailable",
+            coordinates=[],
+            duration_minutes=None,
+            distance_meters=None,
+            provider="none",
+        )
+    dist_m = _haversine_distance_meters(a, b)
+    minutes = max(1, int(round((dist_m / 1000.0) / 4.8 * 60.0)))
+    return RouteSegmentResponse(
+        status="straight_line",
+        coordinates=[
+            RouteCoord(latitude=a.latitude, longitude=a.longitude),
+            RouteCoord(latitude=b.latitude, longitude=b.longitude),
+        ],
+        duration_minutes=minutes,
+        distance_meters=dist_m,
+        provider="haversine",
+    )
+
+
+def _route_segment_cache_key(a: RouteCoord, b: RouteCoord) -> tuple:
+    return (
+        round(a.latitude, 5),
+        round(a.longitude, 5),
+        round(b.latitude, 5),
+        round(b.longitude, 5),
+        "foot-walking",
+    )
+
+
+def _summarize_route_segments(segments: list[RouteSegmentResponse]) -> RouteSummaryResponse:
+    if not segments:
+        return RouteSummaryResponse(
+            total_distance_meters=0,
+            total_duration_minutes=0,
+            walking_count=0,
+            straight_line_count=0,
+            unavailable_count=0,
+            is_partial=False,
+            mode="empty",
+        )
+    walking_count = sum(1 for s in segments if s.status == "walking")
+    straight_count = sum(1 for s in segments if s.status == "straight_line")
+    unavailable_count = sum(1 for s in segments if s.status == "unavailable")
+    total_dist = sum(s.distance_meters or 0 for s in segments if s.status != "unavailable")
+    total_dur = sum(s.duration_minutes or 0 for s in segments if s.status != "unavailable")
+
+    if walking_count == len(segments):
+        mode = "walking"
+    elif straight_count > 0 and walking_count == 0 and unavailable_count == 0:
+        mode = "estimated"
+    elif walking_count > 0 or straight_count > 0:
+        mode = "mixed"
+    else:
+        mode = "unavailable"
+
+    is_partial = unavailable_count > 0 and (walking_count > 0 or straight_count > 0)
+    return RouteSummaryResponse(
+        total_distance_meters=total_dist,
+        total_duration_minutes=total_dur,
+        walking_count=walking_count,
+        straight_line_count=straight_count,
+        unavailable_count=unavailable_count,
+        is_partial=is_partial,
+        mode=mode,
+    )
+
+
+def _fetch_ors_chain(chain: list[RouteCoord]) -> tuple[Optional[list[RouteSegmentResponse]], str]:
+    """Fetch a contiguous chain of waypoints from openrouteservice in a single API call."""
+    if not _ors_enabled():
+        return None, "not_configured"
+    if len(chain) < 2:
+        return [], "ok"
+
+    budget = PROVIDER_BUDGETS["openrouteservice"]
+    ok, reason = budget.try_acquire()
+    if not ok:
+        return None, reason
+
+    api_key = _ors_api_key()
+    payload = json.dumps({
+        "coordinates": [[c.longitude, c.latitude] for c in chain],
+        "instructions": False,
+    }).encode("utf-8")
+    headers = {
+        "Content-Type": "application/json; charset=utf-8",
+        "Accept": "application/json, application/geo+json",
+        "Authorization": api_key,
+    }
+    try:
+        data = _http_get_json(_ors_url(), data_encoded=payload, headers=headers, timeout=budget.timeout_seconds)
+        features = data.get("features")
+        if not isinstance(features, list) or not features:
+            return None, "provider_error"
+        feature = features[0]
+        geometry = feature.get("geometry") or {}
+        if geometry.get("type") != "LineString":
+            return None, "provider_error"
+        raw_coords = geometry.get("coordinates")
+        if not isinstance(raw_coords, list) or len(raw_coords) < 2:
+            return None, "provider_error"
+
+        parsed_coords: list[RouteCoord] = []
+        for pair in raw_coords:
+            if (
+                not isinstance(pair, (list, tuple))
+                or len(pair) < 2
+                or isinstance(pair[0], bool)
+                or isinstance(pair[1], bool)
+                or not isinstance(pair[0], (int, float))
+                or not isinstance(pair[1], (int, float))
+            ):
+                return None, "provider_error"
+            rc = RouteCoord(latitude=float(pair[1]), longitude=float(pair[0]))
+            if not _valid_coord(rc):
+                return None, "provider_error"
+            parsed_coords.append(rc)
+
+        props = feature.get("properties") or {}
+        raw_segments = props.get("segments")
+        way_points = props.get("way_points")
+        expected_seg_count = len(chain) - 1
+        if (
+            not isinstance(raw_segments, list)
+            or len(raw_segments) != expected_seg_count
+            or not isinstance(way_points, list)
+            or len(way_points) != len(chain)
+        ):
+            return None, "provider_error"
+
+        out: list[RouteSegmentResponse] = []
+        for idx, raw_seg in enumerate(raw_segments):
+            dist = raw_seg.get("distance")
+            dur = raw_seg.get("duration")
+            start_wp = way_points[idx]
+            end_wp = way_points[idx + 1]
+            if (
+                isinstance(dist, bool) or not isinstance(dist, (int, float)) or not math.isfinite(dist) or dist < 0
+                or isinstance(dur, bool) or not isinstance(dur, (int, float)) or not math.isfinite(dur) or dur < 0
+                or not isinstance(start_wp, int) or not isinstance(end_wp, int)
+                or start_wp < 0 or end_wp < start_wp or end_wp >= len(parsed_coords)
+            ):
+                return None, "provider_error"
+
+            seg_coords = parsed_coords[start_wp:end_wp + 1]
+            if len(seg_coords) < 2:
+                seg_coords = [chain[idx], chain[idx + 1]]
+
+            out.append(RouteSegmentResponse(
+                status="walking",
+                coordinates=seg_coords,
+                duration_minutes=max(1, int(round(dur / 60.0))),
+                distance_meters=int(round(dist)),
+                provider="openrouteservice",
+            ))
+        return out, "ok"
+    except urllib.error.HTTPError as exc:
+        if exc.code == 404:
+            return None, "route_not_found"
+        if exc.code == 429:
+            return None, "provider_rate_limited"
+        return None, "provider_error"
+    except Exception:
+        return None, "provider_error"
+    finally:
+        budget.release()
+
+
+def compute_pedestrian_route(waypoints: list[RouteCoord]) -> RouteResponse:
+    """Compute pedestrian segments reusing per-segment cache, ORS batching, and Haversine fallback."""
+    if len(waypoints) < 2:
+        return RouteResponse(
+            segments=[],
+            summary=_summarize_route_segments([]),
+            provider="none",
+            reason="ok",
+            attribution=None,
+        )
+
+    seg_count = len(waypoints) - 1
+    results: list[Optional[RouteSegmentResponse]] = [None] * seg_count
+    missing_indices: list[int] = []
+    cache_hits = 0
+
+    for i in range(seg_count):
+        a, b = waypoints[i], waypoints[i + 1]
+        if not _valid_coord(a) or not _valid_coord(b):
+            results[i] = RouteSegmentResponse(
+                status="unavailable",
+                coordinates=[],
+                duration_minutes=None,
+                distance_meters=None,
+                provider="none",
+            )
+            continue
+        key = _route_segment_cache_key(a, b)
+        cached = ROUTE_SEGMENT_CACHE.get(key)
+        if cached is not None:
+            results[i] = cached
+            cache_hits += 1
+        else:
+            missing_indices.append(i)
+
+    reason = "ok"
+    # Group contiguous missing indices into minimal ORS batch requests.
+    if missing_indices:
+        if not _ors_enabled():
+            reason = "not_configured"
+        else:
+            runs: list[list[int]] = [[missing_indices[0]]]
+            for idx in missing_indices[1:]:
+                if idx == runs[-1][-1] + 1:
+                    runs[-1].append(idx)
+                else:
+                    runs.append([idx])
+
+            for run in runs:
+                chain = [waypoints[run[0]]] + [waypoints[idx + 1] for idx in run]
+                fetched, run_reason = _fetch_ors_chain(chain)
+                if fetched is not None and len(fetched) == len(run):
+                    for idx, seg in zip(run, fetched):
+                        results[idx] = seg
+                        ROUTE_SEGMENT_CACHE.set(_route_segment_cache_key(waypoints[idx], waypoints[idx + 1]), seg)
+                else:
+                    reason = run_reason
+                    if run_reason == "route_not_found":
+                        for idx in run:
+                            results[idx] = RouteSegmentResponse(
+                                status="unavailable",
+                                coordinates=[],
+                                duration_minutes=None,
+                                distance_meters=None,
+                                provider="none",
+                            )
+                    # Stop issuing further ORS calls in the same request once quota/budget/rate limit is hit.
+                    if run_reason in ("daily_budget_exhausted", "provider_rate_limited", "provider_busy", "budget_unavailable"):
+                        break
+
+    final_segments: list[RouteSegmentResponse] = []
+    for i in range(seg_count):
+        seg = results[i]
+        if seg is None:
+            seg = _build_straight_line_segment(waypoints[i], waypoints[i + 1])
+        final_segments.append(seg)
+
+    summary = _summarize_route_segments(final_segments)
+    has_walking = summary.walking_count > 0
+    has_estimated = summary.straight_line_count > 0
+    if has_walking and has_estimated:
+        provider = "mixed"
+    elif has_walking:
+        provider = "openrouteservice"
+    elif has_estimated:
+        provider = "haversine"
+    else:
+        provider = "none"
+
+    logging.getLogger("uvicorn.error").info(
+        "bars.route segments=%d cache_hits=%d walking=%d estimated=%d unavailable=%d provider=%s reason=%s",
+        seg_count,
+        cache_hits,
+        summary.walking_count,
+        summary.straight_line_count,
+        summary.unavailable_count,
+        provider,
+        reason,
+    )
+
+    return RouteResponse(
+        segments=final_segments,
+        summary=summary,
+        provider=provider,
+        reason=reason,
+        attribution=OPENROUTESERVICE_ATTRIBUTION if has_walking else None,
+    )
+
+
+@router.post("/route", response_model=RouteResponse)
+def get_pedestrian_route(
+    payload: RouteRequest,
+    current_user: User = Depends(get_current_user),
+):
+    """Mutualized pedestrian routing endpoint for web and mobile clients.
+
+    Only accepts public venue coordinates (never user GPS). API key stays server-side.
+    """
+    if len(payload.waypoints) > MAX_ROUTE_WAYPOINTS:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=f"Maximum {MAX_ROUTE_WAYPOINTS} étapes autorisées par calcul d'itinéraire.",
+        )
+    return compute_pedestrian_route(payload.waypoints)
+

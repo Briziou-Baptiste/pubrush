@@ -191,3 +191,55 @@ test('createWalkingRouter handles disabled, walking, NoRoute, and network failur
   });
   assert.equal((await errRouter.fetchRoute(a, b)).status, 'straight_line');
 });
+
+test('createBackendWalkingRouter caches walking segments and falls back cleanly on errors', async () => {
+  const a = { id: 'a', latitude: 43.6045, longitude: 1.444 };
+  const b = { id: 'b', latitude: 43.6062, longitude: 1.4465 };
+  const c = { id: 'c', latitude: 43.608, longitude: 1.4488 };
+  let calls = 0;
+
+  const router = routing.createBackendWalkingRouter({
+    now: () => 1000,
+    fetch: async () => {
+      calls += 1;
+      return {
+        ok: true,
+        json: async () => ({
+          provider: 'openrouteservice',
+          reason: 'ok',
+          attribution: '© openrouteservice by HeiGIT | Data from OpenStreetMap',
+          segments: [
+            {
+              status: 'walking',
+              coordinates: [a, b],
+              distance_meters: 310,
+              duration_minutes: 4,
+              provider: 'openrouteservice',
+            },
+          ],
+        }),
+      };
+    },
+  });
+
+  const first = await router.fetchRoutes([a, b]);
+  assert.equal(calls, 1);
+  assert.equal(first[routing.getRouteSegmentKey(a, b)].status, 'walking');
+  assert.equal(first[routing.getRouteSegmentKey(a, b)].distanceMeters, 310);
+
+  // Exact same pair reuses cache without issuing another network request.
+  const second = await router.fetchRoutes([a, b]);
+  assert.equal(calls, 1);
+  assert.equal(second[routing.getRouteSegmentKey(a, b)].status, 'walking');
+
+  // HTTP error falls back to Haversine straight_line cleanly.
+  const failing = routing.createBackendWalkingRouter({
+    now: () => 1000,
+    fetch: async () => ({ ok: false, status: 503, json: async () => ({}) }),
+  });
+  const fallback = await failing.fetchRoutes([b, c]);
+  const seg = fallback[routing.getRouteSegmentKey(b, c)];
+  assert.equal(seg.status, 'straight_line');
+  assert.ok(seg.distanceMeters > 0);
+  assert.ok(seg.durationMinutes >= 1);
+});

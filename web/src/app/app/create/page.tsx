@@ -117,14 +117,21 @@ function Planner({ user, onSessionLost }: MemberProps) {
     [stops],
   );
 
-  // Fetch real walking routes asynchronously when explicitly enabled
+  // Fetch pedestrian routes via mutualized backend (openrouteservice + Haversine fallback)
   useEffect(() => {
-    if (!WALKING_ROUTING_ENABLED || routePoints.length < 2) return;
+    if (routePoints.length < 2) return;
     const seq = ++routeSeqRef.current;
-    void fetchWalkingRoutes(routePoints).then((map) => {
-      if (routeSeqRef.current !== seq) return;
-      setWalkingSegments(map);
-    });
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => {
+      void fetchWalkingRoutes(routePoints, controller.signal).then((map) => {
+        if (controller.signal.aborted || routeSeqRef.current !== seq) return;
+        setWalkingSegments(map);
+      });
+    }, 150);
+    return () => {
+      window.clearTimeout(timer);
+      controller.abort();
+    };
   }, [routePoints]);
 
   const segments = useMemo<RouteSegment[]>(() => {

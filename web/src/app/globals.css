@@ -54,7 +54,7 @@ body {
     @apply inline-flex min-h-10 cursor-pointer items-center justify-center gap-2 rounded-xl border border-slate-700/90 bg-slate-800/90 px-3.5 py-2 text-sm font-semibold text-slate-100 transition-colors hover:border-slate-600 hover:bg-slate-700/90 disabled:cursor-not-allowed disabled:opacity-50;
   }
   .pr-primary {
-    @apply border-transparent bg-linear-to-r from-rose-600 to-violet-700 text-white shadow-sm shadow-rose-950/40 hover:from-rose-500 hover:to-violet-600;
+    @apply border-transparent bg-linear-to-r from-rose-600 to-violet-700 bg-origin-border text-white shadow-sm shadow-rose-950/40 hover:from-rose-500 hover:to-violet-600;
   }
   .pr-invite {
     @apply border-amber-500/35 bg-amber-500/15 text-amber-200 hover:bg-amber-500/25 hover:text-amber-100;
@@ -70,4 +70,44 @@ body {
 :where(a, button, input, select, textarea):focus-visible {
   outline: 2px solid var(--color-rose-400);
   outline-offset: 2px;
+}
+
+/* Contrôles MapLibre harmonisés avec le thème sombre PubRush */
+.maplibregl-ctrl-group {
+  background: rgb(15 23 42 / 0.94) !important;
+  border: 1px solid rgb(51 65 85 / 0.9) !important;
+  border-radius: 0.75rem !important;
+  box-shadow: 0 8px 24px rgb(2 6 23 / 0.55) !important;
+  overflow: hidden;
+  backdrop-filter: blur(8px);
+}
+
+.maplibregl-ctrl-group button {
+  width: 44px !important;
+  height: 44px !important;
+  background-color: transparent !important;
+  border: 0 !important;
+  color: #f1f5f9 !important;
+  transition: background-color 150ms ease, color 150ms ease;
+}
+
+.maplibregl-ctrl-group button + button {
+  border-top: 1px solid rgb(51 65 85 / 0.8) !important;
+}
+
+.maplibregl-ctrl-group button:hover {
+  background-color: rgb(30 41 59 / 0.95) !important;
+}
+
+.maplibregl-ctrl-group button:focus-visible {
+  outline: 2px solid var(--color-rose-400) !important;
+  outline-offset: -2px !important;
+}
+
+.maplibregl-ctrl-group button .maplibregl-ctrl-icon {
+  filter: invert(1) brightness(1.08);
+}
+
+.maplibregl-ctrl-group button:disabled .maplibregl-ctrl-icon {
+  opacity: 0.35;
 }

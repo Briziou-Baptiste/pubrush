@@ -304,8 +304,158 @@ const defaultRouter = createWalkingRouter({
   sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
 });
 
+export type BackendRouteSegment = {
+  status: "walking" | "straight_line" | "unavailable";
+  coordinates: LatLng[];
+  duration_minutes: number | null;
+  distance_meters: number | null;
+  provider: string;
+};
+
+export type BackendRouteResponse = {
+  segments: BackendRouteSegment[];
+  provider: string;
+  reason: string;
+  attribution: string | null;
+};
+
+/**
+ * Calls the mutualized backend endpoint `POST /api/bars/route` (openrouteservice + Haversine fallback).
+ * Reuses a client-side per-segment cache so reordering or editing stops avoids redundant calls.
+ * Never exposes any provider API key to the browser.
+ */
+export function createBackendWalkingRouter(deps: {
+  fetch: typeof fetch;
+  now: () => number;
+  endpoint?: string;
+}) {
+  const endpoint = deps.endpoint ?? "/api/bars/route";
+  const cache = new Map<string, RouteSegment>();
+  const pending = new Map<string, Promise<Record<string, RouteSegment>>>();
+
+  async function fetchRoutes(
+    points: RoutePoint[],
+    signal?: AbortSignal,
+  ): Promise<Record<string, RouteSegment>> {
+    if (points.length < 2) return {};
+
+    const out: Record<string, RouteSegment> = {};
+    const missingPairs: Array<{ from: RoutePoint; to: RoutePoint; segKey: string; reqKey: string }> = [];
+
+    for (let i = 0; i < points.length - 1; i++) {
+      const from = points[i];
+      const to = points[i + 1];
+      const reqKey = getRouteRequestKey(from, to);
+      const segKey = getRouteSegmentKey(from, to);
+      const cached = cache.get(reqKey);
+      if (cached && deps.now() - cached.fetchedAt < CACHE_TTL_MS) {
+        out[segKey] = cached;
+      } else {
+        if (cached) cache.delete(reqKey);
+        missingPairs.push({ from, to, segKey, reqKey });
+      }
+    }
+
+    if (missingPairs.length === 0) return out;
+
+    const batchKey = points.map((p) => `${Number(p.latitude).toFixed(5)},${Number(p.longitude).toFixed(5)}`).join(";");
+    const existing = pending.get(batchKey);
+    if (existing) {
+      const result = await existing;
+      return { ...out, ...result };
+    }
+
+    const task = (async (): Promise<Record<string, RouteSegment>> => {
+      try {
+        const response = await deps.fetch(endpoint, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          credentials: "same-origin",
+          signal,
+          body: JSON.stringify({
+            waypoints: points.map((p) => ({
+              latitude: Number(p.latitude),
+              longitude: Number(p.longitude),
+            })),
+          }),
+        });
+        if (!response.ok) {
+          throw new Error(`route_http_${response.status}`);
+        }
+        const data = (await response.json()) as BackendRouteResponse;
+        if (!Array.isArray(data?.segments) || data.segments.length !== points.length - 1) {
+          throw new Error("route_invalid_shape");
+        }
+        const fetched: Record<string, RouteSegment> = {};
+        const now = deps.now();
+        for (let i = 0; i < data.segments.length; i++) {
+          const from = points[i];
+          const to = points[i + 1];
+          const raw = data.segments[i];
+          const reqKey = getRouteRequestKey(from, to);
+          const segKey = getRouteSegmentKey(from, to);
+          const validStatus =
+            raw.status === "walking" || raw.status === "straight_line" || raw.status === "unavailable"
+              ? raw.status
+              : "straight_line";
+          const seg: RouteSegment =
+            validStatus === "unavailable"
+              ? {
+                  status: "unavailable",
+                  coordinates: [],
+                  durationMinutes: null,
+                  distanceMeters: null,
+                  requestKey: reqKey,
+                  fetchedAt: now,
+                }
+              : {
+                  status: validStatus,
+                  coordinates: Array.isArray(raw.coordinates) && raw.coordinates.length >= 2
+                    ? raw.coordinates.map((c) => ({ latitude: Number(c.latitude), longitude: Number(c.longitude) }))
+                    : [from, to],
+                  durationMinutes: validMetric(raw.duration_minutes) ? raw.duration_minutes : getStraightLineWalkingMinutes(from, to),
+                  distanceMeters: validMetric(raw.distance_meters) ? raw.distance_meters : Math.round(getHaversineDistanceKm(from, to) * 1000),
+                  requestKey: reqKey,
+                  fetchedAt: now,
+                };
+          // Cache only real walking routes so temporary Haversine fallbacks can recover later.
+          if (seg.status === "walking") {
+            if (cache.size >= CACHE_MAX_SIZE) cache.delete(cache.keys().next().value!);
+            cache.set(reqKey, seg);
+          }
+          fetched[segKey] = seg;
+        }
+        return fetched;
+      } catch {
+        const fallbackMap: Record<string, RouteSegment> = {};
+        const now = deps.now();
+        for (const pair of missingPairs) {
+          fallbackMap[pair.segKey] = buildStraightLineSegment(pair.from, pair.to, now);
+        }
+        return fallbackMap;
+      }
+    })();
+
+    pending.set(batchKey, task);
+    try {
+      const resolved = await task;
+      return { ...out, ...resolved };
+    } finally {
+      pending.delete(batchKey);
+    }
+  }
+
+  return { fetchRoutes };
+}
+
+const defaultBackendRouter = createBackendWalkingRouter({
+  fetch: (...args) => fetch(...args),
+  now: Date.now,
+});
+
 export const fetchWalkingRoute = defaultRouter.fetchRoute;
-export const fetchWalkingRoutes = defaultRouter.fetchRoutes;
+export const fetchWalkingRoutes = (points: RoutePoint[], signal?: AbortSignal) =>
+  defaultBackendRouter.fetchRoutes(points, signal);
 
 function totalRouteDistance(order: LatLng[]): number {
   let sum = 0;

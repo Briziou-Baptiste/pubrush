@@ -110,12 +110,19 @@ function Planned({ id, user, onSessionLost }: MemberProps & { id: string }) {
   );
 
   useEffect(() => {
-    if (!WALKING_ROUTING_ENABLED || routePoints.length < 2) return;
+    if (routePoints.length < 2) return;
     const seq = ++routeSeqRef.current;
-    void fetchWalkingRoutes(routePoints).then((map) => {
-      if (routeSeqRef.current !== seq) return;
-      setWalkingSegments(map);
-    });
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => {
+      void fetchWalkingRoutes(routePoints, controller.signal).then((map) => {
+        if (controller.signal.aborted || routeSeqRef.current !== seq) return;
+        setWalkingSegments(map);
+      });
+    }, 150);
+    return () => {
+      window.clearTimeout(timer);
+      controller.abort();
+    };
   }, [routePoints]);
 
   const segments = useMemo<RouteSegment[]>(() => {
@@ -435,45 +442,37 @@ function Planned({ id, user, onSessionLost }: MemberProps & { id: string }) {
             </section>
           )}
 
-          <div className="grid items-start gap-4 lg:grid-cols-[minmax(0,1.25fr)_minmax(0,1fr)]">
-            {/* Left column: Chronological route timeline */}
-            <section className="pr-card flex flex-col gap-3">
-              <div className="flex items-center justify-between gap-2">
-                <h2 className="flex items-center gap-2 text-base font-bold text-white">
-                  <Route size={16} className="text-rose-400" aria-hidden /> Parcours
-                </h2>
-                <Button
-                  type="button"
-                  size="sm"
-                  variant="outline"
-                  disabled={busy || detail.stops.length >= 50}
-                  onClick={() => setTargetStop("add")}
-                >
-                  <Plus size={14} aria-hidden /> Ajouter une étape
-                </Button>
-              </div>
-              <RouteTimeline
-                stops={orderedStops}
-                segments={segments}
-                mode="planned"
-                busy={busy}
-                highlightedKey={highlightedKey}
-                onHighlight={setHighlightedKey}
-                onReplace={(stop) => setTargetStop(Number(stop.id))}
-              />
-            </section>
+          <div className="grid items-start gap-4 lg:grid-cols-[minmax(0,1fr)_minmax(0,1.25fr)]">
+            {/* Left column on desktop: Route timeline + Planning/Invitations.
+                On mobile: Planning/Invitations appear first, before the map. */}
+            <div className="flex flex-col gap-4 lg:order-1">
+              <section className="pr-card order-2 flex flex-col gap-3 lg:order-1">
+                <div className="flex items-center justify-between gap-2">
+                  <h2 className="flex items-center gap-2 text-base font-bold text-white">
+                    <Route size={16} className="text-rose-400" aria-hidden /> Parcours
+                  </h2>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    disabled={busy || detail.stops.length >= 50}
+                    onClick={() => setTargetStop("add")}
+                  >
+                    <Plus size={14} aria-hidden /> Ajouter une étape
+                  </Button>
+                </div>
+                <RouteTimeline
+                  stops={orderedStops}
+                  segments={segments}
+                  mode="planned"
+                  busy={busy}
+                  highlightedKey={highlightedKey}
+                  onHighlight={setHighlightedKey}
+                  onReplace={(stop) => setTargetStop(Number(stop.id))}
+                />
+              </section>
 
-            {/* Right column: Interactive map + Compact Tabs */}
-            <div className="flex flex-col gap-4">
-              <PlanningMap
-                stops={orderedStops}
-                segments={segments}
-                highlightedKey={highlightedKey}
-                onHighlight={setHighlightedKey}
-                heightClassName="h-[300px] sm:h-[340px]"
-              />
-
-              <Tabs defaultValue="schedule" className="pr-card">
+              <Tabs defaultValue="schedule" className="pr-card order-1 lg:order-2">
                 <TabsList className="grid w-full grid-cols-2">
                   <TabsTrigger value="schedule">
                     <CalendarDays size={13} aria-hidden /> Planification
@@ -540,6 +539,17 @@ function Planned({ id, user, onSessionLost }: MemberProps & { id: string }) {
                   </Button>
                 </TabsContent>
               </Tabs>
+            </div>
+
+            {/* Right column on desktop: Large sticky map */}
+            <div className="lg:sticky lg:top-20 lg:order-2">
+              <PlanningMap
+                stops={orderedStops}
+                segments={segments}
+                highlightedKey={highlightedKey}
+                onHighlight={setHighlightedKey}
+                heightClassName="h-[340px] sm:h-[400px] lg:h-[580px]"
+              />
             </div>
           </div>
 
