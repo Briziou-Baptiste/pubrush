@@ -314,6 +314,8 @@ async function main() {
       await hostPage.setViewportSize({ width: 390, height: 844 });
       await hostPage.screenshot({path: join(process.env.PUBRUSH_SHOTS, 'pubrush-admissions-recette-390.png'), fullPage:true});
     }
+    await hostPage.getByRole('link', { name: 'Retour au barathon', exact: true }).click();
+    await hostPage.waitForURL(WEB + `/app/planned/${recipeEvent.id}`);
     console.log('PASS WEB-RECIPE-001: member admission, pending cookie resume, live queue, approval, open preview and unchanged member identity');
   } finally { await hostBrowser.close(); await memberBrowser.close(); }
   const guestContext = await context();

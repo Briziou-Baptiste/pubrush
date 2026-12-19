@@ -41,6 +41,7 @@ import {
   pruneExpiredWalkingSegments,
   ROUTE_REFRESH_MS,
   type RoutePoint,
+  type LatLng,
   type RouteSegment,
 } from "@/lib/barathon/routing";
 import type { BarathonDetail } from "@/lib/barathon/types";
@@ -67,7 +68,13 @@ function Planned({ id, user, onSessionLost }: MemberProps & { id: string }) {
   const [busy, setBusy] = useState(false);
   const [startConfig, setStartConfig] = useState<StartConfig>();
   const [assignments, setAssignments] = useState<Record<number, number>>({});
-  const [targetStop, setTargetStop] = useState<number | "add" | null>(null);
+  const [targetStop, setSearchTarget] = useState<number | "add" | null>(null);
+  const [localPosition, setLocalPosition] = useState<LatLng | null>(null);
+  const [viewportCenter, setViewportCenter] = useState<LatLng | null>(null);
+  function setTargetStop(target: number | "add" | null) {
+    setLocalPosition(null);
+    setSearchTarget(target);
+  }
   const [confirmStart, setConfirmStart] = useState<"simple" | "roles" | null>(null);
   const [highlightedKey, setHighlightedKey] = useState<string | null>(null);
   const [walkingSegments, setWalkingSegments] = useState<Record<string, RouteSegment>>({});
@@ -563,6 +570,8 @@ function Planned({ id, user, onSessionLost }: MemberProps & { id: string }) {
               <PlanningMap
                 stops={orderedStops}
                 segments={segments}
+                localPosition={targetStop !== null ? localPosition : null}
+                onViewportChange={setViewportCenter}
                 highlightedKey={highlightedKey}
                 onHighlight={setHighlightedKey}
                 heightClassName="h-[340px] sm:h-[400px] lg:h-[580px]"
@@ -589,6 +598,9 @@ function Planned({ id, user, onSessionLost }: MemberProps & { id: string }) {
                 </Button>
               </div>
               <VenueSearch
+                key={String(targetStop)}
+                viewportCenter={viewportCenter}
+                onLocalPositionChange={setLocalPosition}
                 onSessionLost={onSessionLost}
                 disabled={busy}
                 disableDuplicates={targetStop === "add"}

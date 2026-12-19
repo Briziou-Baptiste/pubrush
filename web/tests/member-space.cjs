@@ -72,7 +72,8 @@ async function memberSpace({ WEB, context, account, barathon, request, staff }) 
     await responsive(page, 'participants');
     await link('Retour à l’accueil').click();
     await heading('Mes barathons').waitFor();
-    await page.goto(WEB + '/participants?barathon=999999');
+    await page.goto(WEB + '/participants?barathon=999999&from=https%3A%2F%2Fexample.invalid');
+    assert.equal(await link('Retour à l’accueil').getAttribute('href'), '/app');
     await page.locator('option:checked').waitFor({ state: 'attached' });
     assert.equal(await page.getByRole('combobox', { name: 'Barathon' }).inputValue(), '');
     assert.equal(await page.getByRole('button', { name: 'Régénérer le code' }).count(), 0);

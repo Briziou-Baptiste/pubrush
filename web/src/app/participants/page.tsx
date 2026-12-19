@@ -55,7 +55,7 @@ function BarathonPicker({ user, onSessionLost }: MemberProps) {
   }, [user.id, onSessionLost]);
 
   return <main className="pr-content max-w-3xl">
-    <Link href={returnHref} className="inline-flex min-h-11 items-center text-sm font-semibold text-slate-300 hover:text-white">← Retour {returnHref === "/app" ? "à l’accueil" : returnHref === "/profile" ? "au profil" : returnHref === "/app/create" ? "à la création" : "au barathon"}</Link>
+    <Link href={returnHref} className="inline-flex min-h-11 items-center text-sm font-semibold text-slate-300 hover:text-white gap-1"><span aria-hidden="true">←</span> Retour {returnHref === "/app" ? "à l’accueil" : returnHref === "/profile" ? "au profil" : returnHref === "/app/create" ? "à la création" : "au barathon"}</Link>
     <p className="pr-kicker">Mes barathons</p>
     <h1 className="pr-title mt-2 mb-7">Participants</h1>
     {failed ? <p role="alert">Impossible de charger tes barathons.</p>

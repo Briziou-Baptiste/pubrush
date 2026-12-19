@@ -29,3 +29,8 @@ La recette indépendante reste subordonnée à une CI verte et à la vérificati
 - Chromium : routage simulé, nouveau scénario admissions membre (reprise, approbation, identité inchangée), planification avec suggestions clavier et pilotage actif PASS ; arrêt pendant la navigation membre (clic expiré).
 - C1 : nom accessible explicite du logo et assertion de sa véritable destination, précision du diagnostic de test ; ajustement exact du test d’invariant CI au chemin des captures synthétiques, sans élargir les actions ni les permissions.
 - Preuve avant : artefact `pubrush-active-captures` du run 50486853218 (HEAD 65ba2a8, arbre strictement identique à 3de192e), captures actif desktop et mobile.
+
+## CI C1 50491823807 et ajustement C2
+
+- Backend applicatif + invariants de déploiement, PostgreSQL, mobile et détection de livraison : PASS ; EAS skipped. Chromium a confirmé le parcours membre, la reprise, la file live, la planification et le pilotage actif. Timeout identifié précisément sur le nouveau lien de retour : symbole flèche inclus dans le nom accessible attendu. C2 masque cette décoration aux technologies d’assistance.
+- C2 : le recentrage de géolocalisation est également câblé sur la carte de modification planifiée (position locale effacée à la fermeture de la recherche), et non uniquement à la création. Test backend ciblé supplémentaire : notification WSS après retrait à un participant non gestionnaire, PASS. Vérification TypeScript web : PASS.
