@@ -29,17 +29,18 @@ import {
   formatDistance,
   formatWalkingMinutes,
   getRouteSegmentKey,
+  pruneExpiredWalkingSegments,
+  ROUTE_REFRESH_MS,
   isSameVenue,
   optimizeStopOrder,
   summarizeRoute,
-  WALKING_ROUTING_ENABLED,
   type LatLng,
   type RoutePoint,
   type RouteSegment,
 } from "@/lib/barathon/routing";
 import type { BarathonDetail } from "@/lib/barathon/types";
 import { localInputToUtcIso, parseLocalDateTimeValue } from "@/lib/dateTime";
-import { WebApiError } from "@/lib/webSession";
+import { sessionHeaders, WebApiError } from "@/lib/webSession";
 
 type Stop = Venue & { key: number };
 type Mode = NonNullable<BarathonDetail["invitation_mode"]>;
@@ -113,19 +114,37 @@ function Planner({ user, onSessionLost }: MemberProps) {
         id: String(stop.key),
         latitude: stop.latitude,
         longitude: stop.longitude,
+        stopType: stop.stop_type,
       })),
     [stops],
   );
 
-  // Fetch real walking routes asynchronously when explicitly enabled
+  // Fetch pedestrian routes via mutualized backend (openrouteservice + Haversine fallback)
   useEffect(() => {
-    if (!WALKING_ROUTING_ENABLED || routePoints.length < 2) return;
+    if (routePoints.length < 2) return;
     const seq = ++routeSeqRef.current;
-    void fetchWalkingRoutes(routePoints).then((map) => {
-      if (routeSeqRef.current !== seq) return;
-      setWalkingSegments(map);
-    });
-  }, [routePoints]);
+    const controller = new AbortController();
+    const loadRoutes = () => {
+      setWalkingSegments(pruneExpiredWalkingSegments);
+      void fetchWalkingRoutes(routePoints, {
+        signal: controller.signal,
+        getHeaders: () => sessionHeaders(new AbortController(), user.id),
+      }).then((map) => {
+        if (controller.signal.aborted || routeSeqRef.current !== seq) return;
+        setWalkingSegments(map);
+      });
+    };
+    const timer = window.setTimeout(loadRoutes, 150);
+    const refresh = window.setInterval(loadRoutes, ROUTE_REFRESH_MS);
+    const resume = () => { if (!document.hidden) loadRoutes(); };
+    document.addEventListener("visibilitychange", resume);
+    return () => {
+      window.clearTimeout(timer);
+      window.clearInterval(refresh);
+      document.removeEventListener("visibilitychange", resume);
+      controller.abort();
+    };
+  }, [routePoints, user.id]);
 
   const segments = useMemo<RouteSegment[]>(() => {
     if (routePoints.length < 2) return [];

@@ -756,6 +756,8 @@ export default function ActiveBarathonScreen() {
     <View style={styles.safeArea}>
       <View style={styles.container}>
           <ActiveBarathonMap
+            barathonId={barathon.id}
+            attributionBottom={bottomHeight + insets.bottom + 16}
             initialRegion={initialRegion}
             currentLocation={tracking.state.currentLocation}
             visitedPath={tracking.state.visitedPath}

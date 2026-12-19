@@ -14,6 +14,7 @@ import RoutingAttribution from '../components/RoutingAttribution';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
+  AppState,
   Alert,
   Modal,
   ScrollView,
@@ -43,12 +44,14 @@ import { fetchBarsSearch, fetchNearbyBarsWithDiagnostics, fetchMapFilters, Nearb
 import { getAccessToken } from '../../../lib/authStorage';
 import {
   getRouteSegmentKey,
+  pruneExpiredWalkingSegments,
+  ROUTE_REFRESH_MS,
   getRouteLabel,
-  fetchWalkingRoutesInParallel,
   RouteSegment,
   getRouteMidpoint,
   optimizeStopOrder,
 } from '../services/routing.service';
+import { fetchBackendWalkingRoutes } from '../services/backendRouting.service';
 
 type SelectedPoint = {
   id: string;
@@ -152,20 +155,28 @@ export default function CreateBarathonMapScreen() {
     }
 
     // Debounce route queries by 250ms to prevent request storms and 429 errors
-    const debounceTimer = setTimeout(async () => {
+    const controller = new AbortController();
+    const loadRoutes = async () => {
+      setRouteSegments(pruneExpiredWalkingSegments);
       try {
-        const updated = await fetchWalkingRoutesInParallel(points);
+        const updated = await fetchBackendWalkingRoutes(points, { signal: controller.signal });
         if (active) {
           setRouteSegments(updated);
         }
       } catch (err) {
-        console.error('[CreateMap] Failed to load routes in parallel:', err);
+        console.error('[CreateMap] Failed to load backend routes:', err);
       }
-    }, 250);
+    };
+    const debounceTimer = setTimeout(loadRoutes, 250);
+    const refresh = setInterval(loadRoutes, ROUTE_REFRESH_MS);
+    const resume = AppState.addEventListener('change', state => { if (state === 'active') void loadRoutes(); });
 
     return () => {
       active = false;
+      controller.abort();
       clearTimeout(debounceTimer);
+      clearInterval(refresh);
+      resume.remove();
     };
   }, [points]);
 
@@ -1105,7 +1116,7 @@ export default function CreateBarathonMapScreen() {
         maxHeight: Math.min(360, Math.max(190, windowHeight - headerHeight - insets.top - topHeight - insets.bottom - 100)),
       }]} onLayout={event => setSheetHeight(event.nativeEvent.layout.height)}
         collapsed={isRouteListCollapsed} onCollapsedChange={collapsed => { setIsRouteListCollapsed(collapsed); if (!collapsed) setSelectedSuggestion(null); }} count={points.length}
-        attribution={<RoutingAttribution />}>
+        attribution={<RoutingAttribution hasWalkingRoute={Object.values(routeSegments).some(s => s.status === 'walking')} />}>
         <View style={[styles.sheetHeader, { flexWrap: 'wrap' }]}>
           <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
             {points.length <= 1 && suggestions.length >= 2 && (

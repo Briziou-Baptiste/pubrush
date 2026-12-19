@@ -138,6 +138,43 @@ function updateMarkerHighlights(
   }
 }
 
+function enhanceDarkBasemapReadability(map: MapLibreMap): void {
+  const style = map.getStyle();
+  if (!style || !Array.isArray(style.layers)) return;
+
+  for (const layer of style.layers) {
+    if (!layer || !("id" in layer)) continue;
+    const id = layer.id.toLowerCase();
+    // Skip PubRush overlay layers
+    if (id.startsWith("pubrush-")) continue;
+
+    try {
+      if (layer.type === "line" && (id.includes("road") || id.includes("street") || id.includes("path") || id.includes("pedestrian") || id.includes("bridge") || id.includes("highway") || id.includes("tunnel"))) {
+        if (id.includes("casing") || id.includes("outline")) {
+          map.setPaintProperty(layer.id, "line-color", "#1e293b");
+          map.setPaintProperty(layer.id, "line-opacity", 0.9);
+        } else if (id.includes("minor") || id.includes("service") || id.includes("street") || id.includes("path") || id.includes("pedestrian")) {
+          map.setPaintProperty(layer.id, "line-color", "#475569");
+          map.setPaintProperty(layer.id, "line-opacity", 0.9);
+        } else if (id.includes("secondary") || id.includes("tertiary")) {
+          map.setPaintProperty(layer.id, "line-color", "#64748b");
+          map.setPaintProperty(layer.id, "line-opacity", 0.95);
+        } else if (id.includes("primary") || id.includes("trunk") || id.includes("motorway")) {
+          map.setPaintProperty(layer.id, "line-color", "#94a3b8");
+          map.setPaintProperty(layer.id, "line-opacity", 0.95);
+        }
+      } else if (layer.type === "symbol" && (id.includes("road") || id.includes("street") || id.includes("label") || id.includes("place") || id.includes("name") || id.includes("highway"))) {
+        map.setPaintProperty(layer.id, "text-color", id.includes("road") || id.includes("street") || id.includes("highway") ? "#e2e8f0" : "#f1f5f9");
+        map.setPaintProperty(layer.id, "text-halo-color", "rgba(9, 13, 24, 0.92)");
+        map.setPaintProperty(layer.id, "text-halo-width", 1.5);
+        map.setPaintProperty(layer.id, "text-opacity", 0.95);
+      }
+    } catch {
+      // Ignore individual layer style properties unsupported by MapLibre for that layer type.
+    }
+  }
+}
+
 export default function PlanningMap({
   stops,
   candidates = [],
@@ -279,6 +316,7 @@ export default function PlanningMap({
 
         mapInstance.on("load", () => {
           if (cancelled || !mapInstance) return;
+          enhanceDarkBasemapReadability(mapInstance);
           if (!mapInstance.getSource(WALKING_SOURCE_ID)) {
             mapInstance.addSource(WALKING_SOURCE_ID, {
               type: "geojson",
@@ -764,12 +802,12 @@ export default function PlanningMap({
             <>
               <span>·</span>
               <a
-                href="https://routing.openstreetmap.de/about.html"
+                href="https://openrouteservice.org/"
                 target="_blank"
                 rel="noopener noreferrer"
                 className="text-slate-400 underline decoration-slate-600 underline-offset-2 hover:text-slate-200"
               >
-                OSRM / FOSSGIS
+                © openrouteservice by HeiGIT
               </a>
             </>
           )}

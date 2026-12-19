@@ -67,7 +67,7 @@ function screen(fetchNearby, platform = 'ios', initial = [center]) {
       });
     },
   };
-  const RN = { StyleSheet: { create: x => x }, Platform: { OS: platform },
+  const RN = { AppState: { addEventListener: () => ({ remove() {} }) }, StyleSheet: { create: x => x }, Platform: { OS: platform },
     useWindowDimensions: () => ({ width: 390, height: 844 }), Keyboard: { dismiss() {} }, Alert: { alert() {} },
     ...Object.fromEntries(['View','Text','TextInput','TouchableOpacity','ScrollView','Modal','KeyboardAvoidingView','ActivityIndicator'].map(x => [x, x])) };
   const navigation = { getState: () => ({ routes: [] }), dispatch() {} };
@@ -87,7 +87,8 @@ function screen(fetchNearby, platform = 'ios', initial = [center]) {
     '../../home/hooks/useUserLocation': { useUserLocation: () => ({ location, permissionGranted: false }) },
     '../../../lib/api': { fetchNearbyBarsWithDiagnostics: fetchNearby, fetchMapFilters: async () => [], fetchBarsSearch: async () => [] },
     '../../../lib/authStorage': { getAccessToken: async () => 'test-token' },
-    '../services/routing.service': { ...load('features/create_barathon/services/routing.service.ts'), fetchWalkingRoutesInParallel: async () => ({}) },
+    '../services/routing.service': { ...load('features/create_barathon/services/routing.service.ts') },
+    '../services/backendRouting.service': { fetchBackendWalkingRoutes: async () => ({}) },
   }).default;
   function environment(fn) {
     const oldRAF = global.requestAnimationFrame, oldCancel = global.cancelAnimationFrame, oldInfo = console.info;

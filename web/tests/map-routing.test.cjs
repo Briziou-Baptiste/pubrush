@@ -191,3 +191,160 @@ test('createWalkingRouter handles disabled, walking, NoRoute, and network failur
   });
   assert.equal((await errRouter.fetchRoute(a, b)).status, 'straight_line');
 });
+
+test('createBackendWalkingRouter caches walking segments and falls back cleanly on errors', async () => {
+  const a = { id: 'a', latitude: 43.6045, longitude: 1.444 };
+  const b = { id: 'b', latitude: 43.6062, longitude: 1.4465 };
+  const c = { id: 'c', latitude: 43.608, longitude: 1.4488 };
+  let calls = 0;
+
+  const router = routing.createBackendWalkingRouter({
+    now: () => 1000,
+    fetch: async () => {
+      calls += 1;
+      return {
+        ok: true,
+        json: async () => ({
+          provider: 'openrouteservice',
+          reason: 'ok',
+          attribution: '© openrouteservice by HeiGIT | Data from OpenStreetMap',
+          segments: [
+            {
+              status: 'walking',
+              coordinates: [a, b],
+              distance_meters: 310,
+              duration_minutes: 4,
+              provider: 'openrouteservice',
+            },
+          ],
+        }),
+      };
+    },
+  });
+
+  const first = await router.fetchRoutes([a, b]);
+  assert.equal(calls, 1);
+  assert.equal(first[routing.getRouteSegmentKey(a, b)].status, 'walking');
+  assert.equal(first[routing.getRouteSegmentKey(a, b)].distanceMeters, 310);
+
+  // Exact same pair reuses cache without issuing another network request.
+  const second = await router.fetchRoutes([a, b]);
+  assert.equal(calls, 1);
+  assert.equal(second[routing.getRouteSegmentKey(a, b)].status, 'walking');
+
+  // HTTP error falls back to Haversine straight_line cleanly.
+  const failing = routing.createBackendWalkingRouter({
+    now: () => 1000,
+    fetch: async () => ({ ok: false, status: 503, json: async () => ({}) }),
+  });
+  const fallback = await failing.fetchRoutes([b, c]);
+  const seg = fallback[routing.getRouteSegmentKey(b, c)];
+  assert.equal(seg.status, 'straight_line');
+  assert.ok(seg.distanceMeters > 0);
+  assert.ok(seg.durationMinutes >= 1);
+});
+
+test('createBackendWalkingRouter sends CSRF header, coalesces safely across distinct IDs and aborts', async () => {
+  const a1 = { id: 'first-a', latitude: 43.6045, longitude: 1.444 };
+  const b1 = { id: 'first-b', latitude: 43.6062, longitude: 1.4465 };
+  const a2 = { id: 'second-a', latitude: 43.6045, longitude: 1.444 };
+  const b2 = { id: 'second-b', latitude: 43.6062, longitude: 1.4465 };
+
+  let release;
+  let calls = 0;
+  let seenHeaders = null;
+  let seenBody = null;
+  let boundSignal = 'unset';
+
+  const router = routing.createBackendWalkingRouter({
+    now: () => 1000,
+    fetch: async (_url, init) => {
+      calls += 1;
+      seenHeaders = init.headers;
+      seenBody = JSON.parse(init.body);
+      boundSignal = init.signal;
+      await new Promise((r) => { release = r; });
+      return {
+        ok: true,
+        json: async () => ({
+          provider: 'openrouteservice',
+          reason: 'ok',
+          attribution: '© openrouteservice by HeiGIT | Data from OpenStreetMap',
+          segments: [
+            {
+              status: 'walking',
+              coordinates: [a1, b1],
+              distance_meters: 350,
+              duration_minutes: 5,
+              provider: 'openrouteservice',
+            },
+          ],
+        }),
+      };
+    },
+  });
+
+  const c1 = new AbortController();
+  const c2 = new AbortController();
+
+  const p1 = router.fetchRoutes([a1, b1], {
+    signal: c1.signal,
+    getHeaders: async () => ({ 'X-CSRF-Token': 'csrf-123' }),
+  });
+  const p2 = router.fetchRoutes([a2, b2], {
+    signal: c2.signal,
+    getHeaders: async () => ({ 'X-CSRF-Token': 'csrf-123' }),
+  });
+
+  // Allow async getHeaders() to resolve and start the single in-flight fetch.
+  await Promise.resolve();
+  await Promise.resolve();
+  c1.abort();
+  release();
+
+  const [res1, res2] = await Promise.all([p1, p2]);
+  assert.equal(calls, 1);
+  assert.equal(seenHeaders['X-CSRF-Token'], 'csrf-123');
+  assert.notEqual(boundSignal, c1.signal);
+  assert.notEqual(boundSignal, c2.signal);
+  assert.equal(boundSignal.aborted, false);
+  assert.equal(seenBody.waypoints.length, 2);
+  assert.deepEqual(res1, {});
+  assert.equal(res2[routing.getRouteSegmentKey(a2, b2)].status, 'walking');
+  assert.equal(res2[routing.getRouteSegmentKey(a2, b2)].distanceMeters, 350);
+});
+
+
+test('same persisted stop IDs with changed coordinates never coalesce or republish stale geometry', async () => {
+  const routingModule = routing;
+  const before = [{id: '1', latitude: 43.60, longitude: 1.44}, {id: '2', latitude: 43.61, longitude: 1.45}];
+  const after = [before[0], {...before[1], latitude: 43.65}];
+  let release;
+  const delayed = new Promise(resolve => { release = resolve; });
+  let calls = 0;
+  const router = routingModule.createBackendWalkingRouter({
+    now: () => 1000,
+    fetch: async (_url, init) => {
+      const points = JSON.parse(init.body).waypoints;
+      if (++calls === 1) await delayed;
+      return {ok: true, json: async () => ({segments: [{status: 'walking', coordinates: points, duration_minutes: 4, distance_meters: 310}]})};
+    },
+  });
+  const controller = new AbortController();
+  const first = router.fetchRoutes(before, {barathonId: 12, stopIds: [1,2], signal: controller.signal});
+  controller.abort();
+  const second = router.fetchRoutes(after, {barathonId: 12, stopIds: [1,2]});
+  release();
+  await first;
+  const result = await second;
+  assert.equal(calls, 2);
+  assert.equal(result[routingModule.getRouteSegmentKey(...after)].coordinates.at(-1).latitude, after[1].latitude);
+  assert.equal(result[routingModule.getRouteSegmentKey(...before)], undefined);
+});
+
+test('walking display expires locally even when ORS is disabled during an open page', () => {
+  const walking = { status: 'walking', fetchedAt: 1000 };
+  const fallback = { status: 'straight_line', fetchedAt: 1000 };
+  assert.deepEqual(routing.pruneExpiredWalkingSegments({ walking, fallback }, 300999), { walking, fallback });
+  assert.deepEqual(routing.pruneExpiredWalkingSegments({ walking, fallback }, 301000), { fallback });
+});

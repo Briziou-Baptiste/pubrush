@@ -115,7 +115,7 @@ def submit_on_db(db, code, key, username="Concurrent"):
 def test_postgres_migration_preserves_code_and_old_participant(postgres_invites):
     engine, old_id = postgres_invites
     with Session(engine) as db:
-        assert db.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "c3f19e8a7b62"
+        assert db.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "d8f42a19c7e3"
         old = db.get(Barathon, old_id)
         assert (old.invitation_mode, old.join_code, old.invitation_revision) == ("open_code", "RUSH-OLD", 0)
         assert [p.user.username for p in old.participants] == ["legacy"]
@@ -356,3 +356,52 @@ print(json.dumps(b.try_acquire()))'''
     finally:
         with engine.begin() as conn:
             conn.execute(text("ALTER TABLE unavailable_budget RENAME TO places_provider_daily_budgets"))
+
+
+def test_ors_rolling_quota_and_public_proof_survive_midnight_restart_and_concurrency(postgres_invites, monkeypatch):
+    import json
+    import subprocess
+    import sys
+    from datetime import datetime, timezone
+    from unittest.mock import patch
+    from app import db as database
+    from app.api.routes import bars
+    from app.schemas import BarSearchResult
+
+    engine, _ = postgres_invites
+    monkeypatch.setattr(database, "engine", engine)
+    venue = BarSearchResult(name="Synthetic public venue", latitude=43.6, longitude=1.44, stop_type="bar")
+    bars._set_osm_public_source(venue, "N", 123, "amenity", "bar")
+    bars._register_public_venues([venue])
+    stamp = datetime(2026, 12, 18, 23, 59, tzinfo=timezone.utc).timestamp()
+    start = Barrier(8, timeout=5)
+
+    def reserve():
+        start.wait()
+        return bars.reserve_ors_call(3, 10, now=stamp)
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        results = list(pool.map(lambda _: reserve(), range(8)))
+    assert sum(allowed for allowed, _ in results) == 3
+    assert sum(reason == "daily_budget_exhausted" for _, reason in results) == 5
+    assert bars.reserve_ors_call(3, 10, now=stamp+120) == (False, "daily_budget_exhausted")
+    # A fresh interpreter has neither routing nor search caches and uses the same durable tables.
+    code = f'''from app.api.routes.bars import RouteCoord, _verified_public_coordinates, reserve_ors_call
+import json
+print(json.dumps([bool(_verified_public_coordinates([RouteCoord(latitude=43.6,longitude=1.44)])), reserve_ors_call(3,10,now={stamp+120})]))'''
+    result = subprocess.run([sys.executable, "-c", code], cwd=ROOT, check=True, capture_output=True, text=True,
+                            timeout=15, env={**os.environ, "DATABASE_URL": engine.url.render_as_string(hide_password=False)})
+    assert json.loads(result.stdout.strip().splitlines()[-1]) == [True, [False, "daily_budget_exhausted"]]
+    assert bars.reserve_ors_call(3, 1, now=stamp+86401) == (True, "ok")
+    assert bars.reserve_ors_call(3, 1, now=stamp+86402) == (False, "provider_rate_limited")
+    assert bars.reserve_ors_call(3, 1, now=stamp+86462) == (True, "ok")
+    # Storage loss fails closed before any ORS request even with admissible coordinates.
+    with engine.begin() as conn:
+        conn.execute(text("ALTER TABLE places_provider_rolling_budgets RENAME TO unavailable_rolling_budget"))
+    try:
+        budget = bars.PROVIDER_BUDGETS["openrouteservice"]
+        budget.reset()
+        assert budget.try_acquire() == (False, "budget_unavailable")
+    finally:
+        with engine.begin() as conn:
+            conn.execute(text("ALTER TABLE unavailable_rolling_budget RENAME TO places_provider_rolling_budgets"))

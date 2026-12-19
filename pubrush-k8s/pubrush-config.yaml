@@ -11,4 +11,5 @@ data:
   SMTP_FROM: "noreply@pubrush.com"
   PHOTO_MYSTERY_ENABLED: "false"
   PHOTO_MYSTERY_ALLOWLIST: ""
+  OPENROUTESERVICE_ENABLED: "false"
 

@@ -11,7 +11,7 @@ const buttonVariants = cva(
         default:
           "border border-slate-700/90 bg-slate-800/90 text-slate-100 hover:border-slate-600 hover:bg-slate-700/90",
         primary:
-          "border border-transparent bg-linear-to-r from-rose-600 to-violet-700 text-white shadow-sm shadow-rose-950/50 hover:from-rose-500 hover:to-violet-600",
+          "border border-transparent bg-linear-to-r from-rose-600 to-violet-700 bg-origin-border text-white shadow-sm shadow-rose-950/50 hover:from-rose-500 hover:to-violet-600",
         invite:
           "border border-amber-500/35 bg-amber-500/15 text-amber-200 hover:bg-amber-500/25 hover:text-amber-100",
         destructive:
@@ -25,7 +25,7 @@ const buttonVariants = cva(
         default: "min-h-10 px-3.5 py-2",
         sm: "min-h-8 rounded-lg px-2.5 py-1 text-xs",
         lg: "min-h-11 px-5 py-2.5 text-sm",
-        icon: "h-9 w-9 p-0",
+        icon: "h-11 w-11 p-0 sm:h-9 sm:w-9",
       },
     },
     defaultVariants: {

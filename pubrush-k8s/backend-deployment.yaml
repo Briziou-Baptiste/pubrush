@@ -112,6 +112,19 @@ spec:
               name: pubrush-config
               key: PHOTO_MYSTERY_ALLOWLIST
               optional: true
+        # 6. Routage piéton mutualisé (openrouteservice désactivé par défaut tant que non validé)
+        - name: OPENROUTESERVICE_ENABLED
+          valueFrom:
+            configMapKeyRef:
+              name: pubrush-config
+              key: OPENROUTESERVICE_ENABLED
+              optional: true
+        - name: OPENROUTESERVICE_API_KEY
+          valueFrom:
+            secretKeyRef:
+              name: pubrush-secrets
+              key: OPENROUTESERVICE_API_KEY
+              optional: true
         resources:
           requests:
             cpu: 100m

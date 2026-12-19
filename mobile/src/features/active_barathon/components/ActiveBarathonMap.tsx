@@ -1,14 +1,18 @@
 import { memo, useEffect, useRef, useState } from 'react';
-import { Text, TouchableOpacity, View } from 'react-native';
+import { AppState, Text, TouchableOpacity, View } from 'react-native';
 import MapView, { Marker, Polyline, Region } from 'react-native-maps';
 import { Ionicons } from '@expo/vector-icons';
 
 import { ActiveBarathonStop, LatLng } from '../types/activeBarathon.types';
 import { ParticipantLocation } from '../types/webSocker.types';
 import { styles } from '../styles/activeBarathon.styles';
-import { fetchWalkingRoutesInParallel, RouteSegment, getRouteSegmentKey } from '../../create_barathon/services/routing.service';
+import { RouteSegment, getRouteSegmentKey, pruneExpiredWalkingSegments, ROUTE_REFRESH_MS } from '../../create_barathon/services/routing.service';
+import RoutingAttribution from '../../create_barathon/components/RoutingAttribution';
+import { fetchBackendWalkingRoutes } from '../../create_barathon/services/backendRouting.service';
 
 type Props = {
+  barathonId: number;
+  attributionBottom: number;
   initialRegion: Region;
   currentLocation: LatLng | null;
   visitedPath: LatLng[];
@@ -21,6 +25,8 @@ type Props = {
 };
 
 function ActiveBarathonMap({
+  barathonId,
+  attributionBottom,
   initialRegion,
   currentLocation,
   visitedPath,
@@ -37,8 +43,10 @@ function ActiveBarathonMap({
   // Pedestrian route calculation with incremental caching
   useEffect(() => {
     let active = true;
+    const controller = new AbortController();
 
     async function loadRoutes() {
+      setRouteSegments(pruneExpiredWalkingSegments);
       if (allStops.length < 2) {
         setRouteSegments({});
         return;
@@ -48,24 +56,31 @@ function ActiveBarathonMap({
         id: String(s.id),
         latitude: Number(s.latitude),
         longitude: Number(s.longitude),
+        stopType: s.stop_type,
       }));
 
       try {
-        const updated = await fetchWalkingRoutesInParallel(points);
+        const updated = await fetchBackendWalkingRoutes(points, {
+          signal: controller.signal, barathonId, stopIds: allStops.map(stop => stop.id),
+        });
         if (active) {
           setRouteSegments(updated);
         }
       } catch (err) {
-        console.error('[ActiveBarathonMap] Error fetching parallel routes:', err);
+        console.error('[ActiveBarathonMap] Error fetching backend routes:', err);
       }
     }
 
     void loadRoutes();
-
+    const refresh = setInterval(loadRoutes, ROUTE_REFRESH_MS);
+    const resume = AppState.addEventListener('change', state => { if (state === 'active') void loadRoutes(); });
     return () => {
       active = false;
+      controller.abort();
+      clearInterval(refresh);
+      resume.remove();
     };
-  }, [allStops]);
+  }, [allStops, barathonId]);
 
   function handleCenterOnMe() {
     if (currentLocation && mapRef.current) {
@@ -108,7 +123,7 @@ function ActiveBarathonMap({
       >
         {allStops.slice(0, -1).map((stop, index) => {
           const nextStop = allStops[index + 1];
-          const segmentKey = getRouteSegmentKey({ ...stop, id: String(stop.id) }, { ...nextStop, id: String(nextStop.id) });
+          const segmentKey = getRouteSegmentKey({ ...stop, id: String(stop.id), stopType: stop.stop_type }, { ...nextStop, id: String(nextStop.id), stopType: nextStop.stop_type });
           const segment = routeSegments[segmentKey];
 
           const isCurrentLeg = index === activeStopIndex;
@@ -260,6 +275,9 @@ function ActiveBarathonMap({
             </Marker>
           ))}
       </MapView>
+      <View style={{ position: 'absolute', bottom: attributionBottom, left: 12, right: 12, backgroundColor: '#fff' }}>
+        <RoutingAttribution hasWalkingRoute={Object.values(routeSegments).some(segment => segment.status === 'walking')} />
+      </View>
 
       {/* Boutons flottants de recentrage carte */}
       {controlsLayout?.fits && <View style={[styles.mapControlsContainer, {

@@ -2,6 +2,7 @@ import os
 import json
 import urllib.request
 import urllib.parse
+import urllib.error
 import ssl
 import math
 import re
@@ -9,16 +10,20 @@ import unicodedata
 import logging
 from threading import BoundedSemaphore, Lock
 from datetime import datetime, timezone
+from decimal import Decimal, ROUND_HALF_UP
 from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from typing import Optional
-from sqlalchemy import select, text
+from sqlalchemy import delete, select, text, tuple_, update
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.orm import Session
 
 from app import db as database
 from app.db import get_db
 from app.api.deps.auth import get_current_user
-from app.models import User, MapFilter
+from app.models import (User, MapFilter, Barathon, BarathonStop, BarathonParticipant,
+                        PlacesPublicVenue, PlacesProviderRollingBudget)
 import time
 from app.schemas import BarSearchResult
 
@@ -137,6 +142,7 @@ class ExpiringCache:
 NEARBY_CACHE = ExpiringCache(max_size=300, ttl_seconds=300)
 SEARCH_CACHE = ExpiringCache(max_size=300, ttl_seconds=300)
 CITY_CACHE = ExpiringCache(max_size=200, ttl_seconds=600)
+ROUTE_SEGMENT_CACHE = ExpiringCache(max_size=500, ttl_seconds=1800)
 
 
 def purge_all_places_caches(now: Optional[float] = None) -> int:
@@ -145,6 +151,7 @@ def purge_all_places_caches(now: Optional[float] = None) -> int:
         NEARBY_CACHE.purge_expired(now)
         + SEARCH_CACHE.purge_expired(now)
         + CITY_CACHE.purge_expired(now)
+        + ROUTE_SEGMENT_CACHE.purge_expired(now)
     )
 
 
@@ -194,12 +201,17 @@ class ProviderBudget:
             self._timestamps.append(now)
 
         try:
-            if reserve_provider_daily_call(
+            if self.name == "openrouteservice":
+                reserved, reason = reserve_ors_call(self.daily_budget, self.rate_per_window)
+                if reserved:
+                    return True, "ok"
+            elif reserve_provider_daily_call(
                 daily_key or self.name, self._day_fn(),
                 self.daily_budget if daily_limit is None else daily_limit,
             ):
                 return True, "ok"
-            reason = "daily_budget_exhausted"
+            else:
+                reason = "daily_budget_exhausted"
         except Exception:
             # Never include connection details, request data, or credentials in logs.
             logging.getLogger("uvicorn.error").warning("Places provider budget reservation unavailable.")
@@ -230,6 +242,67 @@ def reserve_provider_daily_call(provider: str, utc_day: str, limit: int) -> bool
         """), {"provider": provider, "utc_day": utc_day, "limit": limit}).scalar_one_or_none()
     return reserved is not None
 
+def _insert_for(connection, table):
+    if connection.dialect.name == "postgresql":
+        return pg_insert(table)
+    if connection.dialect.name == "sqlite":
+        return sqlite_insert(table)
+    raise RuntimeError("Unsupported durable places storage")
+
+
+def _limit_database_wait(connection):
+    if connection.dialect.name == "postgresql":
+        connection.execute(text("SET LOCAL lock_timeout = '2s'"))
+        connection.execute(text("SET LOCAL statement_timeout = '3s'"))
+
+
+def _lock_ors_budget(connection):
+    """The upsert locks one provider row until commit, including the first reservation."""
+    _limit_database_wait(connection)
+    table = PlacesProviderRollingBudget.__table__
+    statement = _insert_for(connection, table).values(
+        provider="openrouteservice", reservations=[], blocked_until=0,
+    )
+    connection.execute(statement.on_conflict_do_update(
+        index_elements=[table.c.provider], set_={"provider": statement.excluded.provider},
+    ))
+    return connection.execute(select(table).where(table.c.provider == "openrouteservice")).one()
+
+
+def _reservation_time(connection) -> float:
+    if connection.dialect.name == "postgresql":
+        return float(connection.scalar(text("SELECT EXTRACT(EPOCH FROM clock_timestamp())")))
+    return time.time()
+
+
+def reserve_ors_call(limit: int, rate_limit: int, *, now: Optional[float] = None) -> tuple[bool, str]:
+    """Durable rolling 24-hour and 60-second quotas; reserve before contacting ORS."""
+    table = PlacesProviderRollingBudget.__table__
+    with database.engine.begin() as connection:
+        row = _lock_ors_budget(connection)
+        current = _reservation_time(connection) if now is None else now
+        recent = [stamp for stamp in row.reservations if stamp > current - 86400]
+        if row.blocked_until > current:
+            return False, "provider_rate_limited"
+        if len(recent) >= limit:
+            return False, "daily_budget_exhausted"
+        if sum(stamp > current - 60 for stamp in recent) >= rate_limit:
+            return False, "provider_rate_limited"
+        recent.append(current)
+        connection.execute(update(table).where(table.c.provider == "openrouteservice").values(reservations=recent))
+    return True, "ok"
+
+
+def block_ors_calls(seconds: int) -> None:
+    """Persist provider throttling across requests, processes and restarts."""
+    table = PlacesProviderRollingBudget.__table__
+    with database.engine.begin() as connection:
+        row = _lock_ors_budget(connection)
+        connection.execute(update(table).where(table.c.provider == "openrouteservice").values(
+            blocked_until=max(row.blocked_until, _reservation_time(connection) + seconds),
+        ))
+
+
 # Conservative per-provider budgets sized for public OSM services & shared VPS.
 PROVIDER_BUDGETS: dict[str, ProviderBudget] = {
     "photon": ProviderBudget(
@@ -243,6 +316,10 @@ PROVIDER_BUDGETS: dict[str, ProviderBudget] = {
     "osrm": ProviderBudget(
         "osrm", max_concurrent=1, rate_per_window=1, rate_window_seconds=1.1,
         daily_budget=300, timeout_seconds=5.0, max_attempts=1,
+    ),
+    "openrouteservice": ProviderBudget(
+        "openrouteservice", max_concurrent=2, rate_per_window=30, rate_window_seconds=60.0,
+        daily_budget=1800, timeout_seconds=6.0, max_attempts=1,
     ),
     "google": ProviderBudget(
         "google", max_concurrent=2, rate_per_window=10, rate_window_seconds=10.0,
@@ -472,6 +549,7 @@ def search_bars(
         if local_results:
             results = local_results
 
+    _register_public_venues(results)
     if cacheable:
         SEARCH_CACHE.set(cache_key, results)
     return results
@@ -534,8 +612,7 @@ def search_photon(q: str, lat: Optional[float], lon: Optional[float], filter_key
             else:
                 stop_type = "bar" if osm_val in ["bar", "pub", "biergarten", "nightclub"] else "food"
             
-            results.append(
-                BarSearchResult(
+            venue = BarSearchResult(
                     name=props.get("name"),
                     street=props.get("street"),
                     city=props.get("city"),
@@ -544,7 +621,8 @@ def search_photon(q: str, lat: Optional[float], lon: Optional[float], filter_key
                     longitude=coords[0],
                     stop_type=stop_type
                 )
-            )
+            _set_osm_public_source(venue, props.get("osm_type"), props.get("osm_id"), osm_key, osm_val)
+            results.append(venue)
         return NearbyResults(results[:10], provider="photon", raw_count=len(data.get("features", [])),
                              limited=True, reason="photon_geocoder", filtered_count=len(results))
     except Exception:
@@ -811,6 +889,7 @@ def get_nearby_bars(
     routing_complete = (not _walking_routing_enabled()) or all(c.estimated_minutes is not None for c in res)
     if cacheable and len(res) > 0 and not res.limited and routing_complete:
         NEARBY_CACHE.set(cache_key, res)
+    _register_public_venues(res)
 
     return _nearby_response(res, response)
 
@@ -976,8 +1055,7 @@ def search_overpass_nearby(lat: float, lon: float, radius: int, osm_query: Optio
             city = tags.get("addr:city")
             country = tags.get("addr:country")
             
-            results.append(
-                BarSearchResult(
+            venue = BarSearchResult(
                     name=name,
                     street=street,
                     city=city,
@@ -986,7 +1064,9 @@ def search_overpass_nearby(lat: float, lon: float, radius: int, osm_query: Optio
                     longitude=el_lon,
                     stop_type=stop_type
                 )
-            )
+            public_key = "amenity" if tags.get("access") not in {"private", "no"} else ""
+            _set_osm_public_source(venue, element.get("type"), element.get("id"), public_key, amenity)
+            results.append(venue)
         return NearbyResults(results, raw_count=len(res_data["elements"]))
     except Exception:
         return photon_fallback("overpass_invalid")
@@ -1056,3 +1136,642 @@ def search_google_nearby(lat: float, lon: float, radius: int, key: str, google_t
         return search_overpass_nearby(lat, lon, radius, None, filter_key)
     finally:
         budget.release()
+
+
+# ---------------------------------------------------------------------------
+# Mutualized Pedestrian Routing (openrouteservice + Haversine fallback)
+# ---------------------------------------------------------------------------
+
+OPENROUTESERVICE_DEFAULT_URL = "https://api.heigit.org/openrouteservice/v2/directions/foot-walking/geojson"
+OPENROUTESERVICE_ATTRIBUTION = "© openrouteservice by HeiGIT | Data from OpenStreetMap"
+# Official hosted ORS Directions V2 public limit AND PubRush max barathon stops.
+MAX_ROUTE_WAYPOINTS = 50
+# Justified pedestrian snapping tolerance: OSM building centroids/entrances across plazas can sit
+# ~100-150 m from the nearest routable footway edge. Anything farther is rejected as incoherent.
+ORS_SNAP_TOLERANCE_METERS = 150
+# Hard cap on additional split calls per HTTP request when a grouped chain fails.
+MAX_CHAIN_RECOVERY_CALLS = 4
+ROUTE_REQUEST_DEADLINE_SECONDS = 25
+PUBLIC_ROUTE_STOP_TYPES = frozenset({"bar", "food"})
+
+
+class RouteCoord(BaseModel):
+    latitude: float
+    longitude: float
+
+
+class RouteWaypoint(RouteCoord):
+    stop_type: Optional[str] = None
+
+
+class RouteRequest(BaseModel):
+    waypoints: list[RouteWaypoint] = Field(default_factory=list, max_length=MAX_ROUTE_WAYPOINTS)
+    barathon_id: Optional[int] = None
+    stop_ids: Optional[list[int]] = Field(default=None, max_length=MAX_ROUTE_WAYPOINTS)
+
+
+class RouteSegmentResponse(BaseModel):
+    status: str  # "walking" | "straight_line" | "unavailable"
+    coordinates: list[RouteCoord]
+    duration_minutes: Optional[int] = None
+    distance_meters: Optional[int] = None
+    provider: str  # "openrouteservice" | "haversine" | "none"
+
+
+class RouteSummaryResponse(BaseModel):
+    total_distance_meters: int
+    total_duration_minutes: int
+    walking_count: int
+    straight_line_count: int
+    unavailable_count: int
+    is_partial: bool
+    mode: str  # "walking" | "estimated" | "mixed" | "unavailable" | "empty"
+
+
+class RouteResponse(BaseModel):
+    segments: list[RouteSegmentResponse]
+    summary: RouteSummaryResponse
+    provider: str  # "openrouteservice" | "haversine" | "mixed" | "none"
+    reason: str
+    attribution: Optional[str] = None
+
+
+# Restrict routing evidence to explicitly tagged public food/drink establishments.
+PUBLIC_OSM_AMENITIES = frozenset({
+    "pub", "bar", "biergarten", "taphouse", "nightclub", "restaurant", "cafe", "fast_food", "food_court",
+})
+
+
+def _public_venue_key(lat: float, lon: float) -> tuple[Decimal, Decimal]:
+    # Match the persisted BarathonStop Numeric(9, 6) representation exactly.
+    return tuple(Decimal(str(value)).quantize(Decimal("0.000001"), rounding=ROUND_HALF_UP) for value in (lat, lon))
+
+
+def _set_osm_public_source(venue: BarSearchResult, source_type, source_id, osm_key, osm_value) -> None:
+    source_kind = {"N": "node", "W": "way", "R": "relation", "node": "node", "way": "way", "relation": "relation"}.get(source_type)
+    if source_kind and isinstance(source_id, int) and not isinstance(source_id, bool) and source_id > 0:
+        category = osm_value if osm_key == "amenity" and osm_value in PUBLIC_OSM_AMENITIES else None
+        venue._public_source = (f"osm:{source_kind}:{source_id}", category)
+
+
+def _register_public_venues(venues) -> None:
+    """Persist only provider-proven OSM identities, coordinates and categories; never search origins."""
+    records = {}
+    revoked = set()
+    for venue in venues or ():
+        proof = getattr(venue, "_public_source", None)
+        if not proof:
+            continue
+        if proof[1] not in PUBLIC_OSM_AMENITIES:
+            revoked.add(proof[0])
+            continue
+        coord = RouteCoord(latitude=venue.latitude, longitude=venue.longitude)
+        if not _valid_coord(coord):
+            continue
+        lat, lon = _public_venue_key(coord.latitude, coord.longitude)
+        records[proof[0]] = dict(source_id=proof[0], category=proof[1], latitude=lat, longitude=lon)
+    for source_id in revoked:
+        records.pop(source_id, None)
+    if not records and not revoked:
+        return
+    table = PlacesPublicVenue.__table__
+    try:
+        with database.engine.begin() as connection:
+            _limit_database_wait(connection)
+            if revoked:
+                connection.execute(delete(table).where(table.c.source_id.in_(revoked)))
+            if records:
+                statement = _insert_for(connection, table).values([records[key] for key in sorted(records)])
+                connection.execute(statement.on_conflict_do_update(
+                    index_elements=[table.c.source_id],
+                    set_={column: getattr(statement.excluded, column) for column in ("category", "latitude", "longitude")},
+                ))
+    except Exception:
+        # Search can still return venues. Routing remains fail-closed without durable proof.
+        logging.getLogger("uvicorn.error").warning("Public venue proof storage unavailable.")
+
+
+def _verified_public_coordinates(waypoints: list[RouteCoord]) -> set[tuple[Decimal, Decimal]]:
+    keys = {_public_venue_key(w.latitude, w.longitude) for w in waypoints if _valid_coord(w)}
+    if not keys:
+        return set()
+    table = PlacesPublicVenue.__table__
+    try:
+        with database.engine.begin() as connection:
+            _limit_database_wait(connection)
+            return set(connection.execute(select(table.c.latitude, table.c.longitude).where(
+                tuple_(table.c.latitude, table.c.longitude).in_(keys),
+                table.c.category.in_(PUBLIC_OSM_AMENITIES),
+            )).tuples())
+    except Exception:
+        logging.getLogger("uvicorn.error").warning("Public venue proof lookup unavailable.")
+        return set()
+
+
+def _ors_api_key() -> str:
+    return os.getenv("OPENROUTESERVICE_API_KEY", "").strip()
+
+
+def _ors_url() -> str:
+    return os.getenv("OPENROUTESERVICE_DIRECTIONS_URL", OPENROUTESERVICE_DEFAULT_URL).strip() or OPENROUTESERVICE_DEFAULT_URL
+
+
+def _ors_status() -> str:
+    if os.getenv("OPENROUTESERVICE_ENABLED", "false").strip().lower() != "true":
+        return "disabled"
+    if not _ors_api_key():
+        return "not_configured"
+    return "enabled"
+
+
+def _ors_enabled() -> bool:
+    return _ors_status() == "enabled"
+
+
+def _valid_coord(coord: RouteCoord) -> bool:
+    return (
+        math.isfinite(coord.latitude)
+        and math.isfinite(coord.longitude)
+        and abs(coord.latitude) <= 90
+        and abs(coord.longitude) <= 180
+    )
+
+
+def _haversine_distance_meters(a: RouteCoord, b: RouteCoord) -> int:
+    rad = math.radians
+    dlat = rad(b.latitude - a.latitude)
+    dlon = rad(b.longitude - a.longitude)
+    h = (
+        math.sin(dlat / 2) ** 2
+        + math.cos(rad(a.latitude)) * math.cos(rad(b.latitude)) * math.sin(dlon / 2) ** 2
+    )
+    return int(round(6371000.0 * 2.0 * math.asin(math.sqrt(min(1.0, h)))))
+
+
+def _build_straight_line_segment(a: RouteCoord, b: RouteCoord) -> RouteSegmentResponse:
+    if not _valid_coord(a) or not _valid_coord(b):
+        return RouteSegmentResponse(
+            status="unavailable",
+            coordinates=[],
+            duration_minutes=None,
+            distance_meters=None,
+            provider="none",
+        )
+    dist_m = _haversine_distance_meters(a, b)
+    minutes = max(1, int(round((dist_m / 1000.0) / 4.8 * 60.0)))
+    return RouteSegmentResponse(
+        status="straight_line",
+        coordinates=[
+            RouteCoord(latitude=a.latitude, longitude=a.longitude),
+            RouteCoord(latitude=b.latitude, longitude=b.longitude),
+        ],
+        duration_minutes=minutes,
+        distance_meters=dist_m,
+        provider="haversine",
+    )
+
+
+def _route_segment_cache_key(a: RouteCoord, b: RouteCoord) -> tuple:
+    return (
+        *_public_venue_key(a.latitude, a.longitude),
+        *_public_venue_key(b.latitude, b.longitude),
+        "foot-walking",
+    )
+
+
+def _summarize_route_segments(segments: list[RouteSegmentResponse]) -> RouteSummaryResponse:
+    if not segments:
+        return RouteSummaryResponse(
+            total_distance_meters=0,
+            total_duration_minutes=0,
+            walking_count=0,
+            straight_line_count=0,
+            unavailable_count=0,
+            is_partial=False,
+            mode="empty",
+        )
+    walking_count = sum(1 for s in segments if s.status == "walking")
+    straight_count = sum(1 for s in segments if s.status == "straight_line")
+    unavailable_count = sum(1 for s in segments if s.status == "unavailable")
+    total_dist = sum(s.distance_meters or 0 for s in segments if s.status != "unavailable")
+    total_dur = sum(s.duration_minutes or 0 for s in segments if s.status != "unavailable")
+
+    if walking_count == len(segments):
+        mode = "walking"
+    elif straight_count > 0 and walking_count == 0 and unavailable_count == 0:
+        mode = "estimated"
+    elif walking_count > 0 or straight_count > 0:
+        mode = "mixed"
+    else:
+        mode = "unavailable"
+
+    is_partial = unavailable_count > 0 and (walking_count > 0 or straight_count > 0)
+    return RouteSummaryResponse(
+        total_distance_meters=total_dist,
+        total_duration_minutes=total_dur,
+        walking_count=walking_count,
+        straight_line_count=straight_count,
+        unavailable_count=unavailable_count,
+        is_partial=is_partial,
+        mode=mode,
+    )
+
+
+def _fetch_ors_chain(chain: list[RouteCoord]) -> tuple[Optional[list[RouteSegmentResponse]], str]:
+    """Fetch a contiguous chain of verified public waypoints from openrouteservice in one call."""
+    ors_state = _ors_status()
+    if ors_state != "enabled":
+        return None, ors_state
+    if len(chain) < 2:
+        return [], "ok"
+
+    budget = PROVIDER_BUDGETS["openrouteservice"]
+    ok, reason = budget.try_acquire()
+    if not ok:
+        return None, reason
+
+    api_key = _ors_api_key()
+    payload = json.dumps({
+        "coordinates": [[c.longitude, c.latitude] for c in chain],
+        "instructions": True,  # ORS omits segment metrics when instructions are disabled.
+    }).encode("utf-8")
+    headers = {
+        "Content-Type": "application/json; charset=utf-8",
+        "Accept": "application/json, application/geo+json",
+        "Authorization": api_key,
+    }
+    try:
+        data = _http_get_json(_ors_url(), data_encoded=payload, headers=headers, timeout=budget.timeout_seconds)
+        features = data.get("features")
+        if not isinstance(features, list) or not features:
+            return None, "provider_error"
+        feature = features[0]
+        geometry = feature.get("geometry") or {}
+        if geometry.get("type") != "LineString":
+            return None, "provider_error"
+        raw_coords = geometry.get("coordinates")
+        if not isinstance(raw_coords, list) or len(raw_coords) < 2:
+            return None, "provider_error"
+
+        parsed_coords: list[RouteCoord] = []
+        for pair in raw_coords:
+            if (
+                not isinstance(pair, (list, tuple))
+                or len(pair) < 2
+                or isinstance(pair[0], bool)
+                or isinstance(pair[1], bool)
+                or not isinstance(pair[0], (int, float))
+                or not isinstance(pair[1], (int, float))
+            ):
+                return None, "provider_error"
+            rc = RouteCoord(latitude=float(pair[1]), longitude=float(pair[0]))
+            if not _valid_coord(rc):
+                return None, "provider_error"
+            parsed_coords.append(rc)
+
+        props = feature.get("properties") or {}
+        raw_segments = props.get("segments")
+        way_points = props.get("way_points")
+        expected_seg_count = len(chain) - 1
+        if (
+            not isinstance(raw_segments, list)
+            or len(raw_segments) != expected_seg_count
+            or not isinstance(way_points, list)
+            or len(way_points) != len(chain)
+            or any(isinstance(wp, bool) or not isinstance(wp, int) for wp in way_points)
+            or way_points[0] != 0
+            or way_points[-1] != len(parsed_coords) - 1
+        ):
+            return None, "provider_error"
+
+        out: list[RouteSegmentResponse] = []
+        for idx, raw_seg in enumerate(raw_segments):
+            dist = raw_seg.get("distance")
+            dur = raw_seg.get("duration")
+            start_wp = way_points[idx]
+            end_wp = way_points[idx + 1]
+            if (
+                isinstance(dist, bool) or not isinstance(dist, (int, float)) or not math.isfinite(dist) or dist < 0
+                or isinstance(dur, bool) or not isinstance(dur, (int, float)) or not math.isfinite(dur) or dur < 0
+                or start_wp < 0 or end_wp <= start_wp or end_wp >= len(parsed_coords)
+            ):
+                return None, "provider_error"
+
+            seg_coords = parsed_coords[start_wp:end_wp + 1]
+            if len(seg_coords) < 2:
+                return None, "provider_error"
+
+            # Verify spatial snapping & endpoint ordering against requested waypoints.
+            if (
+                _haversine_distance_meters(chain[idx], seg_coords[0]) > ORS_SNAP_TOLERANCE_METERS
+                or _haversine_distance_meters(chain[idx + 1], seg_coords[-1]) > ORS_SNAP_TOLERANCE_METERS
+            ):
+                return None, "provider_error"
+
+            direct_m = _haversine_distance_meters(chain[idx], chain[idx + 1])
+            if direct_m > 50 and (dist < direct_m * 0.5 or dur <= 0):
+                return None, "provider_error"
+
+            out.append(RouteSegmentResponse(
+                status="walking",
+                coordinates=seg_coords,
+                duration_minutes=max(1, int(round(dur / 60.0))),
+                distance_meters=int(round(dist)),
+                provider="openrouteservice",
+            ))
+        return out, "ok"
+    except urllib.error.HTTPError as exc:
+        if exc.code == 404:
+            return None, "route_not_found"
+        if exc.code in (403, 429):
+            try:
+                # Conservative defaults if provider headers are absent or malformed.
+                seconds = 86400 if exc.code == 403 else 60
+                retry_after = (exc.headers or {}).get("Retry-After", "")
+                if retry_after.isdigit():
+                    seconds = max(seconds, int(retry_after))
+                block_ors_calls(seconds)
+            except Exception:
+                logging.getLogger("uvicorn.error").warning("ORS throttle persistence unavailable.")
+            return None, "provider_rate_limited"
+        return None, "provider_error"
+    except Exception:
+        return None, "provider_error"
+    finally:
+        budget.release()
+
+
+_BUDGET_STOP_REASONS = frozenset({
+    "daily_budget_exhausted",
+    "provider_rate_limited",
+    "provider_busy",
+    "budget_unavailable",
+})
+
+
+def compute_pedestrian_route(
+    waypoints: list[RouteCoord],
+    *,
+    verified_flags: Optional[list[bool]] = None,
+) -> RouteResponse:
+    """Compute pedestrian segments enforcing server-verified public provenance, cache, ORS & fallback."""
+    if len(waypoints) < 2:
+        return RouteResponse(
+            segments=[],
+            summary=_summarize_route_segments([]),
+            provider="none",
+            reason="ok",
+            attribution=None,
+        )
+
+    seg_count = len(waypoints) - 1
+    results: list[Optional[RouteSegmentResponse]] = [None] * seg_count
+    ors_state = _ors_status()
+
+    # When ORS is disabled or unconfigured, never serve stale ORS results from cache.
+    if ors_state != "enabled":
+        final_segments = [_build_straight_line_segment(waypoints[i], waypoints[i + 1]) for i in range(seg_count)]
+        summary = _summarize_route_segments(final_segments)
+        logging.getLogger("uvicorn.error").info(
+            "bars.route segments=%d cache_hits=0 walking=0 estimated=%d unavailable=%d provider=haversine reason=%s",
+            seg_count,
+            summary.straight_line_count,
+            summary.unavailable_count,
+            ors_state,
+        )
+        return RouteResponse(
+            segments=final_segments,
+            summary=summary,
+            provider="haversine" if summary.straight_line_count > 0 else "none",
+            reason=ors_state,
+            attribution=None,
+        )
+
+    verified = _verified_public_coordinates(waypoints)
+    flags = [
+        _valid_coord(w) and _public_venue_key(w.latitude, w.longitude) in verified
+        and (verified_flags is None or verified_flags[i])
+        for i, w in enumerate(waypoints)
+    ]
+    # Only coordinates obtained from durable source evidence may reach the provider/cache.
+    waypoints = [
+        RouteCoord(latitude=float(_public_venue_key(w.latitude, w.longitude)[0]),
+                   longitude=float(_public_venue_key(w.latitude, w.longitude)[1])) if flags[i] else w
+        for i, w in enumerate(waypoints)
+    ]
+    missing_indices: list[int] = []
+    cache_hits = 0
+    unverified_segments = 0
+
+    for i in range(seg_count):
+        a, b = waypoints[i], waypoints[i + 1]
+        if not _valid_coord(a) or not _valid_coord(b):
+            results[i] = RouteSegmentResponse(
+                status="unavailable",
+                coordinates=[],
+                duration_minutes=None,
+                distance_meters=None,
+                provider="none",
+            )
+            continue
+        # Strictly forbid reading/writing ROUTE_SEGMENT_CACHE or calling ORS for any unverified coordinate.
+        if not (flags[i] and flags[i + 1]):
+            results[i] = _build_straight_line_segment(a, b)
+            unverified_segments += 1
+            continue
+        key = _route_segment_cache_key(a, b)
+        cached = ROUTE_SEGMENT_CACHE.get(key)
+        if cached is not None:
+            results[i] = cached
+            cache_hits += 1
+        else:
+            missing_indices.append(i)
+
+    reason = "ok"
+    if missing_indices:
+        # Group contiguous verified missing segments into minimal ORS batch requests.
+        runs: list[list[int]] = [[missing_indices[0]]]
+        for idx in missing_indices[1:]:
+            if idx == runs[-1][-1] + 1:
+                runs[-1].append(idx)
+            else:
+                runs.append([idx])
+
+        recovery_calls = 0
+        stop_all = False
+        deadline = time.monotonic() + ROUTE_REQUEST_DEADLINE_SECONDS
+
+        def resolve_run(run: list[int], is_recovery: bool = False) -> None:
+            nonlocal reason, recovery_calls, stop_all
+            if stop_all or not run:
+                return
+            # Reserve enough time for the bounded database reservation and provider call.
+            if deadline - time.monotonic() < PROVIDER_BUDGETS["openrouteservice"].timeout_seconds + 3:
+                reason = "request_deadline"
+                stop_all = True
+                return
+            if is_recovery:
+                if recovery_calls >= MAX_CHAIN_RECOVERY_CALLS:
+                    return
+                recovery_calls += 1
+            chain = [waypoints[run[0]]] + [waypoints[idx + 1] for idx in run]
+            fetched, run_reason = _fetch_ors_chain(chain)
+            if fetched is not None and len(fetched) == len(run):
+                for idx, seg in zip(run, fetched):
+                    results[idx] = seg
+                    ROUTE_SEGMENT_CACHE.set(_route_segment_cache_key(waypoints[idx], waypoints[idx + 1]), seg)
+                return
+
+            reason = run_reason
+            if run_reason in _BUDGET_STOP_REASONS:
+                stop_all = True
+                return
+            if len(run) == 1:
+                if run_reason == "route_not_found":
+                    results[run[0]] = RouteSegmentResponse(
+                        status="unavailable",
+                        coordinates=[],
+                        duration_minutes=None,
+                        distance_meters=None,
+                        provider="none",
+                    )
+                return
+            # Binary split recovery (bounded by MAX_CHAIN_RECOVERY_CALLS) so one bad segment
+            # does not condemn the remaining routable segments in the chain.
+            if run_reason in ("route_not_found", "provider_error"):
+                mid = len(run) // 2
+                resolve_run(run[:mid], is_recovery=True)
+                if not stop_all:
+                    resolve_run(run[mid:], is_recovery=True)
+
+        for run in runs:
+            resolve_run(run)
+            if stop_all:
+                break
+
+    if unverified_segments > 0 and reason == "ok":
+        reason = "unverified_waypoints" if unverified_segments == seg_count else "partial_unverified"
+
+    final_segments: list[RouteSegmentResponse] = []
+    for i in range(seg_count):
+        seg = results[i]
+        if seg is None:
+            seg = _build_straight_line_segment(waypoints[i], waypoints[i + 1])
+        final_segments.append(seg)
+
+    summary = _summarize_route_segments(final_segments)
+    has_walking = summary.walking_count > 0
+    has_estimated = summary.straight_line_count > 0
+    if has_walking and has_estimated:
+        provider = "mixed"
+    elif has_walking:
+        provider = "openrouteservice"
+    elif has_estimated:
+        provider = "haversine"
+    else:
+        provider = "none"
+
+    logging.getLogger("uvicorn.error").info(
+        "bars.route segments=%d cache_hits=%d unverified=%d walking=%d estimated=%d unavailable=%d provider=%s reason=%s",
+        seg_count,
+        cache_hits,
+        unverified_segments,
+        summary.walking_count,
+        summary.straight_line_count,
+        summary.unavailable_count,
+        provider,
+        reason,
+    )
+
+    return RouteResponse(
+        segments=final_segments,
+        summary=summary,
+        provider=provider,
+        reason=reason,
+        attribution=OPENROUTESERVICE_ATTRIBUTION if has_walking else None,
+    )
+
+
+def _resolve_barathon_route_points(
+    barathon_id: int,
+    stop_ids: Optional[list[int]],
+    db: Session,
+    current_user: User,
+) -> tuple[list[RouteCoord], list[bool]]:
+    barathon = db.get(Barathon, barathon_id)
+    if barathon is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Barathon introuvable.")
+    if barathon.created_by_user_id != current_user.id:
+        is_participant = db.scalar(
+            select(BarathonParticipant.id).where(
+                BarathonParticipant.barathon_id == barathon_id,
+                BarathonParticipant.user_id == current_user.id,
+            )
+        )
+        if is_participant is None:
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Accès refusé à ce barathon.")
+
+    stops = list(
+        db.scalars(
+            select(BarathonStop)
+            .where(BarathonStop.barathon_id == barathon_id)
+            .order_by(BarathonStop.stop_order)
+        )
+    )
+    if stop_ids is not None:
+        by_id = {s.id: s for s in stops}
+        ordered: list[BarathonStop] = []
+        for sid in stop_ids:
+            stop = by_id.get(sid)
+            if stop is None:
+                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Étape introuvable.")
+            ordered.append(stop)
+        stops = ordered
+
+    if len(stops) > MAX_ROUTE_WAYPOINTS:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=f"Maximum {MAX_ROUTE_WAYPOINTS} étapes autorisées par calcul d'itinéraire.",
+        )
+
+    coords: list[RouteCoord] = []
+    verified: list[bool] = []
+    for stop in stops:
+        rc = RouteCoord(latitude=float(stop.latitude), longitude=float(stop.longitude))
+        coords.append(rc)
+        verified.append(stop.stop_type in PUBLIC_ROUTE_STOP_TYPES)
+    return coords, verified
+
+
+@router.post("/route", response_model=RouteResponse)
+def get_pedestrian_route(
+    payload: RouteRequest,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Mutualized pedestrian routing endpoint for web and mobile clients.
+
+    Enforces server-verified public venue provenance before any cache access or ORS request.
+    API key stays strictly server-side.
+    """
+    if payload.barathon_id is not None:
+        coords, verified = _resolve_barathon_route_points(payload.barathon_id, payload.stop_ids, db, current_user)
+        if payload.waypoints and (
+            len(payload.waypoints) != len(coords) or any(
+                not _valid_coord(point) or _public_venue_key(point.latitude, point.longitude)
+                != _public_venue_key(coord.latitude, coord.longitude)
+                for point, coord in zip(payload.waypoints, coords)
+            )
+        ):
+            raise HTTPException(409, "Le parcours a changé.")
+        return compute_pedestrian_route(coords, verified_flags=verified)
+
+    if len(payload.waypoints) > MAX_ROUTE_WAYPOINTS:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=f"Maximum {MAX_ROUTE_WAYPOINTS} étapes autorisées par calcul d'itinéraire.",
+        )
+    return compute_pedestrian_route(payload.waypoints, verified_flags=[
+        point.stop_type is None or point.stop_type in PUBLIC_ROUTE_STOP_TYPES for point in payload.waypoints
+    ])
+

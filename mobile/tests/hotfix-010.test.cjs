@@ -77,6 +77,7 @@ function harness(initialValues = {}) {
   };
 
   const RN = {
+    AppState: { addEventListener: () => ({ remove() {} }) },
     Platform: { OS: 'ios', select: x => x.default || x.ios },
     StyleSheet: { create: x => x },
     Alert: { alert: (...args) => alerts.push(args) },
@@ -101,7 +102,7 @@ function harness(initialValues = {}) {
     return tree;
   }
 
-  return { hooks, RN, alerts, render };
+  return { hooks, RN, alerts, render, cleanup: () => slots.forEach(slot => slot?.cleanup?.()) };
 }
 
 // ---------------------------------------------------------------------------
@@ -306,7 +307,9 @@ test('HOTFIX-010: BarathonRecapScreen usePreventRemove works with expo-router wi
     '../services/barathonRecap.service': { fetchBarathonRecap: async () => ({}) },
   }).default;
 
-  assert.doesNotThrow(() => {
-    h.render(RecapScreen);
-  }, 'BarathonRecapScreen should mount cleanly with expo-router hooks');
+  try {
+    assert.doesNotThrow(() => {
+      h.render(RecapScreen);
+    }, 'BarathonRecapScreen should mount cleanly with expo-router hooks');
+  } finally { h.cleanup(); }
 });
