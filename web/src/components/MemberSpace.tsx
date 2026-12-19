@@ -3,7 +3,7 @@
 import { useCallback, useEffect, useState, type ReactNode } from "react";
 import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
-import { ChevronDown, House, Plus, Shield, UserRound, Users } from "lucide-react";
+import { House, Menu, Plus, Shield, UserRound, Users } from "lucide-react";
 import { readWebSession, type WebUser } from "@/lib/webSession";
 import {
   DropdownMenu,
@@ -15,11 +15,9 @@ import {
 } from "@/components/ui/dropdown-menu";
 import { Header } from "./Brand";
 
-const primaryLinks = [
+const desktopPrimaryLinks = [
   { href: "/app", label: "Accueil", icon: House },
   { href: "/participants", label: "Participants", icon: Users },
-  { href: "/profile", label: "Profil", icon: UserRound },
-  { href: "/admin", label: "Administration", icon: Shield },
 ];
 
 export type MemberProps = { user: WebUser; onSessionLost: () => void };
@@ -76,9 +74,10 @@ export default function MemberSpace({ children }: { children: (props: MemberProp
     <div className="pr-shell">
       <Header brandHref="/app">
         {user && (
-          <div className="flex items-center gap-1.5 sm:gap-2">
-            <nav aria-label="Espace personnel" className="flex flex-wrap items-center gap-0.5 sm:gap-1">
-              {primaryLinks.filter(link => link.href !== "/admin" || user.is_admin).map(({ href, label, icon: Icon }) => {
+          <div className="flex items-center gap-2">
+            {/* Compact desktop primary navigation; secondary & admin links live in the menu */}
+            <nav aria-label="Espace personnel" className="hidden items-center gap-1 md:flex">
+              {desktopPrimaryLinks.map(({ href, label, icon: Icon }) => {
                 const active = href === "/app" ? pathname === "/app" : pathname.startsWith(href);
                 return (
                   <Link
@@ -86,7 +85,7 @@ export default function MemberSpace({ children }: { children: (props: MemberProp
                     href={href}
                     prefetch={false}
                     aria-current={active ? "page" : undefined}
-                    className="inline-flex min-h-8 items-center gap-1 rounded-lg px-2 text-xs font-medium text-slate-300 transition-colors hover:bg-slate-800/70 hover:text-white aria-[current=page]:bg-rose-500/15 aria-[current=page]:text-rose-300 sm:min-h-9 sm:gap-1.5 sm:px-2.5 sm:text-sm"
+                    className="inline-flex min-h-9 items-center gap-1.5 rounded-lg px-2.5 text-sm font-medium text-slate-300 transition-colors hover:bg-slate-800/70 hover:text-white aria-[current=page]:bg-rose-500/15 aria-[current=page]:text-rose-300"
                   >
                     <Icon size={15} aria-hidden />
                     <span>{label}</span>
@@ -100,22 +99,22 @@ export default function MemberSpace({ children }: { children: (props: MemberProp
                 <button
                   type="button"
                   aria-label="Menu utilisateur"
-                  className="inline-flex min-h-9 cursor-pointer items-center gap-2 rounded-full border border-slate-700/80 bg-slate-900/90 py-1 pl-1 pr-2.5 text-sm font-medium text-slate-100 transition-colors hover:border-slate-600 hover:bg-slate-800 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-400"
+                  className="inline-flex h-10 cursor-pointer items-center gap-2 rounded-full border border-slate-700/80 bg-slate-900/90 py-1 pl-1 pr-2.5 text-sm font-medium text-slate-100 transition-colors hover:border-slate-600 hover:bg-slate-800 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-400"
                 >
-                  <span className="inline-flex h-7 w-7 items-center justify-center rounded-full bg-linear-to-br from-rose-600 to-violet-700 text-xs font-bold text-white">
+                  <span className="inline-flex size-7 items-center justify-center rounded-full bg-linear-to-br from-rose-600 to-violet-700 text-xs font-bold text-white">
                     {initial}
                   </span>
-                  <span className="hidden max-w-28 truncate sm:inline">{user.username}</span>
-                  <ChevronDown size={14} className="text-slate-400" aria-hidden />
+                  <span className="hidden max-w-28 truncate md:inline">{user.username}</span>
+                  <Menu size={16} className="text-slate-300" aria-hidden />
                 </button>
               </DropdownMenuTrigger>
-              <DropdownMenuContent align="end" className="w-52">
+              <DropdownMenuContent align="end" className="w-56">
                 <DropdownMenuLabel className="flex flex-col gap-0.5">
                   <span className="truncate text-sm font-bold text-white">{user.username}</span>
                   <span className="truncate text-[11px] font-normal text-slate-400">{user.email}</span>
                 </DropdownMenuLabel>
                 <DropdownMenuSeparator />
-                <div className="sm:hidden">
+                <div className="md:hidden">
                   <DropdownMenuItem asChild>
                     <Link href="/app" prefetch={false}>
                       <House size={15} className="text-slate-400" aria-hidden /> Accueil

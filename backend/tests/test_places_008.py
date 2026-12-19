@@ -15,24 +15,29 @@ PARTIAL = {'elements': NORMAL['elements'][:3], 'remark': 'runtime error: Query t
 
 
 @pytest.fixture(autouse=True)
-def isolated(monkeypatch):
+def isolated(monkeypatch, db_session):
     monkeypatch.setenv('ENVIRONMENT', 'production')
     monkeypatch.setenv('PLACE_SEARCH_PROVIDER', 'photon')
     monkeypatch.setenv('WALKING_ROUTING_ENABLED', 'true')
     bars.NEARBY_CACHE.clear()
+    bars._reset_all_provider_budgets()
     yield
     bars.NEARBY_CACHE.clear()
+    bars._reset_all_provider_budgets()
 
 
-def nearby(client, headers):
-    return client.get('/bars/nearby', params={'lat': CENTER[0], 'lon': CENTER[1],
-                      'max_travel_time_minutes': 12, 'filter_key': 'bar'}, headers=headers)
+def nearby(client, headers, coord_source=None):
+    params = {'lat': CENTER[0], 'lon': CENTER[1],
+              'max_travel_time_minutes': 12, 'filter_key': 'bar'}
+    if coord_source is not None:
+        params['coord_source'] = coord_source
+    return client.get('/bars/nearby', params=params, headers=headers)
 
 
 @patch.object(bars, '_http_get_json', return_value=NORMAL)
 def test_tito_full_chain_counts_and_compatible_list(http, client, user_auth_headers, caplog):
     with caplog.at_level('INFO', logger='uvicorn.error'):
-        response = nearby(client, user_auth_headers)
+        response = nearby(client, user_auth_headers, coord_source='city')
     assert response.status_code == 200
     assert isinstance(response.json(), list)
     assert len(response.json()) == 50
@@ -46,7 +51,7 @@ def test_tito_full_chain_counts_and_compatible_list(http, client, user_auth_head
     query = parse_qs(http.call_args.kwargs['data_encoded'].decode())['data'][0]
     assert 'out center;' in query and 'out center 50' not in query
     assert '(around:960,43.6100825,1.4429057)' in query
-    assert len(bars.NEARBY_CACHE) == 0
+    assert len(bars.NEARBY_CACHE) == 0  # Client provenance alone does not establish a public city.
     diagnostic = '\n'.join(r.message for r in caplog.records if r.message.startswith('places.'))
     for forbidden in ['43.6100825', '1.4429057', 'Tito', 'Bearer', 'testuser']:
         assert forbidden not in diagnostic

@@ -31,6 +31,10 @@ async function memberSpace({ WEB, context, account, barathon, request, staff }) 
   page.setDefaultTimeout(8000);
   const heading = name => page.getByRole('heading', { name, exact: true });
   const link = name => page.getByRole('link', { name, exact: true });
+  async function menuLink(name) {
+    await page.getByRole('button', { name: 'Menu utilisateur' }).click();
+    await page.getByRole('menuitem', { name, exact: true }).click();
+  }
   async function login(identity) {
     await page.locator('#email').fill(identity.email);
     await page.locator('#password').fill(identity.password);
@@ -64,7 +68,7 @@ async function memberSpace({ WEB, context, account, barathon, request, staff }) 
     await page.locator('option:checked').waitFor({ state: 'attached' });
     assert.equal(await page.getByRole('combobox', { name: 'Barathon' }).inputValue(), '');
     assert.equal(await page.getByRole('button', { name: 'Régénérer le code' }).count(), 0);
-    await link('Profil').click();
+    await menuLink('Profil');
     await page.getByText('Bars visités').waitFor();
     await responsive(page, 'profil');
     await page.setViewportSize({ width: 320, height: 640 });
@@ -75,12 +79,12 @@ async function memberSpace({ WEB, context, account, barathon, request, staff }) 
     await dialog.getByRole('button', { name: 'Annuler' }).click();
     await dialog.waitFor({ state: 'hidden' });
     await page.route('**/api/barathons/my/past', route => route.fulfill({ status: 403 }), { times: 1 });
-    await link('Accueil').click();
+    await menuLink('Accueil');
     await page.getByText('Historique indisponible.').waitFor();
     await heading(active.name).waitFor();
     await page.getByRole('button', { name: 'Réessayer' }).click();
     await heading(past.name).waitFor();
-    await link('Profil').click();
+    await menuLink('Profil');
     await page.getByRole('button', { name: 'Déconnexion' }).click();
     await page.waitForURL(WEB + '/login');
     await page.goto(WEB + '/app');
@@ -100,7 +104,7 @@ async function memberSpace({ WEB, context, account, barathon, request, staff }) 
     await page.getByText('Camille', { exact: true }).waitFor();
     assert.equal(await page.getByRole('button', { name: /Régénérer|Nommer|Retirer/ }).count(), 0);
     assert.equal(await page.getByText(/Demandes en attente/).count(), 0);
-    await link('Administration').click();
+    await menuLink('Administration');
     await page.waitForURL(WEB + '/admin');
     await page.setViewportSize({ width: 1280, height: 900 });
     await link('Mon espace').click();

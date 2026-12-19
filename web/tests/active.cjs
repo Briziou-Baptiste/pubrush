@@ -104,15 +104,15 @@ async function active({ WEB, context, account, request, webLogin }) {
     const venue = { name: 'Bar remplacé', latitude: 43.601, longitude: 1.441, stop_type: 'bar' };
     await page.route('**/api/bars/search?*', route => route.fulfill({ json: [venue] }));
     await button(page, 'Remplacer l’étape').click();
-    await page.getByLabel('Nom ou ville du bar').fill('Toulouse');
+    await page.getByLabel('Nom du bar').fill('Toulouse');
     await button(page, 'Rechercher').click();
     await button(page, 'Choisir Bar remplacé').click();
     await page.getByRole('heading', { name: 'Bar remplacé' }).waitFor();
     await button(page, 'Ajouter une étape').click();
-    await page.getByLabel('Nom ou ville du bar').fill('Toulouse');
+    await page.getByLabel('Nom du bar').fill('Toulouse');
     await button(page, 'Rechercher').click();
     await button(page, 'Ajouter Bar remplacé').click();
-    await page.getByRole('heading', { name: 'Rechercher un bar' }).waitFor({ state: 'hidden' });
+    await page.getByRole('heading', { name: 'Rechercher des bars' }).waitFor({ state: 'hidden' });
     assert.equal((await read()).stops.length, 3);
     await co.reload();
     await ready(co);

@@ -53,6 +53,22 @@ class SensitiveDataFilter(logging.Filter):
             ),
             r'\1"[REDACTED]"',
         ),
+        # Geographic coordinates in query strings (e.g. lat=48.8566&lon=2.3522)
+        (
+            re.compile(
+                r"(\b(?:lat|lon|lng|latitude|longitude)(?:=|%3D))-?\d+(?:\.\d+)?",
+                re.IGNORECASE,
+            ),
+            r"\1[REDACTED]",
+        ),
+        # Geographic coordinates in JSON logs
+        (
+            re.compile(
+                r'("(?:lat|lon|lng|latitude|longitude)"\s*:\s*)-?\d+(?:\.\d+)?',
+                re.IGNORECASE,
+            ),
+            r"\1\"[REDACTED]\"",
+        ),
     ]
 
     @classmethod

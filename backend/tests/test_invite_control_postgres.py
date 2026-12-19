@@ -115,7 +115,7 @@ def submit_on_db(db, code, key, username="Concurrent"):
 def test_postgres_migration_preserves_code_and_old_participant(postgres_invites):
     engine, old_id = postgres_invites
     with Session(engine) as db:
-        assert db.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "d7b31825ec42"
+        assert db.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "c3f19e8a7b62"
         old = db.get(Barathon, old_id)
         assert (old.invitation_mode, old.join_code, old.invitation_revision) == ("open_code", "RUSH-OLD", 0)
         assert [p.user.username for p in old.participants] == ["legacy"]
@@ -296,3 +296,63 @@ def test_postgres_web_ticket_concurrent_consumption_and_session_cascade(postgres
         assert db.get(WebSession, session_digest) is None
         assert db.get(WsTicket, web_auth.digest(remaining_ticket)) is None
         assert db.get(Barathon, old_id).join_code == "RUSH-OLD"
+
+
+def test_places_daily_budget_is_atomic_durable_and_fails_closed(postgres_invites, monkeypatch):
+    import json
+    import subprocess
+    import sys
+    from unittest.mock import patch
+    from app import db as database
+    from app.api.routes import bars
+
+    engine, _ = postgres_invites
+    monkeypatch.setattr(database, "engine", engine)
+    day = ["2026-12-18"]
+    settings = dict(max_concurrent=1, rate_per_window=10, rate_window_seconds=10,
+                    daily_budget=3, timeout_seconds=4, day_fn=lambda: day[0])
+    start = Barrier(8, timeout=5)
+
+    def reserve():
+        budget = bars.ProviderBudget("photon", **settings)
+        start.wait()
+        allowed, reason = budget.try_acquire()
+        if allowed:
+            budget.release()
+        return allowed, reason
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        results = list(pool.map(lambda _: reserve(), range(8)))
+    assert sum(allowed for allowed, _ in results) == 3
+    assert sum(reason == "daily_budget_exhausted" for _, reason in results) == 5
+    with engine.connect() as conn:
+        assert conn.execute(text("SELECT reservations FROM places_provider_daily_budgets WHERE provider='photon' AND utc_day='2026-12-18'")).scalar_one() == 3
+
+    # A fresh Python process has no shared RAM state; it connects to the same migrated schema.
+    command_text = '''from app.api.routes.bars import ProviderBudget
+import json
+b = ProviderBudget("photon", max_concurrent=1, rate_per_window=10, rate_window_seconds=10,
+                   daily_budget=3, timeout_seconds=4, day_fn=lambda: "2026-12-18")
+print(json.dumps(b.try_acquire()))'''
+    result = subprocess.run([sys.executable, "-c", command_text], cwd=ROOT, check=True,
+                            capture_output=True, text=True, timeout=15,
+                            env={**os.environ, "DATABASE_URL": engine.url.render_as_string(hide_password=False)})
+    assert json.loads(result.stdout.strip().splitlines()[-1]) == [False, "daily_budget_exhausted"]
+    day[0] = "2026-12-19"
+    next_day = bars.ProviderBudget("photon", **settings)
+    assert next_day.try_acquire() == (True, "ok")
+    next_day.release()
+
+    # Simulate unavailable durable storage using only the isolated test schema.
+    with engine.begin() as conn:
+        conn.execute(text("ALTER TABLE places_provider_daily_budgets RENAME TO unavailable_budget"))
+    try:
+        with patch.object(bars, "_http_get_json") as http:
+            with pytest.raises(HTTPException) as exc:
+                bars.search_cities_proxy(q="Paris", current_user=None)
+            assert exc.value.status_code == 429
+            assert not next_day.try_acquire()[0]
+            http.assert_not_called()
+    finally:
+        with engine.begin() as conn:
+            conn.execute(text("ALTER TABLE unavailable_budget RENAME TO places_provider_daily_budgets"))

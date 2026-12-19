@@ -71,6 +71,20 @@ async def web_session_watcher():
         await revalidate_web_sessions()
 
 
+async def places_cache_purge_watcher(interval_seconds: int = 60):
+    """Purge périodiquement les entrées expirées des caches géographiques sans attendre de lecture."""
+    from app.api.routes.bars import purge_all_places_caches
+
+    while True:
+        try:
+            await asyncio.sleep(interval_seconds)
+            purge_all_places_caches()
+        except asyncio.CancelledError:
+            break
+        except Exception:
+            logger.warning("Échec de la purge périodique des caches géographiques.")
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     if os.getenv("TESTING", "").lower() == "true":
@@ -89,6 +103,7 @@ async def lifespan(app: FastAPI):
     expiry_task = asyncio.create_task(location_expiry_watcher())
     photo_purge_task = asyncio.create_task(photo_purge_watcher())
     web_session_task = asyncio.create_task(web_session_watcher())
+    places_cache_task = asyncio.create_task(places_cache_purge_watcher())
     try:
         yield
     finally:
@@ -97,7 +112,8 @@ async def lifespan(app: FastAPI):
         expiry_task.cancel()
         photo_purge_task.cancel()
         web_session_task.cancel()
-        for t in (status_task, expiry_task, photo_purge_task, web_session_task):
+        places_cache_task.cancel()
+        for t in (status_task, expiry_task, photo_purge_task, web_session_task, places_cache_task):
             try:
                 await t
             except asyncio.CancelledError:
