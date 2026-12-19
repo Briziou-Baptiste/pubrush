@@ -1393,7 +1393,7 @@ def _fetch_ors_chain(chain: list[RouteCoord]) -> tuple[Optional[list[RouteSegmen
     api_key = _ors_api_key()
     payload = json.dumps({
         "coordinates": [[c.longitude, c.latitude] for c in chain],
-        "instructions": False,
+        "instructions": True,  # ORS omits segment metrics when instructions are disabled.
     }).encode("utf-8")
     headers = {
         "Content-Type": "application/json; charset=utf-8",

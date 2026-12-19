@@ -498,3 +498,33 @@ def test_meeting_point_even_at_public_coordinates_is_not_routed(client, user_aut
     assert response.json()["reason"] == "unverified_waypoints"
     http.assert_not_called()
     read.assert_not_called()
+
+
+def test_ors_instructions_required_for_segment_metrics(client, user_auth_headers, monkeypatch):
+    monkeypatch.setenv("OPENROUTESERVICE_API_KEY", "test-key")
+    wps = _waypoints_toulouse()
+    _register_waypoints(wps)
+    complete = _ors_geojson(wps)
+    for segment in complete["features"][0]["properties"]["segments"]:
+        segment["steps"] = [{"instruction": "Navigation text must not be forwarded"}]
+    missing = _ors_geojson(wps)
+    props = missing["features"][0]["properties"]
+    del props["segments"]
+    props["summary"] = {"distance": 640.8, "duration": 490}
+    props["warnings"] = []
+
+    def provider(url, data_encoded=None, headers=None, timeout=6):
+        assert url == bars.OPENROUTESERVICE_DEFAULT_URL
+        return complete if json.loads(data_encoded)["instructions"] is True else missing
+
+    with patch.object(bars, "_http_get_json", side_effect=provider) as http:
+        response = client.post("/bars/route", json={"waypoints": wps}, headers=user_auth_headers)
+    assert response.status_code == 200
+    assert response.json()["summary"]["walking_count"] == 2
+    assert http.call_count == 1
+    assert "Navigation text" not in response.text
+    bars.ROUTE_SEGMENT_CACHE.clear()
+    with patch.object(bars, "_http_get_json", return_value=missing):
+        response = client.post("/bars/route", json={"waypoints": wps[:2]}, headers=user_auth_headers)
+    assert response.json()["provider"] == "haversine"
+    assert len(bars.ROUTE_SEGMENT_CACHE) == 0
