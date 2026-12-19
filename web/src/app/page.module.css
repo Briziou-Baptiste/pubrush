@@ -42,11 +42,11 @@
 
 /* Hero Section */
 .heroSection {
-  @apply max-w-7xl mx-auto px-6 pt-12 pb-24 md:py-32 flex flex-col lg:flex-row items-center justify-between gap-16 flex-grow relative z-10;
+  @apply w-full max-w-7xl mx-auto px-6 pt-12 pb-24 md:py-32 flex flex-col lg:flex-row items-center justify-between gap-16 flex-grow relative z-10;
 }
 
 .heroLeft {
-  @apply flex-grow flex flex-col items-center lg:items-start text-center lg:text-left;
+  @apply w-full min-w-0 lg:w-auto flex-grow flex flex-col items-center lg:items-start text-center lg:text-left;
 }
 
 .heroTag {
@@ -95,7 +95,7 @@
 
 /* Phone Simulator */
 .simulatorWrapper {
-  @apply w-[320px] h-[650px] shrink-0 flex-none relative mx-auto lg:mx-0;
+  @apply w-full max-w-[320px] aspect-[320/650] shrink-0 flex-none relative mx-auto lg:mx-0;
 }
 
 .simulatorGlow {
