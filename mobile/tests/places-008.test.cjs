@@ -67,7 +67,7 @@ function screen(fetchNearby, platform = 'ios', initial = [center]) {
       });
     },
   };
-  const RN = { StyleSheet: { create: x => x }, Platform: { OS: platform },
+  const RN = { AppState: { addEventListener: () => ({ remove() {} }) }, StyleSheet: { create: x => x }, Platform: { OS: platform },
     useWindowDimensions: () => ({ width: 390, height: 844 }), Keyboard: { dismiss() {} }, Alert: { alert() {} },
     ...Object.fromEntries(['View','Text','TextInput','TouchableOpacity','ScrollView','Modal','KeyboardAvoidingView','ActivityIndicator'].map(x => [x, x])) };
   const navigation = { getState: () => ({ routes: [] }), dispatch() {} };

@@ -305,9 +305,46 @@ test('createBackendWalkingRouter sends CSRF header, coalesces safely across dist
   const [res1, res2] = await Promise.all([p1, p2]);
   assert.equal(calls, 1);
   assert.equal(seenHeaders['X-CSRF-Token'], 'csrf-123');
-  assert.equal(boundSignal, undefined);
+  assert.notEqual(boundSignal, c1.signal);
+  assert.notEqual(boundSignal, c2.signal);
+  assert.equal(boundSignal.aborted, false);
   assert.equal(seenBody.waypoints.length, 2);
   assert.deepEqual(res1, {});
   assert.equal(res2[routing.getRouteSegmentKey(a2, b2)].status, 'walking');
   assert.equal(res2[routing.getRouteSegmentKey(a2, b2)].distanceMeters, 350);
+});
+
+
+test('same persisted stop IDs with changed coordinates never coalesce or republish stale geometry', async () => {
+  const routingModule = routing;
+  const before = [{id: '1', latitude: 43.60, longitude: 1.44}, {id: '2', latitude: 43.61, longitude: 1.45}];
+  const after = [before[0], {...before[1], latitude: 43.65}];
+  let release;
+  const delayed = new Promise(resolve => { release = resolve; });
+  let calls = 0;
+  const router = routingModule.createBackendWalkingRouter({
+    now: () => 1000,
+    fetch: async (_url, init) => {
+      const points = JSON.parse(init.body).waypoints;
+      if (++calls === 1) await delayed;
+      return {ok: true, json: async () => ({segments: [{status: 'walking', coordinates: points, duration_minutes: 4, distance_meters: 310}]})};
+    },
+  });
+  const controller = new AbortController();
+  const first = router.fetchRoutes(before, {barathonId: 12, stopIds: [1,2], signal: controller.signal});
+  controller.abort();
+  const second = router.fetchRoutes(after, {barathonId: 12, stopIds: [1,2]});
+  release();
+  await first;
+  const result = await second;
+  assert.equal(calls, 2);
+  assert.equal(result[routingModule.getRouteSegmentKey(...after)].coordinates.at(-1).latitude, after[1].latitude);
+  assert.equal(result[routingModule.getRouteSegmentKey(...before)], undefined);
+});
+
+test('walking display expires locally even when ORS is disabled during an open page', () => {
+  const walking = { status: 'walking', fetchedAt: 1000 };
+  const fallback = { status: 'straight_line', fetchedAt: 1000 };
+  assert.deepEqual(routing.pruneExpiredWalkingSegments({ walking, fallback }, 300999), { walking, fallback });
+  assert.deepEqual(routing.pruneExpiredWalkingSegments({ walking, fallback }, 301000), { fallback });
 });

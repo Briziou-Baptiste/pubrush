@@ -29,6 +29,8 @@ import {
   formatDistance,
   formatWalkingMinutes,
   getRouteSegmentKey,
+  pruneExpiredWalkingSegments,
+  ROUTE_REFRESH_MS,
   isSameVenue,
   optimizeStopOrder,
   summarizeRoute,
@@ -112,6 +114,7 @@ function Planner({ user, onSessionLost }: MemberProps) {
         id: String(stop.key),
         latitude: stop.latitude,
         longitude: stop.longitude,
+        stopType: stop.stop_type,
       })),
     [stops],
   );
@@ -121,7 +124,8 @@ function Planner({ user, onSessionLost }: MemberProps) {
     if (routePoints.length < 2) return;
     const seq = ++routeSeqRef.current;
     const controller = new AbortController();
-    const timer = window.setTimeout(() => {
+    const loadRoutes = () => {
+      setWalkingSegments(pruneExpiredWalkingSegments);
       void fetchWalkingRoutes(routePoints, {
         signal: controller.signal,
         getHeaders: () => sessionHeaders(new AbortController(), user.id),
@@ -129,9 +133,15 @@ function Planner({ user, onSessionLost }: MemberProps) {
         if (controller.signal.aborted || routeSeqRef.current !== seq) return;
         setWalkingSegments(map);
       });
-    }, 150);
+    };
+    const timer = window.setTimeout(loadRoutes, 150);
+    const refresh = window.setInterval(loadRoutes, ROUTE_REFRESH_MS);
+    const resume = () => { if (!document.hidden) loadRoutes(); };
+    document.addEventListener("visibilitychange", resume);
     return () => {
       window.clearTimeout(timer);
+      window.clearInterval(refresh);
+      document.removeEventListener("visibilitychange", resume);
       controller.abort();
     };
   }, [routePoints, user.id]);

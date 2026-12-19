@@ -12,6 +12,8 @@ from sqlalchemy import (
     ForeignKey,
     Index,
     Integer,
+    Float,
+    JSON,
     Numeric,
     String,
     UniqueConstraint,
@@ -582,3 +584,21 @@ class PlacesProviderDailyBudget(Base):
     provider: Mapped[str] = mapped_column(String(32), primary_key=True)
     utc_day: Mapped[str] = mapped_column(String(10), primary_key=True)
     reservations: Mapped[int] = mapped_column(Integer, nullable=False)
+
+
+class PlacesPublicVenue(Base):
+    __tablename__ = "places_public_venues"
+    __table_args__ = (Index("ix_places_public_venues_coordinates", "latitude", "longitude"),)
+
+    source_id: Mapped[str] = mapped_column(String(96), primary_key=True)
+    category: Mapped[str] = mapped_column(String(32), nullable=False)
+    latitude: Mapped[float] = mapped_column(Numeric(9, 6), nullable=False)
+    longitude: Mapped[float] = mapped_column(Numeric(9, 6), nullable=False)
+
+
+class PlacesProviderRollingBudget(Base):
+    __tablename__ = "places_provider_rolling_budgets"
+
+    provider: Mapped[str] = mapped_column(String(32), primary_key=True)
+    reservations: Mapped[list[float]] = mapped_column(JSON, nullable=False)
+    blocked_until: Mapped[float] = mapped_column(Float, nullable=False)

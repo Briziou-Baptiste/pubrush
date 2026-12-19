@@ -157,6 +157,21 @@ async function main() {
     'import uvicorn',
     'event.listen(engine, "connect", lambda connection, _: connection.execute("PRAGMA foreign_keys=ON"))',
     'Base.metadata.create_all(bind=engine)',
+    'from app.api.routes import bars',
+    'from app.schemas import BarSearchResult',
+    'import json',
+    'for index, (lat, lon) in enumerate([(43.6045, 1.444), (43.6062, 1.4465)]):',
+    '    venue = BarSearchResult(name="Synthetic public venue", latitude=lat, longitude=lon, stop_type="bar")',
+    '    bars._set_osm_public_source(venue, "N", index + 9000000, "amenity", "bar")',
+    '    bars._register_public_venues([venue])',
+    'original_http = bars._http_get_json',
+    'def simulated_ors(url, data_encoded=None, headers=None, timeout=6):',
+    '    if url != bars.OPENROUTESERVICE_DEFAULT_URL:',
+    '        return original_http(url, data_encoded, headers, timeout)',
+    '    coords = json.loads(data_encoded)["coordinates"]',
+    '    assert coords == [[1.444, 43.6045], [1.4465, 43.6062]]',
+    '    return {"features": [{"geometry": {"type": "LineString", "coordinates": coords}, "properties": {"segments": [{"distance": 320, "duration": 240}], "way_points": [0, 1]}}]}',
+    'bars._http_get_json = simulated_ors',
     'with engine.begin() as conn:',
     '    conn.execute(text("CREATE TABLE admission_test_identity (nonce TEXT NOT NULL)"))',
     '    conn.execute(text("INSERT INTO admission_test_identity VALUES (:value)"), {"value": nonce})',
@@ -168,6 +183,7 @@ async function main() {
   ].join('\n')], 'backend', {
     DATABASE_URL: `sqlite:///${join(workspace, 'admissions.sqlite')}`, PYTHON_DOTENV_DISABLED: '1',
     PUBRUSH_ADMISSION_TEST_DB: join(workspace, 'admissions.sqlite'), PUBRUSH_ADMISSION_TEST_NONCE: nonce,
+    OPENROUTESERVICE_ENABLED: 'true', OPENROUTESERVICE_API_KEY: 'synthetic-test-key', OPENROUTESERVICE_DIRECTIONS_URL: 'https://api.heigit.org/openrouteservice/v2/directions/foot-walking/geojson',
     ALLOWED_ORIGINS: WEB, WEB_AUTH_ORIGIN: WEB, PHOTO_MYSTERY_ENABLED: 'false', TESTING: 'true', JWT_SECRET_KEY: randomBytes(48).toString('hex'),
   });
   const web = launch(process.execPath, ['node_modules/next/dist/bin/next', 'start', '--hostname', '127.0.0.1', '--port', '18672'], 'web', {
@@ -201,6 +217,49 @@ async function main() {
     return payload;
   }
 
+  async function qualifyRouting() {
+    phase = "qualification routage + session web réelle";
+    const organizer = await account('OrgaRouting');
+    const start = Date.now() + 86400000;
+    const created = await request('/barathons', { token: organizer.token, data: {
+      name: 'Circuit routage C2', invitation_mode: 'manual_approval',
+      start_datetime: new Date(start).toISOString(), end_datetime: new Date(start + 3600000).toISOString(),
+      travel_time_between_bars_minutes: 4, max_time_in_bar_minutes: 20,
+      stops: [
+        { name: 'Venue A', latitude: 43.6045, longitude: 1.444, stop_order: 1, stop_type: 'bar' },
+        { name: 'Venue B', latitude: 43.6062, longitude: 1.4465, stop_order: 2, stop_type: 'bar' },
+      ],
+    }});
+    assert.equal(created.status, 201);
+    const id = (await created.json()).id;
+    const browserContext = await context();
+    try {
+      const session = await webLogin(browserContext, organizer);
+      const denied = await browserContext.request.post(WEB + '/api/bars/route', {
+        headers: { Origin: WEB }, data: { barathon_id: id },
+      });
+      assert.equal(denied.status(), 403);
+      const page = await browserContext.newPage();
+      // Observe the actual backend response; never fulfill or intercept the route endpoint.
+      const waiting = page.waitForResponse(response => response.url() === WEB + '/api/bars/route'
+        && response.request().method() === 'POST');
+      await page.goto(WEB + '/app/planned/' + id);
+      const response = await waiting;
+      assert.equal(response.status(), 200);
+      assert(response.request().headers()['x-csrf-token'] === session.csrf_token);
+      const body = await response.json();
+      assert.equal(body.provider, 'openrouteservice');
+      assert.equal(body.summary.walking_count, 1);
+      await page.getByText('Piéton réel', { exact: true }).waitFor();
+      console.log('PASS routing: real browser session, CSRF denied/accepted, ORS-only mock, real backend response');
+    } finally { await browserContext.close(); }
+  }
+
+  if (process.env.PUBRUSH_ROUTING_ONLY === "1") {
+    try { await qualifyRouting(); } finally { await browser.close(); }
+    return;
+  }
+
   if (process.env.PUBRUSH_ACTIVE_ONLY === "1") {
     phase = "qualification barathon actif";
     try { await require('./active.cjs').active({ WEB, context, account, request, webLogin }); }
@@ -215,6 +274,7 @@ async function main() {
     return;
   }
 
+  await qualifyRouting();
   const guestContext = await context();
   try {
     phase = "compatibilité des routes historiques";

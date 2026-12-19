@@ -37,6 +37,8 @@ import {
   buildStraightLineSegment,
   fetchWalkingRoutes,
   getRouteSegmentKey,
+  pruneExpiredWalkingSegments,
+  ROUTE_REFRESH_MS,
   type RoutePoint,
   type RouteSegment,
 } from "@/lib/barathon/routing";
@@ -104,6 +106,7 @@ function Planned({ id, user, onSessionLost }: MemberProps & { id: string }) {
         id: String(s.id),
         latitude: s.latitude,
         longitude: s.longitude,
+        stopType: s.stop_type,
       })),
     [orderedStops],
   );
@@ -114,7 +117,8 @@ function Planned({ id, user, onSessionLost }: MemberProps & { id: string }) {
     const controller = new AbortController();
     const stopIds = orderedStops.map((s) => Number(s.id)).filter((n) => Number.isFinite(n));
     const barathonIdNum = Number(id);
-    const timer = window.setTimeout(() => {
+    const loadRoutes = () => {
+      setWalkingSegments(pruneExpiredWalkingSegments);
       void fetchWalkingRoutes(routePoints, {
         signal: controller.signal,
         getHeaders: () => sessionHeaders(new AbortController(), user.id),
@@ -124,9 +128,15 @@ function Planned({ id, user, onSessionLost }: MemberProps & { id: string }) {
         if (controller.signal.aborted || routeSeqRef.current !== seq) return;
         setWalkingSegments(map);
       });
-    }, 150);
+    };
+    const timer = window.setTimeout(loadRoutes, 150);
+    const refresh = window.setInterval(loadRoutes, ROUTE_REFRESH_MS);
+    const resume = () => { if (!document.hidden) loadRoutes(); };
+    document.addEventListener("visibilitychange", resume);
     return () => {
       window.clearTimeout(timer);
+      window.clearInterval(refresh);
+      document.removeEventListener("visibilitychange", resume);
       controller.abort();
     };
   }, [routePoints, orderedStops, id, user.id]);

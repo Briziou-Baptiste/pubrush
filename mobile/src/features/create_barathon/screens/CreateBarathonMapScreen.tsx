@@ -14,6 +14,7 @@ import RoutingAttribution from '../components/RoutingAttribution';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
+  AppState,
   Alert,
   Modal,
   ScrollView,
@@ -43,6 +44,8 @@ import { fetchBarsSearch, fetchNearbyBarsWithDiagnostics, fetchMapFilters, Nearb
 import { getAccessToken } from '../../../lib/authStorage';
 import {
   getRouteSegmentKey,
+  pruneExpiredWalkingSegments,
+  ROUTE_REFRESH_MS,
   getRouteLabel,
   RouteSegment,
   getRouteMidpoint,
@@ -152,20 +155,28 @@ export default function CreateBarathonMapScreen() {
     }
 
     // Debounce route queries by 250ms to prevent request storms and 429 errors
-    const debounceTimer = setTimeout(async () => {
+    const controller = new AbortController();
+    const loadRoutes = async () => {
+      setRouteSegments(pruneExpiredWalkingSegments);
       try {
-        const updated = await fetchBackendWalkingRoutes(points);
+        const updated = await fetchBackendWalkingRoutes(points, { signal: controller.signal });
         if (active) {
           setRouteSegments(updated);
         }
       } catch (err) {
         console.error('[CreateMap] Failed to load backend routes:', err);
       }
-    }, 250);
+    };
+    const debounceTimer = setTimeout(loadRoutes, 250);
+    const refresh = setInterval(loadRoutes, ROUTE_REFRESH_MS);
+    const resume = AppState.addEventListener('change', state => { if (state === 'active') void loadRoutes(); });
 
     return () => {
       active = false;
+      controller.abort();
       clearTimeout(debounceTimer);
+      clearInterval(refresh);
+      resume.remove();
     };
   }, [points]);
 

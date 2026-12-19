@@ -38,6 +38,10 @@ test('mobile screens use mutualized fetchBackendWalkingRoutes and drop direct OS
   );
   assert.match(attr, /openrouteservice by HeiGIT/);
   assert.doesNotMatch(attr, /OSRM \/ FOSSGIS/);
+  const active = fs.readFileSync(path.join(srcDir, files[0]), 'utf8');
+  assert.match(active, /<RoutingAttribution hasWalkingRoute=/);
+  assert.match(attr, /Data from/);
+  assert.match(attr, /openstreetmap\.org\/copyright/);
 });
 
 test('mobile createBackendWalkingRouter sends Bearer auth, caches walking segments and falls back cleanly', async () => {
@@ -83,4 +87,40 @@ test('mobile createBackendWalkingRouter sends Bearer auth, caches walking segmen
   const second = await router.fetchRoutes([a, b]);
   assert.equal(calls, 1);
   assert.equal(second[routing.getRouteSegmentKey(a, b)].distanceMeters, 290);
+});
+
+
+test('same persisted stop IDs with changed coordinates never coalesce or republish stale geometry', async () => {
+  const routingModule = loadRoutingModule();
+  const before = [{id: '1', latitude: 43.60, longitude: 1.44}, {id: '2', latitude: 43.61, longitude: 1.45}];
+  const after = [before[0], {...before[1], latitude: 43.65}];
+  let release;
+  const delayed = new Promise(resolve => { release = resolve; });
+  let calls = 0;
+  const router = routingModule.createBackendWalkingRouter({
+    baseUrl: 'https://api.pubrush.com', now: () => 1000,
+    fetch: async (_url, init) => {
+      const points = JSON.parse(init.body).waypoints;
+      if (++calls === 1) await delayed;
+      return {ok: true, json: async () => ({segments: [{status: 'walking', coordinates: points, duration_minutes: 4, distance_meters: 310}]})};
+    },
+  });
+  const controller = new AbortController();
+  const first = router.fetchRoutes(before, {barathonId: 12, stopIds: [1,2], signal: controller.signal});
+  controller.abort();
+  const second = router.fetchRoutes(after, {barathonId: 12, stopIds: [1,2]});
+  release();
+  await first;
+  const result = await second;
+  assert.equal(calls, 2);
+  assert.equal(result[routingModule.getRouteSegmentKey(...after)].coordinates.at(-1).latitude, after[1].latitude);
+  assert.equal(result[routingModule.getRouteSegmentKey(...before)], undefined);
+});
+
+test('walking display expires locally after five minutes', () => {
+  const routing = loadRoutingModule();
+  const walking = { status: 'walking', fetchedAt: 1000 };
+  const fallback = { status: 'straight_line', fetchedAt: 1000 };
+  assert.equal(Object.keys(routing.pruneExpiredWalkingSegments({ walking, fallback }, 300999)).length, 2);
+  assert.equal(Object.keys(routing.pruneExpiredWalkingSegments({ walking, fallback }, 301000)).join(','), 'fallback');
 });

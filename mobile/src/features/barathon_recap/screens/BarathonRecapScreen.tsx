@@ -8,6 +8,7 @@ import RoutingAttribution from '../../create_barathon/components/RoutingAttribut
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
+  AppState,
   Alert,
   KeyboardAvoidingView,
   Platform,
@@ -37,7 +38,7 @@ import {
 } from '../../create_barathon/types/createBarathon.types';
 import { getCurrentUser, getAccessToken } from '../../../lib/authStorage';
 import { fetchBarathonExpenses } from '../../../lib/api';
-import { getRouteSegmentKey, RouteSegment } from '../../create_barathon/services/routing.service';
+import { getRouteSegmentKey, RouteSegment, pruneExpiredWalkingSegments, ROUTE_REFRESH_MS } from '../../create_barathon/services/routing.service';
 import { fetchBackendWalkingRoutes } from '../../create_barathon/services/backendRouting.service';
 import { calculateSimplifiedDebts, DebtSettlement } from '../utils/debt.utils';
 
@@ -384,15 +385,24 @@ export default function BarathonRecapScreen() {
   }, [stops]);
 
   const routePoints = useMemo(() => [...stops].sort((a, b) => a.stopOrder - b.stopOrder)
-    .map(stop => ({ id: String(stop.id), latitude: stop.latitude, longitude: stop.longitude })), [stops]);
+    .map(stop => ({ id: String(stop.id), latitude: stop.latitude, longitude: stop.longitude, stopType: stop.stopType })), [stops]);
   const [routeSegments, setRouteSegments] = useState<Record<string, RouteSegment>>({});
   useEffect(() => {
     let active = true;
-    void fetchBackendWalkingRoutes(routePoints).then(segments => {
-      if (active) setRouteSegments(segments);
-    });
-    return () => { active = false; };
-  }, [routePoints]);
+    const controller = new AbortController();
+    const loadRoutes = () => {
+      setRouteSegments(pruneExpiredWalkingSegments);
+      void fetchBackendWalkingRoutes(routePoints, {
+        signal: controller.signal,
+        barathonId: isDetailsMode ? Number(params.barathonId) : undefined,
+        stopIds: isDetailsMode ? routePoints.map(point => Number(point.id)) : undefined,
+      }).then(segments => { if (active) setRouteSegments(segments); });
+    };
+    loadRoutes();
+    const refresh = setInterval(loadRoutes, ROUTE_REFRESH_MS);
+    const resume = AppState.addEventListener('change', state => { if (state === 'active') loadRoutes(); });
+    return () => { active = false; controller.abort(); clearInterval(refresh); resume.remove(); };
+  }, [routePoints, isDetailsMode, params.barathonId]);
 
   useEffect(() => {
     const coordsToFit = routeCoordinates;

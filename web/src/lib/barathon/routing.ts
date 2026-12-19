@@ -1,5 +1,5 @@
 export type LatLng = { latitude: number; longitude: number };
-export type RoutePoint = LatLng & { id: string };
+export type RoutePoint = LatLng & { id: string; stopType?: string };
 
 export type RouteSegment = {
   status: "walking" | "straight_line" | "unavailable";
@@ -29,16 +29,23 @@ export const WALKING_ROUTING_ENABLED =
   process.env.NEXT_PUBLIC_WALKING_ROUTING_ENABLED === "true";
 
 const CACHE_TTL_MS = 5 * 60_000;
+export const ROUTE_REFRESH_MS = 60_000;
 const CACHE_MAX_SIZE = 200;
 const REQUEST_INTERVAL_MS = 1100;
 const REQUEST_TIMEOUT_MS = 5000;
+
+export function pruneExpiredWalkingSegments(segments: Record<string, RouteSegment>, now = Date.now()): Record<string, RouteSegment> {
+  return Object.fromEntries(Object.entries(segments).filter(([, segment]) =>
+    segment.status !== "walking" || now - segment.fetchedAt < CACHE_TTL_MS,
+  ));
+}
 
 export function getRouteRequestKey(from: LatLng, to: LatLng): string {
   return `${WALKING_BASE_URL}:foot:${Number(from.latitude)},${Number(from.longitude)}->${Number(to.latitude)},${Number(to.longitude)}`;
 }
 
 export function getRouteSegmentKey(from: RoutePoint, to: RoutePoint): string {
-  return `${from.id}->${to.id}:${getRouteRequestKey(from, to)}`;
+  return `${from.id}->${to.id}:${getRouteRequestKey(from, to)}:${from.stopType ?? ""}:${to.stopType ?? ""}`;
 }
 
 export function getHaversineDistanceKm(from: LatLng, to: LatLng): number {
@@ -370,19 +377,22 @@ export function createBackendWalkingRouter(deps: {
     const opts: BackendRouteOptions =
       options && "aborted" in options ? { signal: options } : options ?? {};
 
+    // Snapshot coordinates before an asynchronous request and scope cache by route context/type.
+    points = points.map(point => ({ ...point }));
+    const cacheKey = (from: RoutePoint, to: RoutePoint) =>
+      `${opts.barathonId ?? "draft"}:${opts.barathonId !== undefined ? `${from.id}->${to.id}` : ""}:${getRouteRequestKey(from, to)}:${from.stopType ?? ""}:${to.stopType ?? ""}`;
     const out: Record<string, RouteSegment> = {};
     let hasMissing = false;
 
     for (let i = 0; i < points.length - 1; i++) {
       const from = points[i];
       const to = points[i + 1];
-      const reqKey = getRouteRequestKey(from, to);
       const segKey = getRouteSegmentKey(from, to);
-      const cached = cache.get(reqKey);
+      const cached = cache.get(cacheKey(from, to));
       if (cached && deps.now() - cached.fetchedAt < CACHE_TTL_MS) {
         out[segKey] = cached;
       } else {
-        if (cached) cache.delete(reqKey);
+        if (cached) cache.delete(cacheKey(from, to));
         hasMissing = true;
       }
     }
@@ -395,29 +405,32 @@ export function createBackendWalkingRouter(deps: {
       Array.isArray(opts.stopIds) &&
       opts.stopIds.length === points.length;
 
-    const batchKey = useServerRefs
-      ? `barathon:${opts.barathonId}:${opts.stopIds!.join(",")}`
-      : `coords:${points.map((p) => `${Number(p.latitude).toFixed(5)},${Number(p.longitude).toFixed(5)}`).join(";")}`;
+    const waypointPayload = points.map(point => ({
+      latitude: Number(point.latitude), longitude: Number(point.longitude), stop_type: point.stopType,
+    }));
+    const batchKey = JSON.stringify({
+      barathon_id: useServerRefs ? opts.barathonId : undefined,
+      stop_ids: useServerRefs ? opts.stopIds : undefined,
+      waypoints: waypointPayload,
+    });
 
     let task = pending.get(batchKey);
     if (!task) {
       task = (async (): Promise<RouteSegment[] | null> => {
+        const controller = new AbortController();
+        const timeout = setTimeout(() => controller.abort(), 30_000);
         try {
           const authHeaders = opts.getHeaders ? await opts.getHeaders() : {};
           const bodyPayload = useServerRefs
-            ? { barathon_id: opts.barathonId, stop_ids: opts.stopIds }
-            : {
-                waypoints: points.map((p) => ({
-                  latitude: Number(p.latitude),
-                  longitude: Number(p.longitude),
-                })),
-              };
+            ? { barathon_id: opts.barathonId, stop_ids: opts.stopIds, waypoints: waypointPayload }
+            : { waypoints: waypointPayload };
           // Never bind caller 1's AbortSignal to a shared in-flight request.
           const response = await deps.fetch(endpoint, {
             method: "POST",
             headers: { "Content-Type": "application/json", ...authHeaders },
             credentials: "same-origin",
             body: JSON.stringify(bodyPayload),
+            signal: controller.signal,
           });
           if (!response.ok) return null;
           const data = (await response.json()) as BackendRouteResponse;
@@ -466,13 +479,15 @@ export function createBackendWalkingRouter(deps: {
             // Cache only real walking routes so temporary Haversine fallbacks can recover later.
             if (seg.status === "walking") {
               if (cache.size >= CACHE_MAX_SIZE) cache.delete(cache.keys().next().value!);
-              cache.set(reqKey, seg);
+              cache.set(cacheKey(from, to), seg);
             }
             parsed.push(seg);
           }
           return parsed;
         } catch {
           return null;
+        } finally {
+          clearTimeout(timeout);
         }
       })();
 

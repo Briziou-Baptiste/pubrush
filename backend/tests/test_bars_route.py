@@ -7,10 +7,10 @@ from pathlib import Path
 from unittest.mock import patch
 
 import pytest
-from sqlalchemy import text
+from sqlalchemy import select, text
 
 from app.api.routes import bars
-from app.models import Barathon, BarathonStop, WebSession
+from app.models import Barathon, BarathonStop, WebSession, PlacesProviderRollingBudget, PlacesPublicVenue
 from app.schemas import BarSearchResult
 from app.services import web_auth
 
@@ -27,18 +27,12 @@ def _waypoints_toulouse():
 
 
 def _register_waypoints(wps):
-    bars._register_public_venues([
-        BarSearchResult(
-            name=f"Venue {i}",
-            street="Rue Test",
-            city="Toulouse",
-            country="France",
-            latitude=wp["latitude"],
-            longitude=wp["longitude"],
-            stop_type="bar",
-        )
-        for i, wp in enumerate(wps)
-    ])
+    venues = []
+    for i, wp in enumerate(wps):
+        venue = BarSearchResult(name=f"Venue {i}", latitude=wp["latitude"], longitude=wp["longitude"], stop_type="bar")
+        bars._set_osm_public_source(venue, "N", i + 1, "amenity", "bar")
+        venues.append(venue)
+    bars._register_public_venues(venues)
 
 
 def _ors_geojson(waypoints, distances=None, durations=None):
@@ -75,14 +69,12 @@ def _ors_geojson(waypoints, distances=None, durations=None):
 @pytest.fixture(autouse=True)
 def reset_route_state(monkeypatch):
     bars.ROUTE_SEGMENT_CACHE.clear()
-    bars.PUBLIC_VENUE_REGISTRY.clear()
     bars.PROVIDER_BUDGETS["openrouteservice"].reset()
     monkeypatch.delenv("OPENROUTESERVICE_API_KEY", raising=False)
-    monkeypatch.delenv("OPENROUTESERVICE_ENABLED", raising=False)
+    monkeypatch.setenv("OPENROUTESERVICE_ENABLED", "true")
     monkeypatch.delenv("OPENROUTESERVICE_DIRECTIONS_URL", raising=False)
     yield
     bars.ROUTE_SEGMENT_CACHE.clear()
-    bars.PUBLIC_VENUE_REGISTRY.clear()
     bars.PROVIDER_BUDGETS["openrouteservice"].reset()
 
 
@@ -145,7 +137,7 @@ def test_p0_unverified_or_private_coordinates_never_reach_ors_or_cache(client, u
         ]
     }
     with (
-        patch.object(bars, "reserve_provider_daily_call", return_value=True),
+        patch.object(bars, "reserve_ors_call", return_value=(True, "ok")),
         patch.object(bars, "_http_get_json") as mock_http,
     ):
         resp = client.post("/bars/route", json=body_in, headers=user_auth_headers)
@@ -187,7 +179,7 @@ def test_p0_server_resolved_barathon_enforces_membership_and_stop_type(client, d
 
     # Creator gets real ORS ONLY for verified bar->bar segment; meeting_point gets local Haversine
     with (
-        patch.object(bars, "reserve_provider_daily_call", return_value=True),
+        patch.object(bars, "reserve_ors_call", return_value=(True, "ok")),
         patch.object(bars, "_http_get_json", return_value=_ors_geojson(wps[:2], [310.0], [240.0])) as mock_http,
     ):
         resp = client.post(
@@ -214,7 +206,7 @@ def test_route_disabled_never_serves_stale_ors_cache(client, user_auth_headers, 
 
     # Prime cache while enabled
     with (
-        patch.object(bars, "reserve_provider_daily_call", return_value=True),
+        patch.object(bars, "reserve_ors_call", return_value=(True, "ok")),
         patch.object(bars, "_http_get_json", return_value=_ors_geojson(wps, [310.0], [240.0])),
     ):
         r1 = client.post("/bars/route", json={"waypoints": wps}, headers=user_auth_headers)
@@ -239,7 +231,7 @@ def test_route_supports_50_waypoints_and_rejects_51(client, user_auth_headers, m
     monkeypatch.setenv("OPENROUTESERVICE_API_KEY", "test-secret-ors-key")
 
     with (
-        patch.object(bars, "reserve_provider_daily_call", return_value=True),
+        patch.object(bars, "reserve_ors_call", return_value=(True, "ok")),
         patch.object(bars, "_http_get_json", return_value=_ors_geojson(wps50)) as mock_http,
     ):
         ok = client.post("/bars/route", json={"waypoints": wps50}, headers=user_auth_headers)
@@ -282,7 +274,7 @@ def test_route_rejects_incoherent_geometry_and_does_not_cache(client, user_auth_
     for bad_payload in (shifted, reversed_geom, tiny_dist):
         bars.ROUTE_SEGMENT_CACHE.clear()
         with (
-            patch.object(bars, "reserve_provider_daily_call", return_value=True),
+            patch.object(bars, "reserve_ors_call", return_value=(True, "ok")),
             patch.object(bars, "_http_get_json", return_value=bad_payload),
         ):
             resp = client.post("/bars/route", json={"waypoints": wps}, headers=user_auth_headers)
@@ -312,7 +304,7 @@ def test_grouped_chain_binary_split_recovers_routable_segments(client, user_auth
         return _ors_geojson(sub_wps)
 
     with (
-        patch.object(bars, "reserve_provider_daily_call", return_value=True),
+        patch.object(bars, "reserve_ors_call", return_value=(True, "ok")),
         patch.object(bars, "_http_get_json", side_effect=fake_ors) as mock_http,
     ):
         resp = client.post("/bars/route", json={"waypoints": wps}, headers=user_auth_headers)
@@ -338,10 +330,8 @@ def test_budget_counter_preserved_on_fallback(client, db_session, user_auth_head
     assert resp.status_code == 200
     assert resp.json()["provider"] == "haversine"
 
-    count = db_session.execute(
-        text("SELECT reservations FROM places_provider_daily_budgets WHERE provider = 'openrouteservice'")
-    ).scalar_one_or_none()
-    assert count == 1
+    reservations = db_session.scalar(select(PlacesProviderRollingBudget.reservations))
+    assert len(reservations) == 1
 
 
 def test_route_mixed_mode_when_daily_budget_exhausted_with_cached_segment(client, user_auth_headers, monkeypatch):
@@ -350,7 +340,7 @@ def test_route_mixed_mode_when_daily_budget_exhausted_with_cached_segment(client
     _register_waypoints(wps)
 
     with (
-        patch.object(bars, "reserve_provider_daily_call", return_value=True),
+        patch.object(bars, "reserve_ors_call", return_value=(True, "ok")),
         patch.object(bars, "_http_get_json", return_value=_ors_geojson(wps[:2], [310.0], [240.0])),
     ):
         resp1 = client.post("/bars/route", json={"waypoints": wps[:2]}, headers=user_auth_headers)
@@ -358,7 +348,7 @@ def test_route_mixed_mode_when_daily_budget_exhausted_with_cached_segment(client
         assert resp1.json()["summary"]["mode"] == "walking"
 
     with (
-        patch.object(bars, "reserve_provider_daily_call", return_value=False),
+        patch.object(bars, "reserve_ors_call", return_value=(False, "daily_budget_exhausted")),
         patch.object(bars, "_http_get_json") as mock_http,
     ):
         resp2 = client.post("/bars/route", json={"waypoints": wps}, headers=user_auth_headers)
@@ -374,17 +364,10 @@ def test_route_mixed_mode_when_daily_budget_exhausted_with_cached_segment(client
     assert body["attribution"] == bars.OPENROUTESERVICE_ATTRIBUTION
 
 
-def test_purge_all_places_caches_clears_route_and_registry():
-    bars.ROUTE_SEGMENT_CACHE.set(("k",), "v")
-    bars.PUBLIC_VENUE_REGISTRY.set((43.6, 1.44), True)
-    with (
-        patch.object(bars.ROUTE_SEGMENT_CACHE, "purge_expired", return_value=1) as mock_route,
-        patch.object(bars.PUBLIC_VENUE_REGISTRY, "purge_expired", return_value=1) as mock_reg,
-    ):
-        removed = bars.purge_all_places_caches()
-    assert removed >= 2
+def test_purge_all_places_caches_clears_route_only():
+    with patch.object(bars.ROUTE_SEGMENT_CACHE, "purge_expired", return_value=1) as mock_route:
+        assert bars.purge_all_places_caches() >= 1
     mock_route.assert_called_once()
-    mock_reg.assert_called_once()
 
 
 def test_k8s_ors_config_invariants():
@@ -401,3 +384,117 @@ def test_k8s_ors_config_invariants():
     assert "name: OPENROUTESERVICE_API_KEY" in deploy_yaml
     assert "secretKeyRef:" in deploy_yaml
     assert "optional: true" in deploy_yaml
+
+
+
+def _photon_fixture(wps, category="bar", key="amenity"):
+    return {"features": [
+        {"geometry": {"coordinates": [point["longitude"], point["latitude"]]},
+         "properties": {"name": f"Synthetic {i}", "osm_type": "N", "osm_id": i + 1,
+                        "osm_key": key, "osm_value": category}}
+        for i, point in enumerate(wps)
+    ]}
+
+
+def test_residential_photon_without_filter_never_establishes_public_provenance(client, db_session, user_auth_headers, monkeypatch):
+    monkeypatch.setenv("OPENROUTESERVICE_API_KEY", "test-key")
+    monkeypatch.setenv("PLACE_SEARCH_PROVIDER", "photon")
+    wps = _waypoints_toulouse()[:2]
+    with patch.object(bars, "_http_get_json", return_value=_photon_fixture(wps, "house", "building")):
+        found = client.get("/bars/search", params={"q": "Synthetic residence"}, headers=user_auth_headers)
+    assert found.status_code == 200 and len(found.json()) == 2
+    assert db_session.scalars(select(PlacesPublicVenue)).all() == []
+    # Even a preexisting cache entry cannot bypass the durable provenance gate.
+    route_key = bars._route_segment_cache_key(*(bars.RouteCoord(**point) for point in wps))
+    bars.ROUTE_SEGMENT_CACHE.set(route_key, "poisoned")
+    with patch.object(bars, "_http_get_json") as http, patch.object(bars.ROUTE_SEGMENT_CACHE, "get", wraps=bars.ROUTE_SEGMENT_CACHE.get) as read:
+        response = client.post("/bars/route", json={"waypoints": wps}, headers=user_auth_headers)
+    assert response.json()["reason"] == "unverified_waypoints"
+    http.assert_not_called()
+    read.assert_not_called()
+
+
+def test_historical_barathon_requires_public_revalidation_and_survives_cache_expiry(client, db_session, test_user, user_auth_headers, monkeypatch):
+    monkeypatch.setenv("OPENROUTESERVICE_API_KEY", "test-key")
+    monkeypatch.setenv("PLACE_SEARCH_PROVIDER", "photon")
+    wps = _waypoints_toulouse()[:2]
+    barathon = Barathon(name="Historical", created_by_user_id=test_user.id, status="planned", join_code="HIST01",
+                        start_datetime=datetime.now(timezone.utc), max_time_in_bar_minutes=30, travel_time_between_bars_minutes=10)
+    db_session.add(barathon)
+    db_session.flush()
+    db_session.add_all([BarathonStop(barathon_id=barathon.id, name=f"Venue {i}", stop_type="bar", stop_order=i+1, **point) for i,point in enumerate(wps)])
+    db_session.commit()
+    payload = {"barathon_id": barathon.id}
+    # Historical coordinates cannot create their own proof or trigger an external lookup.
+    with patch.object(bars, "_http_get_json") as http:
+        response = client.post("/bars/route", json=payload, headers=user_auth_headers)
+    assert response.json()["reason"] == "unverified_waypoints"
+    http.assert_not_called()
+    # Explicit, bounded venue search obtains identity and category from public OSM metadata.
+    with patch.object(bars, "_http_get_json", return_value=_photon_fixture(wps)) as http:
+        response = client.get("/bars/search", params={"q": "Synthetic venue", "filter_key": "bar"}, headers=user_auth_headers)
+    assert response.status_code == 200 and http.call_count == 1
+    proofs = db_session.scalars(select(PlacesPublicVenue)).all()
+    assert {proof.source_id for proof in proofs} == {"osm:node:1", "osm:node:2"}
+    assert {proof.category for proof in proofs} == {"bar"}
+    # Simulate cache expiry and empty route cache after a process restart.
+    bars.purge_all_places_caches(now=bars.time.time()+7201)
+    with patch.object(bars, "ROUTE_SEGMENT_CACHE", bars.ExpiringCache()), patch.object(bars, "_http_get_json", return_value=_ors_geojson(wps)) as http:
+        response = client.post("/bars/route", json=payload, headers=user_auth_headers)
+    assert response.json()["provider"] == "openrouteservice" and http.call_count == 1
+    # A same-ID stop edit cannot reuse a stale expected-coordinate request.
+    stop = db_session.scalar(select(BarathonStop).where(BarathonStop.barathon_id == barathon.id).order_by(BarathonStop.stop_order))
+    stop.latitude = 43.62
+    db_session.commit()
+    stale = client.post("/bars/route", json={**payload, "waypoints": wps}, headers=user_auth_headers)
+    assert stale.status_code == 409
+
+
+@pytest.mark.parametrize("code", [403, 429])
+def test_ors_throttling_stops_chain_recovery_and_next_request(client, user_auth_headers, monkeypatch, code):
+    monkeypatch.setenv("OPENROUTESERVICE_API_KEY", "test-key")
+    wps = _waypoints_toulouse()
+    _register_waypoints(wps)
+    failure = urllib.error.HTTPError(bars.OPENROUTESERVICE_DEFAULT_URL, code, "Throttled", {}, BytesIO(b"{}"))
+    with patch.object(bars, "_http_get_json", side_effect=failure) as http:
+        for _ in range(2):
+            response = client.post("/bars/route", json={"waypoints": wps}, headers=user_auth_headers)
+            assert response.json()["reason"] == "provider_rate_limited"
+        assert http.call_count == 1
+
+
+def test_ors_default_disabled_even_with_key(client, user_auth_headers, monkeypatch):
+    monkeypatch.delenv("OPENROUTESERVICE_ENABLED", raising=False)
+    monkeypatch.setenv("OPENROUTESERVICE_API_KEY", "test-key")
+    with patch.object(bars, "_http_get_json") as http:
+        response = client.post("/bars/route", json={"waypoints": _waypoints_toulouse()}, headers=user_auth_headers)
+    assert response.json()["reason"] == "disabled"
+    http.assert_not_called()
+
+
+def test_source_reclassification_revokes_proof_before_cache_access(client, db_session, user_auth_headers, monkeypatch):
+    monkeypatch.setenv("OPENROUTESERVICE_API_KEY", "test-key")
+    monkeypatch.setenv("PLACE_SEARCH_PROVIDER", "photon")
+    wps = _waypoints_toulouse()[:2]
+    _register_waypoints(wps)
+    with patch.object(bars, "_http_get_json", return_value=_ors_geojson(wps)):
+        assert client.post("/bars/route", json={"waypoints": wps}, headers=user_auth_headers).json()["provider"] == "openrouteservice"
+    with patch.object(bars, "_http_get_json", return_value=_photon_fixture(wps, "house", "building")):
+        assert client.get("/bars/search", params={"q": "Reclassified residence"}, headers=user_auth_headers).status_code == 200
+    assert db_session.scalars(select(PlacesPublicVenue)).all() == []
+    with patch.object(bars, "_http_get_json") as http, patch.object(bars.ROUTE_SEGMENT_CACHE, "get") as read:
+        response = client.post("/bars/route", json={"waypoints": wps}, headers=user_auth_headers)
+    assert response.json()["reason"] == "unverified_waypoints"
+    http.assert_not_called()
+    read.assert_not_called()
+
+
+def test_meeting_point_even_at_public_coordinates_is_not_routed(client, user_auth_headers, monkeypatch):
+    monkeypatch.setenv("OPENROUTESERVICE_API_KEY", "test-key")
+    wps = _waypoints_toulouse()[:2]
+    _register_waypoints(wps)
+    with patch.object(bars, "_http_get_json") as http, patch.object(bars.ROUTE_SEGMENT_CACHE, "get") as read:
+        response = client.post("/bars/route", json={"waypoints": [{**wps[0], "stop_type": "meeting_point"}, wps[1]]}, headers=user_auth_headers)
+    assert response.json()["reason"] == "unverified_waypoints"
+    http.assert_not_called()
+    read.assert_not_called()

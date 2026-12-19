@@ -1,6 +1,6 @@
 from datetime import datetime
 from typing import Literal, Optional
-from pydantic import BaseModel, EmailStr, Field, field_validator
+from pydantic import BaseModel, EmailStr, Field, PrivateAttr, field_validator
 
 
 class UserCreate(BaseModel):
@@ -301,6 +301,8 @@ class BarathonExpensesReport(BaseModel):
     balances: list[UserBalanceRead]
 
 class BarSearchResult(BaseModel):
+    # Populated only by trusted server-side provider parsers; excluded from API JSON.
+    _public_source: Optional[tuple[str, Optional[str]]] = PrivateAttr(default=None)
     name: str
     street: Optional[str] = None
     city: Optional[str] = None
