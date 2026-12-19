@@ -123,14 +123,15 @@ test('STABILITY-001: admissionSocket cleanup while CONNECTING defers close until
   }
 });
 
-test('STABILITY-001: Brand supports custom href and MemberSpace routes logo click to /app', () => {
+test('STABILITY-001: Brand supports custom href and MemberSpace routes logo click to public landing while Accueil remains /app', () => {
   const brandSrc = fs.readFileSync(path.resolve(webRoot, 'src/components/Brand.tsx'), 'utf8');
   const memberSpaceSrc = fs.readFileSync(path.resolve(webRoot, 'src/components/MemberSpace.tsx'), 'utf8');
   const landingSrc = fs.readFileSync(path.resolve(webRoot, 'src/app/page.tsx'), 'utf8');
 
   assert.match(brandSrc, /href\s*=\s*"\/"/);
   assert.match(brandSrc, /brandHref\s*=\s*"\/"/);
-  assert.match(memberSpaceSrc, /<Header\s+brandHref="\/app">/);
+  assert.match(memberSpaceSrc, /<Header>/);
+  assert.match(memberSpaceSrc, /href: "\/app", label: "Accueil"/);
   assert.match(landingSrc, /readWebSession\(/);
   assert.match(landingSrc, /!session\.user\.is_guest/);
   assert.match(landingSrc, /href="\/app"/);

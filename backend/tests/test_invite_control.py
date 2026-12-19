@@ -243,3 +243,19 @@ def test_watcher_cancels_before_failed_barathon_can_admit(client, db_session, ma
     assert manual.status == "failed"
     assert client.get(f"{SUBMIT}/{request_id}", headers=key).json()["status"] == "cancelled"
     assert client.post(decision_path(manual, request_id), headers=user_auth_headers, json={"decision": "approve"}).status_code == 409
+
+
+def test_recipe_lookup_discloses_only_open_invitation_preview(client, db_session, manual):
+    path = "/barathons/invitations/lookup"
+    payload = {"join_code": manual.join_code}
+    assert client.post(path, json=payload).json() == {"mode": "manual_approval"}
+    manual.invitation_mode = "open_code"
+    db_session.commit()
+    response = client.post(path, json=payload)
+    assert response.status_code == 200
+    assert response.headers["cache-control"] == "no-store"
+    assert set(response.json()) == {"mode", "name", "start_datetime", "creator_username"}
+    assert response.json()["name"] == manual.name
+    manual.invitation_mode = "closed"
+    db_session.commit()
+    assert client.post(path, json=payload).status_code == 404

@@ -59,6 +59,49 @@ export async function POST(request: NextRequest) {
     return json({ message: "Code d’invitation invalide." }, 400);
   }
 
+  // Member requests keep the member cookie; never use the guest recovery flow.
+  if (["member-submit", "member-status", "member-cancel"].includes(action)) {
+    const cookie = sessionCookieHeader(request.cookies.get(WEB_SESSION_COOKIE)?.value);
+    const csrf = request.headers.get("x-csrf-token");
+    if (!cookie || !csrf) return json({ message: "Session membre requise." }, 401);
+    const memberCookieName = "pubrush_member_admission_" + createHash("sha256").update(code).digest("hex").slice(0, 24);
+    const attributes = { httpOnly: true, secure: true, sameSite: "strict" as const, path: PATH };
+    const resume = action === "member-status" && !input.id;
+    const id = input.id ?? request.cookies.get(memberCookieName)?.value;
+    if (resume && !id) return json({ attempt: false });
+    if (action !== "member-submit" && (typeof id !== "string" || !/^[a-f0-9]{32}$/.test(id)))
+      return json({ message: "Demande invalide." }, 400);
+    const submit = action === "member-submit";
+    const path = submit ? "/admissions" : `/admissions/${id}${action === "member-cancel" ? "/cancel" : ""}`;
+    try {
+      const response = await fetch(new URL("/barathons" + path, webUpstream()), {
+        method: action === "member-status" ? "GET" : "POST",
+        redirect: "error", cache: "no-store",
+        signal: AbortSignal.any([request.signal, AbortSignal.timeout(7000)]),
+        headers: {
+          Cookie: cookie, Origin: origin, "X-CSRF-Token": csrf,
+          ...(submit ? { "Content-Type": "application/json", "X-Admission-Key": randomBytes(32).toString("base64url") } : {}),
+        },
+        body: submit ? JSON.stringify({ join_code: code }) : undefined,
+      });
+      // Duplicate pending requests return an owned admission state (409).
+      if (!response.ok && response.headers.get("X-Error-Code") !== "ADMISSION_ALREADY_PENDING") {
+        if (resume && response.status === 404) {
+          const result = json({ attempt: false });
+          result.cookies.set(memberCookieName, "", { ...attributes, maxAge: 0 });
+          return result;
+        }
+        return json({ message: "Demande indisponible." }, response.status);
+      }
+      const state = await response.json();
+      const result = json(state, response.ok ? response.status : 200);
+      if (state.status === "pending" && typeof state.id === "string" && /^[a-f0-9]{32}$/.test(state.id))
+        result.cookies.set(memberCookieName, state.id, { ...attributes, maxAge: MAX_AGE });
+      else result.cookies.set(memberCookieName, "", { ...attributes, maxAge: 0 });
+      return result;
+    } catch { return json({ message: "Service d’admission indisponible." }, 503); }
+  }
+
   const name = "pubrush_admission_" + createHash("sha256").update(code).digest("hex").slice(0, 24);
   const cookie = request.cookies.get(name)?.value;
   const attempt = readAttempt(cookie);

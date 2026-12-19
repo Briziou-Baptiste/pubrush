@@ -1,13 +1,22 @@
 "use client";
 
-import React, { useState } from "react";
+import React, { useEffect, useState } from "react";
 import { useRouter } from "next/navigation";
 import { PublicForm } from "@/components/Brand";
 import { ArrowRight, KeyRound, PartyPopper } from "lucide-react";
+import { readWebSession } from "@/lib/webSession";
 import { normalizeJoinCode } from "@/lib/barathon/types";
 
 export default function JoinByCodePage() {
   const router = useRouter();
+  const [member, setMember] = useState(false);
+  useEffect(() => {
+    const controller = new AbortController();
+    void readWebSession(controller).then(session => {
+      if (!controller.signal.aborted) setMember(Boolean(session && !session.user.is_guest));
+    }).catch(() => {});
+    return () => controller.abort();
+  }, []);
   const [codeInput, setCodeInput] = useState("");
   const [error, setError] = useState<string | null>(null);
 
@@ -23,7 +32,7 @@ export default function JoinByCodePage() {
   }
 
   return (
-    <PublicForm>
+    <PublicForm member={member}>
           <div className="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-amber-500/10 border border-amber-500/20 text-amber-400 text-xs font-semibold mb-4">
             <PartyPopper className="w-3.5 h-3.5" aria-hidden="true" />
             <span>Rejoindre un barathon</span>
@@ -33,7 +42,7 @@ export default function JoinByCodePage() {
             Entre ton code d&apos;invitation
           </h1>
           <p className="text-sm text-slate-400 text-pretty mb-6">
-            Saisis le code de l’organisateur pour rejoindre la soirée en tant qu’invité, sans compte.
+            Saisis le code de l’organisateur pour vérifier l’invitation avant de rejoindre la soirée.
           </p>
 
           <form onSubmit={handleSubmit} className="flex flex-col gap-4" noValidate>

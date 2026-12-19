@@ -275,6 +275,46 @@ async function main() {
   }
 
   await qualifyRouting();
+  phase = "recette membre et file d’admission temps réel";
+  const recipeHost = await account('RecipeHost');
+  const recipeMember = await account('RecipeMember');
+  const recipeEvent = await barathon(recipeHost.token, 'manual_approval', 'Recette membre', 1);
+  const recipeOpen = await barathon(recipeHost.token, 'open_code', 'Recette libre', 2);
+  const hostBrowser = await context();
+  const memberBrowser = await context();
+  try {
+    await webLogin(hostBrowser, recipeHost);
+    await webLogin(memberBrowser, recipeMember);
+    const hostPage = await hostBrowser.newPage();
+    await hostPage.goto(WEB + `/participants?barathon=${recipeEvent.id}&from=planned`);
+    await hostPage.getByRole('status').filter({ hasText: 'Demandes en attente' }).waitFor();
+    assert.match(await hostPage.getByRole('status').filter({ hasText: 'Demandes en attente' }).innerText(), /\(0\)/);
+    const memberPage = await memberBrowser.newPage();
+    await memberPage.goto(WEB + '/join/' + recipeEvent.join_code);
+    await memberPage.getByRole('button', { name: 'Demander à rejoindre' }).click();
+    await memberPage.getByText('Demande en attente de confirmation.').waitFor();
+    await memberPage.reload();
+    await memberPage.getByText('Demande en attente de confirmation.').waitFor();
+    await hostPage.bringToFront();
+    await hostPage.getByText('RecipeMember', { exact: true }).waitFor();
+    assert.match(await hostPage.getByRole('status').filter({ hasText: 'Demandes en attente' }).innerText(), /\(1\)/);
+    await hostPage.getByRole('button', { name: 'Accepter', exact: true }).click();
+    await hostPage.getByRole('button', { name: 'Retirer l’accès', exact: true }).waitFor();
+    await memberPage.bringToFront();
+    await memberPage.waitForURL(WEB + `/app/planned/${recipeEvent.id}`);
+    const identity = await (await memberBrowser.request.get(WEB + '/api/auth/session')).json();
+    assert.equal(identity.user.id, recipeMember.id);
+    assert.equal(identity.user.is_guest, false);
+    await memberPage.goto(WEB + '/join/' + recipeOpen.join_code);
+    await memberPage.getByRole('heading', { name: 'Recette libre', exact: true }).waitFor();
+    await memberPage.getByRole('button', { name: 'Rejoindre avec mon compte' }).click();
+    await memberPage.waitForURL(WEB + `/app/planned/${recipeOpen.id}`);
+    assert.equal((await (await memberBrowser.request.get(WEB + '/api/auth/session')).json()).user.id, recipeMember.id);
+    if (process.env.PUBRUSH_SHOTS) {
+      await hostPage.setViewportSize({ width: 390, height: 844 });
+      await hostPage.screenshot({path: join(process.env.PUBRUSH_SHOTS, 'pubrush-admissions-recette-390.png'), fullPage:true});
+    }
+  } finally { await hostBrowser.close(); await memberBrowser.close(); }
   const guestContext = await context();
   try {
     phase = "compatibilité des routes historiques";

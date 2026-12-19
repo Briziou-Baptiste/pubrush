@@ -305,6 +305,11 @@ def block_ors_calls(seconds: int) -> None:
 
 # Conservative per-provider budgets sized for public OSM services & shared VPS.
 PROVIDER_BUDGETS: dict[str, ProviderBudget] = {
+    # Reserve most of the existing Photon budget for intentional searches.
+    "photon_autocomplete": ProviderBudget(
+        "photon_autocomplete", max_concurrent=1, rate_per_window=3, rate_window_seconds=10.0,
+        daily_budget=400, timeout_seconds=4.0, max_attempts=1,
+    ),
     "photon": ProviderBudget(
         "photon", max_concurrent=2, rate_per_window=10, rate_window_seconds=10.0,
         daily_budget=2000, timeout_seconds=4.0, max_attempts=1,
@@ -496,19 +501,20 @@ def search_bars(
     lon: Optional[float] = None,
     filter_key: Optional[str] = Query(None, max_length=MAX_FILTER_KEY_LEN),
     coord_source: Optional[str] = Query("unknown", max_length=20),
+    autocomplete: bool = False,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
     _validate_coords(lat, lon)
     query_str = q.strip()
-    if len(query_str) < 2:
+    if len(query_str) < (3 if autocomplete else 2):
         return []
 
     cacheable = _is_cacheable_coord_source(lat, lon, coord_source)
     # Keys use only verified public city coordinates (four decimals).
     lat_key = round(lat, 4) if lat is not None else None
     lon_key = round(lon, 4) if lon is not None else None
-    cache_key = (query_str.lower(), lat_key, lon_key, filter_key)
+    cache_key = (query_str.lower(), lat_key, lon_key, filter_key) if not autocomplete else (query_str.lower(), lat_key, lon_key, filter_key, "autocomplete")
 
     if cacheable:
         cached = SEARCH_CACHE.get(cache_key)
@@ -522,7 +528,7 @@ def search_bars(
         if filter_obj:
             google_type = filter_obj.google_type
 
-    provider = os.getenv("PLACE_SEARCH_PROVIDER", "photon").lower()
+    provider = "photon" if autocomplete else os.getenv("PLACE_SEARCH_PROVIDER", "photon").lower()
     results = []
 
     if provider == "google":
@@ -533,7 +539,18 @@ def search_bars(
             results = search_google_places(query_str, lat, lon, key, google_type, filter_key)
 
     if provider == "photon":
-        results = search_photon(query_str, lat, lon, filter_key)
+        if autocomplete:
+            budget = PROVIDER_BUDGETS["photon_autocomplete"]
+            ok, _ = budget.try_acquire()
+            if not ok:
+                raise HTTPException(429, "Limite des suggestions atteinte.")
+            try:
+                # The existing Photon provider budget still applies to every call.
+                results = search_photon(query_str, lat, lon, "venue")
+            finally:
+                budget.release()
+        else:
+            results = search_photon(query_str, lat, lon, filter_key)
 
     # Prioritize/only show results in the user's city (within 35 km) if possible
     if lat is not None and lon is not None and results:
@@ -549,6 +566,8 @@ def search_bars(
         if local_results:
             results = local_results
 
+    if autocomplete:
+        results = results[:3]
     _register_public_venues(results)
     if cacheable:
         SEARCH_CACHE.set(cache_key, results)
@@ -556,7 +575,11 @@ def search_bars(
 
 def search_photon(q: str, lat: Optional[float], lon: Optional[float], filter_key: Optional[str] = None, *, timeout: float = 5):
     query_params = {"q": q, "limit": 15}  # Request slightly more to allow filtering
-    if filter_key == 'bar':
+    if filter_key == "venue":
+        query_params["osm_tag"] = [f"amenity:{kind}" for kind in (
+            "pub", "bar", "biergarten", "nightclub", "restaurant", "fast_food", "cafe", "food_court",
+        )]
+    elif filter_key == 'bar':
         query_params['osm_tag'] = ['amenity:pub', 'amenity:bar', 'amenity:biergarten', 'amenity:nightclub']
     elif filter_key == 'food':
         query_params['osm_tag'] = ['amenity:restaurant', 'amenity:fast_food', 'amenity:cafe', 'amenity:food_court']
@@ -590,7 +613,12 @@ def search_photon(q: str, lat: Optional[float], lon: Optional[float], filter_key
             # If a filter is active, check if it matches the osm_key/osm_value
             if filter_key:
                 # Dynamic matching rules
-                if filter_key == "bar":
+                if filter_key == "venue":
+                    if not (osm_key == "amenity" and osm_val in (
+                        "pub", "bar", "biergarten", "nightclub", "restaurant", "fast_food", "cafe", "food_court",
+                    )):
+                        continue
+                elif filter_key == "bar":
                     if not (osm_key == "amenity" and osm_val in ["pub", "bar", "biergarten", "nightclub"]):
                         continue
                 elif filter_key == "food":
@@ -608,7 +636,7 @@ def search_photon(q: str, lat: Optional[float], lon: Optional[float], filter_key
                     if not (osm_key == "amenity" and osm_val == "restaurant"):
                         continue
                 
-                stop_type = filter_key
+                stop_type = ("bar" if osm_val in ("bar", "pub", "biergarten", "nightclub") else "food") if filter_key == "venue" else filter_key
             else:
                 stop_type = "bar" if osm_val in ["bar", "pub", "biergarten", "nightclub"] else "food"
             

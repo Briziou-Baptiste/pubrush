@@ -2,6 +2,7 @@
 
 import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import Link from "next/link";
+import { invitationMessage, shareInvitation } from "@/lib/barathon/invitationMessage";
 import { useParams, useRouter } from "next/navigation";
 import {
   ArrowLeft,
@@ -286,13 +287,13 @@ function Planned({ id, user, onSessionLost }: MemberProps & { id: string }) {
 
   async function share() {
     if (!detail?.join_code) return;
-    const url = new URL(`/join/${encodeURIComponent(detail.join_code)}`, window.location.origin).href;
     try {
-      if (navigator.share) await navigator.share({ title: detail.name, url });
-      else {
-        await navigator.clipboard.writeText(url);
-        setNotice("Lien d’invitation copié.");
-      }
+      const current = await request<BarathonDetail>(`/barathons/${id}`, new AbortController());
+      if (current.status !== "planned" || current.invitation_mode === "closed" || !current.join_code || current.created_by_user_id !== user.id) throw new Error();
+      const url = new URL(`/join/${encodeURIComponent(current.join_code)}`, window.location.origin).href;
+      const organizer = current.participants?.find(p => p.user.id === current.created_by_user_id)?.user.username;
+      const text = invitationMessage({ title: current.name, organizer, date: current.start_datetime, url });
+      if (await shareInvitation(current.name, text) === "copied") setNotice("Message d’invitation copié.");
     } catch {
       setNotice("Utilise le lien d’invitation ci-dessous pour le partager.");
     }
@@ -523,7 +524,7 @@ function Planned({ id, user, onSessionLost }: MemberProps & { id: string }) {
                     </p>
                   )}
                   <Button asChild size="sm" variant="outline" className="w-full justify-center">
-                    <Link href={`/participants?barathon=${id}`}>
+                    <Link href={`/participants?barathon=${id}&from=planned`}>
                       <Users size={14} aria-hidden /> Participants et admissions
                     </Link>
                   </Button>

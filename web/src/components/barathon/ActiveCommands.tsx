@@ -2,6 +2,7 @@
 
 import { useEffect, useRef, useState } from "react";
 import Link from "next/link";
+import { invitationMessage, shareInvitation } from "@/lib/barathon/invitationMessage";
 import { CheckCircle2, Flag, KeyRound, Plus, RefreshCw, Square, Users } from "lucide-react";
 import VenueSearch, { type Venue } from "@/components/planning/VenueSearch";
 import { Badge } from "@/components/ui/badge";
@@ -87,11 +88,9 @@ export default function ActiveCommands({ detail, currentStop, userId, role, conn
       await sessionHeaders(controller, userId);
       if (fresh.status !== "started" || fresh.invitation_mode === "closed" || !fresh.join_code) throw new Error();
       const url = new URL(`/join/${encodeURIComponent(fresh.join_code)}`, window.location.origin).href;
-      if (navigator.share) await navigator.share({ title: fresh.name, url });
-      else {
-        await navigator.clipboard.writeText(url);
-        setNotice("Lien d’invitation copié.");
-      }
+      const organizer = fresh.participants?.find(p => p.user.id === fresh.created_by_user_id)?.user.username;
+      const text = invitationMessage({ title: fresh.name, organizer, date: fresh.start_datetime, url });
+      if (await shareInvitation(fresh.name, text) === "copied") setNotice("Message d’invitation copié.");
     } catch {
       setNotice("Invitation indisponible ou partage annulé.");
     }
@@ -121,7 +120,7 @@ export default function ActiveCommands({ detail, currentStop, userId, role, conn
           </Button>
         )}
         <Button asChild size="sm">
-          <Link href={`/participants?barathon=${id}`}>
+          <Link href={`/participants?barathon=${id}&from=active`}>
             <Users size={14} aria-hidden /> Participants et admissions
           </Link>
         </Button>

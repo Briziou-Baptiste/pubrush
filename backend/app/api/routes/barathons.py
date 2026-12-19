@@ -437,7 +437,7 @@ async def add_participants_to_barathon(
     if changes:
         await websocket_service.notify_admissions_changed(db, barathon_id, changes)
     refresh = {"type": "BARATHON_LIST_REFRESH", "barathon_id": barathon_id}
-    for user_id in missing_to_add:
+    for user_id in existing_user_ids | missing_to_add:
         ws_manager.enqueue_to_user(user_id, refresh)
 
     updated_barathon = db.scalar(
@@ -504,6 +504,10 @@ async def remove_participant_from_barathon(
     ws_manager.enqueue_to_user(user_id, {"type": "BARATHON_ACCESS_CHANGED", "barathon_id": barathon_id})
     ws_manager.enqueue_to_user(user_id, {"type": "BARATHON_LIST_REFRESH", "barathon_id": barathon_id})
     await websocket_service.notify_admissions_changed(db, barathon_id, [])
+    for remaining_id in db.scalars(select(BarathonParticipant.user_id).where(
+        BarathonParticipant.barathon_id == barathon_id,
+    )):
+        ws_manager.enqueue_to_user(remaining_id, {"type": "BARATHON_LIST_REFRESH", "barathon_id": barathon_id})
 
     updated_barathon = db.scalar(
         select(Barathon)

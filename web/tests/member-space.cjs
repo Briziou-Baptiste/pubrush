@@ -7,7 +7,7 @@ async function responsive(page, name, widths = [320, 390, 768, 1024, 1280]) {
     await page.setViewportSize({ width, height: width < 768 ? 844 : 900 });
     const overflow = await page.evaluate(() => document.documentElement.scrollWidth > innerWidth);
     assert.equal(overflow, false, name + ' déborde à ' + width + ' px');
-    if (process.env.PUBRUSH_SHOTS && [390, 1280].includes(width)) {
+    if (process.env.PUBRUSH_SHOTS && [320, 390, 1280].includes(width)) {
       await page.evaluate(() => Promise.all(Array.from(document.images, image => image.decode().catch(() => {}))));
       await page.screenshot({
         path: join(process.env.PUBRUSH_SHOTS, `pubrush-${name}-${width}.png`),
@@ -52,8 +52,12 @@ async function memberSpace({ WEB, context, account, barathon, request, staff }) 
     for (const item of [past, upcoming, active]) await heading(item.name).waitFor();
     assert.equal(await link('Administration').count(), 0);
     await responsive(page, 'tableau');
+    await page.getByRole('link', {name: 'PubRush', exact: true}).click();
+    await page.waitForURL(WEB + '/');
+    await link('Mon espace').click();
+    await heading('Mes barathons').waitFor();
     await page.setViewportSize({ width: 390, height: 844 });
-    await link('Rejoindre en invité').click();
+    await link('Rejoindre un barathon').click();
     await page.locator('#join-code').waitFor();
     await responsive(page, 'invitation');
     await page.locator('#join-code').fill(upcoming.join_code);
@@ -64,6 +68,8 @@ async function memberSpace({ WEB, context, account, barathon, request, staff }) 
     await page.getByRole('button', { name: 'Régénérer le code' }).waitFor();
     assert.equal(await page.getByRole('combobox', { name: 'Barathon' }).inputValue(), String(upcoming.id));
     await responsive(page, 'participants');
+    await link('Retour à l’accueil').click();
+    await heading('Mes barathons').waitFor();
     await page.goto(WEB + '/participants?barathon=999999');
     await page.locator('option:checked').waitFor({ state: 'attached' });
     assert.equal(await page.getByRole('combobox', { name: 'Barathon' }).inputValue(), '');
@@ -126,7 +132,7 @@ async function memberSpace({ WEB, context, account, barathon, request, staff }) 
       await tabB.waitForURL(WEB + '/app');
       await tabA.locator('#username').fill('ConflitOnglet');
       await tabA.getByRole('button', { name: 'Demander à rejoindre' }).click();
-      await tabA.getByRole('heading', { name: 'Rejoindre en invité ?' }).waitFor();
+      await tabA.getByRole('heading', { name: 'Rejoindre un barathon' }).waitFor();
       const stillMember = await (await conflictContext.request.get(WEB + '/api/auth/session')).json();
       assert.equal(stillMember.user.id, member.id);
       assert.equal(stillMember.user.is_guest, false);

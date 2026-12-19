@@ -26,11 +26,11 @@ export function Header({ children, menu, brandHref = "/" }: { children: ReactNod
   );
 }
 
-export function PublicForm({ children, login = false, footer }: { children: ReactNode; login?: boolean; footer?: ReactNode }) {
+export function PublicForm({ children, login = false, member = false, footer }: { children: ReactNode; login?: boolean; member?: boolean; footer?: ReactNode }) {
   return (
     <div className="pr-shell">
       <Header>
-        {login
+        {member ? <Link className="pr-button" href="/app">Mon espace</Link> : login
           ? <Link className="pr-button pr-invite" href="/join">Invitation</Link>
           : <Link className="pr-button" href="/login">Connexion</Link>}
       </Header>

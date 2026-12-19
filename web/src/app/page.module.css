@@ -13,7 +13,7 @@
 }
 
 .desktopLinks {
-  @apply hidden lg:flex items-center gap-3 xl:gap-7;
+  @apply hidden xl:flex items-center gap-2;
 }
 
 .navLink {
@@ -21,15 +21,15 @@
 }
 
 .burgerBtn {
-  @apply lg:hidden min-h-11 min-w-11 p-2 rounded-lg bg-slate-900 border border-slate-800 text-slate-300 hover:text-white;
+  @apply xl:hidden min-h-11 min-w-11 p-2 rounded-lg bg-slate-900 border border-slate-800 text-slate-300 hover:text-white;
 }
 
 .mobileDropdown {
-  @apply lg:hidden border-t border-slate-900 bg-slate-950 px-6 py-6 flex flex-col gap-4;
+  @apply xl:hidden border-t border-slate-900 bg-slate-950 px-6 py-6 flex flex-col gap-4;
 }
 
 .mobileNavLink {
-  @apply text-lg font-medium py-2 text-slate-300 hover:text-white no-underline;
+  @apply flex min-h-11 items-center text-sm font-medium py-2 text-slate-300 hover:text-white no-underline;
 }
 
 .mobileNavBtnJoin {

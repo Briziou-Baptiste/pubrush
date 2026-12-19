@@ -195,7 +195,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: pubrush-active-captures
-          path: ${{ runner.temp }}/pubrush-active-shots/pubrush-actif-*.png
+          path: ${{ runner.temp }}/pubrush-active-shots/pubrush-*.png
           if-no-files-found: warn
           retention-days: 7
 

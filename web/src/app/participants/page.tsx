@@ -4,6 +4,7 @@ import { useEffect, useRef, useState } from "react";
 import { useSearchParams } from "next/navigation";
 import MemberSpace, { type MemberProps } from "@/components/MemberSpace";
 import Link from "next/link";
+import { invitationMessage, shareInvitation } from "@/lib/barathon/invitationMessage";
 import { listenForAdmissions } from "@/lib/barathon/admissionSocket";
 import { request, type Summary } from "@/lib/barathon/member";
 import type { BarathonDetail } from "@/lib/barathon/types";
@@ -23,7 +24,11 @@ export default function ParticipantsPage() {
 }
 
 function BarathonPicker({ user, onSessionLost }: MemberProps) {
-  const requested = useSearchParams().get("barathon");
+  const params = useSearchParams();
+  const requested = params.get("barathon");
+  const from = params.get("from");
+  const returnHref = requested && /^[1-9]\d*$/.test(requested) && (from === "active" || from === "planned")
+    ? `/app/${from}/${requested}` : from === "profile" ? "/profile" : from === "create" ? "/app/create" : "/app";
   const [list, setList] = useState<Pick<Summary, "id" | "name">[]>();
   const [choice, setChoice] = useState<string>();
   const [failed, setFailed] = useState(false);
@@ -50,6 +55,7 @@ function BarathonPicker({ user, onSessionLost }: MemberProps) {
   }, [user.id, onSessionLost]);
 
   return <main className="pr-content max-w-3xl">
+    <Link href={returnHref} className="inline-flex min-h-11 items-center text-sm font-semibold text-slate-300 hover:text-white">← Retour {returnHref === "/app" ? "à l’accueil" : returnHref === "/profile" ? "au profil" : returnHref === "/app/create" ? "à la création" : "au barathon"}</Link>
     <p className="pr-kicker">Mes barathons</p>
     <h1 className="pr-title mt-2 mb-7">Participants</h1>
     {failed ? <p role="alert">Impossible de charger tes barathons.</p>
@@ -70,6 +76,7 @@ function BarathonPicker({ user, onSessionLost }: MemberProps) {
 function Participants({ id, userId, onSessionLost }: { id: number; userId: number; onSessionLost: () => void }) {
   const [snapshot, setSnapshot] = useState<Snapshot | null>(null);
   const [busy, setBusy] = useState(false);
+  const [shareNotice, setShareNotice] = useState("");
   const [error, setError] = useState("");
   const commands = useRef<{ reload: () => void; mutate: (suffix: string, method: string, data?: object) => void } | null>(null);
 
@@ -153,7 +160,18 @@ function Participants({ id, userId, onSessionLost }: { id: number; userId: numbe
   const detail = snapshot?.detail;
   const isCreator = detail?.created_by_user_id === snapshot?.userId;
   const canModerate = snapshot && (isCreator || detail?.participants?.some(p => p.user.id === snapshot.userId && p.role === "co_host"));
+  async function share() {
+    try {
+      const current = await request<BarathonDetail>(`/barathons/${id}`, new AbortController());
+      if (current.created_by_user_id !== userId || !current.join_code || current.invitation_mode === "closed" || !["planned", "started"].includes(current.status)) throw new Error();
+      const url = new URL(`/join/${encodeURIComponent(current.join_code)}`, window.location.origin).href;
+      const organizer = current.participants?.find(p => p.user.id === current.created_by_user_id)?.user.username;
+      const text = invitationMessage({ title: current.name, organizer, date: current.start_datetime, url });
+      if (await shareInvitation(current.name, text) === "copied") setShareNotice("Message d’invitation copié.");
+    } catch { setShareNotice("Invitation indisponible. Actualise les informations."); }
+  }
   return <section className="pr-card grid gap-5">
+    {shareNotice && <p role="status" className="text-sm text-slate-300">{shareNotice}</p>}
     {error && <p role="alert" className="text-rose-300">{error}</p>}
     {settings && <div className="grid gap-3">
       <label>Mode d’admission
@@ -167,7 +185,10 @@ function Participants({ id, userId, onSessionLost }: { id: number; userId: numbe
         </select>
       </label>
       {settings.join_code && settings.mode !== "closed" &&
-        <Link className="pr-button pr-invite" href={`/join/${encodeURIComponent(settings.join_code)}`}>Invitation · {settings.join_code}</Link>}
+        <div className="flex flex-wrap gap-2">
+          <Link className="pr-button pr-invite" href={`/join/${encodeURIComponent(settings.join_code)}`}>Invitation · {settings.join_code}</Link>
+          <button className="pr-button" type="button" disabled={busy} onClick={() => void share()}>Partager l’invitation</button>
+        </div>}
       <button className={actionStyle} disabled={busy} onClick={() => {
         if (window.confirm("Régénérer le code et annuler les demandes en attente ?")) {
           commands.current?.mutate("/invitation/rotate-code", "POST", { revision: settings.revision });
@@ -175,7 +196,7 @@ function Participants({ id, userId, onSessionLost }: { id: number; userId: numbe
       }}>Régénérer le code</button>
     </div>}
     {canModerate && <div>
-      <h2 className="font-bold mb-3">Demandes en attente ({snapshot.queue.length})</h2>
+      <h2 className="font-bold mb-3 flex items-center gap-2" role="status" aria-live="polite">Demandes en attente <span className={`rounded-full px-2 py-0.5 text-xs ${snapshot.queue.length ? "bg-amber-500/15 text-amber-200" : "bg-slate-800 text-slate-300"}`}>({snapshot.queue.length})</span></h2>
       <ul className="grid gap-3">{snapshot.queue.map(item => <li key={item.id} className="flex flex-wrap gap-2 items-center">
         <span className="mr-auto">{item.username}</span>
         <button className={actionStyle} disabled={busy} onClick={() =>
