@@ -131,6 +131,9 @@ function SpotlightActive({
               </Link>
             </Button>
             <Button asChild size="sm">
+              <Link href={`/app/history/${item.id}#depenses`}>Dépenses</Link>
+            </Button>
+            <Button asChild size="sm">
               <Link href={participants(item.id)}>
                 <Users size={14} aria-hidden /> Voir les participants
               </Link>
@@ -278,6 +281,7 @@ function DashboardContent(props: MemberProps) {
           <h1 className="pr-title mt-1">Mes barathons</h1>
         </div>
         <div className="flex flex-wrap gap-2">
+          <Button asChild size="sm"><Link href="/app/expenses">Mes dépenses</Link></Button>
           <Button asChild variant="primary" size="sm">
             <Link href="/app/create">
               <Plus size={15} aria-hidden /> Créer un barathon
@@ -348,14 +352,14 @@ function DashboardContent(props: MemberProps) {
                 {visiblePast.map(item => (
                   <li key={item.id} className="flex items-center justify-between gap-3 py-2.5 first:pt-0 last:pb-0">
                     <div className="min-w-0">
-                      <h3 className="truncate text-sm font-bold text-white">{item.name}</h3>
+                      <h3 className="text-sm font-bold text-white"><Link className="block truncate hover:text-rose-300" href={`/app/history/${item.id}`}>{item.name}</Link></h3>
                       <p className="mt-0.5 flex flex-wrap items-center gap-x-2.5 text-xs text-slate-400">
                         <span>{formatFrDateTime(item.start_datetime)}</span>
                         <span>{item.stops.length} étape{item.stops.length > 1 ? "s" : ""}</span>
                         <span>{item.participants_count} pers.</span>
                       </p>
                     </div>
-                    <div className="shrink-0">{statusBadge(item.status)}</div>
+                    <div className="flex shrink-0 items-center gap-1">{statusBadge(item.status)}<Link href={`/app/history/${item.id}`} aria-label={`Récapitulatif de ${item.name}`} className="rounded-lg p-2 text-rose-300"><ChevronRight size={17} aria-hidden /></Link></div>
                   </li>
                 ))}
               </ul>
