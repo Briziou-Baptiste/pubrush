@@ -90,7 +90,12 @@ async def lookup_invitation(payload: InvitationLookup, request: Request, db: Ses
     await admissions.invite_lookup_limit(request)
     barathon = admissions.find_by_code(db, payload.join_code)
     admissions.require_joinable(barathon)
-    return {"mode": barathon.invitation_mode}
+    result = {"mode": barathon.invitation_mode}
+    # Restricted invitations disclose only the mode before approval.
+    if barathon.invitation_mode == "open_code":
+        result.update(name=barathon.name, start_datetime=barathon.start_datetime,
+                      creator_username=barathon.creator.username if barathon.creator else None)
+    return result
 
 
 @router.post("/admissions", response_model=AdmissionState, response_model_exclude_none=True, dependencies=[Depends(no_store)])

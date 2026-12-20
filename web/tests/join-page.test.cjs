@@ -3,14 +3,9 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const Module = require('node:module');
 const path = require('node:path');
-const ts = require('../../mobile/node_modules/typescript');
-const {
-  React,
-  createRoot,
-  document,
-  flush,
-  nodes,
-} = require('../../mobile/tests/helpers/photoMysteryHarness.cjs');
+const ts = require('typescript');
+const { createReactDomHarness } = require('../../mobile/tests/helpers/reactDomHarness.cjs');
+const { React, createRoot, document, flush, nodes } = createReactDomHarness(require);
 
 global.HTMLElement.prototype.focus = function () {};
 
@@ -38,7 +33,7 @@ function loadTsModule(filePath, mocks = {}, cache = new Map()) {
     if (specifier === 'react') return React;
     if (specifier === 'next/image') return props => React.createElement('img', props);
     if (specifier === 'react/jsx-runtime') {
-      return require('../../mobile/node_modules/react/jsx-runtime');
+      return require('react/jsx-runtime');
     }
     if (specifier.startsWith('@/') || specifier.startsWith('./') || specifier.startsWith('../')) {
       const base = specifier.startsWith('@/')
@@ -2827,12 +2822,16 @@ test('timer commands and duration form are fail-closed during disconnection and 
   const render = (connected, snapshot = base) => flush(() => root.render(React.createElement(Timer, {
     endpoint: '/timer', userId: 1, snapshot, seconds: 600, canManage: true, connected, refresh: async () => {},
   })));
-  const button = name => nodes(container, n => n.nodeName === 'BUTTON' && n.textContent === name)[0];
+  const button = name => {
+    const found = nodes(container, n => n.nodeName === 'BUTTON' && n.textContent.trim() === name)[0];
+    assert.ok(found, 'Bouton absent : ' + name);
+    return found;
+  };
   const input = () => nodes(container, n => n.nodeName === 'INPUT')[0];
   const form = () => nodes(container, n => n.nodeName === 'FORM')[0];
   await render(false);
   assert.equal(reactProps(button('Lancer le chrono')).disabled, true);
-  assert.equal(reactProps(button('Modifier la durée')).disabled, true);
+  assert.equal(reactProps(button('Durée (min)')).disabled, true);
   assert.equal(reactProps(input()).disabled, true);
   await flush(() => reactProps(button('Lancer le chrono')).onClick());
   await flush(() => reactProps(form()).onSubmit({ preventDefault() {} }));

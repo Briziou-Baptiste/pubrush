@@ -2,19 +2,69 @@
 const assert = require('node:assert/strict');
 const { join } = require('node:path');
 
+// scrollWidth alone misses content clipped by the landing page's overflow-x-hidden.
+async function assertHeroNotClipped(page, width) {
+  assert.equal(await page.locator('#hero h1').count(), 1);
+  assert.equal(await page.locator('#hero a').count(), 3);
+  const clipped = await page.evaluate(() => {
+    const hero = document.querySelector('#hero');
+    const copy = hero.firstElementChild;
+    const problems = [];
+    function check(rect, owner, label, text = false) {
+      let left = 0, right = innerWidth;
+      for (let ancestor = text ? owner : owner.parentElement; ancestor; ancestor = ancestor.parentElement) {
+        if (['hidden', 'clip', 'auto', 'scroll'].includes(getComputedStyle(ancestor).overflowX)) {
+          const box = ancestor.getBoundingClientRect();
+          left = Math.max(left, box.left + ancestor.clientLeft);
+          right = Math.min(right, box.left + ancestor.clientLeft + ancestor.clientWidth);
+        }
+      }
+      if (rect.left < left - 1 || rect.right > right + 1 || rect.width <= 0) problems.push(label);
+    }
+    for (const element of [...hero.children, ...copy.querySelectorAll('h1, p, a')]) {
+      check(element.getBoundingClientRect(), element, element.tagName + ': ' + element.textContent.trim().slice(0, 60));
+    }
+    const walker = document.createTreeWalker(copy, NodeFilter.SHOW_TEXT);
+    while (walker.nextNode()) {
+      const node = walker.currentNode;
+      if (!node.textContent.trim()) continue;
+      const range = document.createRange();
+      range.selectNodeContents(node);
+      for (const rect of range.getClientRects()) {
+        check(rect, node.parentElement, 'Texte: ' + node.textContent.trim().slice(0, 60), true);
+      }
+    }
+    return problems;
+  });
+  assert.deepEqual(clipped, [], 'Éléments hero rognés à ' + width + ' px');
+}
+
 async function responsive(page, name, widths = [320, 390, 768, 1024, 1280]) {
   for (const width of widths) {
     await page.setViewportSize({ width, height: width < 768 ? 844 : 900 });
+    if (name === 'accueil') await page.waitForFunction(() => document.fonts.status === 'loaded', null, {timeout: 5000});
     const overflow = await page.evaluate(() => document.documentElement.scrollWidth > innerWidth);
     assert.equal(overflow, false, name + ' déborde à ' + width + ' px');
-    if (process.env.PUBRUSH_SHOTS && [390, 1280].includes(width)) {
-      await page.evaluate(() => Promise.all(Array.from(document.images, image => image.decode().catch(() => {}))));
+    if (name === 'accueil') await assertHeroNotClipped(page, width);
+    if (process.env.PUBRUSH_SHOTS && ([320, 390, 1280].includes(width) || (name === 'accueil' && width === 375))) {
+      await page.evaluate(() => {
+        // The admin sidebar and mobile header contain separate lazy-loaded logos.
+        // A display:none image never loads; wait only for rendered images in this capture.
+        const renderedImages = Array.from(document.images).filter(image =>
+          image.getClientRects().length > 0 && getComputedStyle(image).visibility === 'visible');
+        for (const image of renderedImages) image.loading = 'eager';
+        return Promise.race([
+          Promise.all(renderedImages.map(image => image.decode().catch(() => {}))),
+          new Promise((_, reject) => setTimeout(() => reject(new Error('Délai de décodage des images visibles dépassé')), 5000)),
+        ]);
+      });
       await page.screenshot({
         path: join(process.env.PUBRUSH_SHOTS, `pubrush-${name}-${width}.png`),
         fullPage: name !== 'accueil', animations: 'disabled',
       });
     }
   }
+  console.log('PASS responsive ' + name + ': ' + widths.join(', ') + ' px');
 }
 
 async function memberSpace({ WEB, context, account, barathon, request, staff }) {
@@ -44,7 +94,8 @@ async function memberSpace({ WEB, context, account, barathon, request, staff }) 
   }
   try {
     await page.goto(WEB);
-    await responsive(page, 'accueil');
+    await responsive(page, 'accueil', [320, 375, 390, 768, 1024, 1280]);
+    console.log('PASS hero: contenu et texte non rognés à 320, 375, 390, 768, 1024 et 1280 px.');
     await link('Connexion').click();
     await heading('Connexion').waitFor();
     await responsive(page, 'connexion');
@@ -52,8 +103,14 @@ async function memberSpace({ WEB, context, account, barathon, request, staff }) 
     for (const item of [past, upcoming, active]) await heading(item.name).waitFor();
     assert.equal(await link('Administration').count(), 0);
     await responsive(page, 'tableau');
+    const brand = page.locator('header').getByRole('link', {name: 'PubRush', exact: true});
+    assert.equal(await brand.getAttribute('href'), '/');
+    await brand.click();
+    await page.waitForURL(WEB + '/');
+    await link('Mon espace').click();
+    await heading('Mes barathons').waitFor();
     await page.setViewportSize({ width: 390, height: 844 });
-    await link('Rejoindre en invité').click();
+    await link('Rejoindre un barathon').click();
     await page.locator('#join-code').waitFor();
     await responsive(page, 'invitation');
     await page.locator('#join-code').fill(upcoming.join_code);
@@ -64,7 +121,10 @@ async function memberSpace({ WEB, context, account, barathon, request, staff }) 
     await page.getByRole('button', { name: 'Régénérer le code' }).waitFor();
     assert.equal(await page.getByRole('combobox', { name: 'Barathon' }).inputValue(), String(upcoming.id));
     await responsive(page, 'participants');
-    await page.goto(WEB + '/participants?barathon=999999');
+    await link('Retour à l’accueil').click();
+    await heading('Mes barathons').waitFor();
+    await page.goto(WEB + '/participants?barathon=999999&from=https%3A%2F%2Fexample.invalid');
+    assert.equal(await link('Retour à l’accueil').getAttribute('href'), '/app');
     await page.locator('option:checked').waitFor({ state: 'attached' });
     assert.equal(await page.getByRole('combobox', { name: 'Barathon' }).inputValue(), '');
     assert.equal(await page.getByRole('button', { name: 'Régénérer le code' }).count(), 0);
@@ -98,7 +158,6 @@ async function memberSpace({ WEB, context, account, barathon, request, staff }) 
     await page.goto(WEB + '/login');
     await page.waitForURL(WEB + '/app');
     await heading(upcoming.name).waitFor();
-    await responsive(page, 'admin', [320, 768]);
     await link('Voir les participants').click();
     await page.getByRole('button', { name: 'Actualiser' }).waitFor();
     await page.getByText('Camille', { exact: true }).waitFor();
@@ -106,6 +165,9 @@ async function memberSpace({ WEB, context, account, barathon, request, staff }) 
     assert.equal(await page.getByText(/Demandes en attente/).count(), 0);
     await menuLink('Administration');
     await page.waitForURL(WEB + '/admin');
+    await heading('Tableau de Bord').waitFor();
+    await page.getByText('Utilisateurs Inscrits', {exact: true}).waitFor();
+    await responsive(page, 'admin', [320, 768, 1280]);
     await page.setViewportSize({ width: 1280, height: 900 });
     await link('Mon espace').click();
     await heading('Mes barathons').waitFor();
@@ -126,7 +188,7 @@ async function memberSpace({ WEB, context, account, barathon, request, staff }) 
       await tabB.waitForURL(WEB + '/app');
       await tabA.locator('#username').fill('ConflitOnglet');
       await tabA.getByRole('button', { name: 'Demander à rejoindre' }).click();
-      await tabA.getByRole('heading', { name: 'Rejoindre en invité ?' }).waitFor();
+      await tabA.getByRole('heading', { name: 'Rejoindre un barathon' }).waitFor();
       const stillMember = await (await conflictContext.request.get(WEB + '/api/auth/session')).json();
       assert.equal(stillMember.user.id, member.id);
       assert.equal(stillMember.user.is_guest, false);

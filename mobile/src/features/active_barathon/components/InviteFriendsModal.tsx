@@ -12,6 +12,8 @@ import {
   View,
 } from 'react-native';
 import { Image } from 'expo-image';
+import * as Clipboard from 'expo-clipboard';
+import { invitationMessage } from '../utils/invitationMessage';
 import { Ionicons } from '@expo/vector-icons';
 
 type Props = {
@@ -20,6 +22,9 @@ type Props = {
   joinCode: string;
   barathonName: string;
   participantsCount?: number;
+  organizer?: string;
+  date?: string | null;
+  city?: string;
 };
 
 // Also used inside the participants modal: iOS must present only one native Modal.
@@ -28,6 +33,7 @@ export function InviteFriendsContent({
   joinCode,
   barathonName,
   participantsCount,
+  organizer, date, city,
 }: Omit<Props, 'visible'>) {
   const [imageLoading, setImageLoading] = useState(true);
   const [imageError, setImageError] = useState(false);
@@ -40,14 +46,16 @@ export function InviteFriendsContent({
 
   async function handleShare() {
     if (!cleanCode) return;
+    const message = invitationMessage({ title: barathonName, organizer, date, city, url: joinUrl });
     try {
-      await Share.share({
-        message: `Rejoins notre barathon "${barathonName}" sur PubRush en 1 seconde sans créer de compte !\n\nLien direct : ${joinUrl}\nCode : ${cleanCode}`,
-        url: joinUrl,
-        title: `Invitation PubRush : ${barathonName}`,
-      });
+      await Share.share({ message, title: `Invitation PubRush : ${barathonName}` });
     } catch {
-      Alert.alert('Partage', 'Impossible d’ouvrir le menu de partage.');
+      try {
+        if (!await Clipboard.setStringAsync(message)) throw new Error();
+        Alert.alert('Partage', 'Message d’invitation copié.');
+      } catch {
+        Alert.alert('Partage', 'Impossible de partager. Utilise le code affiché.');
+      }
     }
   }
 

@@ -6,7 +6,7 @@ const net = require('node:net');
 const crypto = require('node:crypto');
 const Module = require('node:module');
 const path = require('node:path');
-const ts = require('../../mobile/node_modules/typescript');
+const ts = require('typescript');
 
 const REPO_ROOT = path.resolve(__dirname, '../..');
 const MOBILE_SRC = path.join(REPO_ROOT, 'mobile/src');

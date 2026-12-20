@@ -82,6 +82,11 @@ export default function VenueSearch({
 }) {
   const cityInputId = useId();
   const cityListId = useId();
+  const venueListId = useId();
+  const [suggestIndex, setSuggestIndex] = useState(-1);
+  const [suggesting, setSuggesting] = useState(false);
+  const lastAutoRequest = useRef(0);
+  const autoQuery = useRef("");
 
   // Internal city state if parent doesn't control it
   const [internalCity, setInternalCity] = useState<CityOption | null>(null);
@@ -366,10 +371,12 @@ export default function VenueSearch({
     );
   }
 
-  async function findByText(event: FormEvent) {
-    event.preventDefault();
+  async function findByText(event?: FormEvent, automatic = false) {
+    event?.preventDefault();
     const trimmed = query.trim();
-    if (trimmed.length < 2) return;
+    if (trimmed.length < (automatic ? 3 : 2)) return;
+    if (automatic) lastAutoRequest.current = Date.now();
+    else { autoQuery.current = ""; setSuggesting(false); }
 
     searchControllerRef.current?.abort();
     const controller = new AbortController();
@@ -387,6 +394,7 @@ export default function VenueSearch({
 
     try {
       const params = new URLSearchParams({ q: trimmed });
+      if (automatic) params.set("autocomplete", "true");
       if (anchorCoords && coordSource) {
         // Minimize transmitted coordinate precision (~110 m) for personal GPS privacy.
         const decimals = coordSource === "gps" || coordSource === "viewport" ? 3 : 4;
@@ -402,7 +410,7 @@ export default function VenueSearch({
       ) {
         return;
       }
-      setResults(Array.isArray(venues) ? venues : []);
+      setResults(Array.isArray(venues) ? (automatic ? venues.slice(0, 3) : venues) : []);
       setResultsContextKey(requestContextKey);
       setSearched(true);
     } catch (err) {
@@ -419,6 +427,7 @@ export default function VenueSearch({
       }
       if (err instanceof WebApiError && err.status === 401) onSessionLost();
       else if (err instanceof WebApiError && err.status === 429) {
+        if (automatic) lastAutoRequest.current = Date.now() + 58_000;
         setResultsContextKey(requestContextKey);
         setError("Limite de recherche atteinte. Patiente quelques secondes.");
       } else {
@@ -431,6 +440,29 @@ export default function VenueSearch({
         setLoadingContextKey(null);
       }
     }
+  }
+
+  const findByTextRef = useRef(findByText);
+  useEffect(() => { findByTextRef.current = findByText; });
+  useEffect(() => {
+    if (!suggesting || disabled || query.trim().length < 3 || autoQuery.current !== query) return;
+    const delay = Math.max(400, lastAutoRequest.current + 2000 - Date.now());
+    const timer = setTimeout(() => {
+      if (autoQuery.current !== query) return;
+      autoQuery.current = "";
+      void findByTextRef.current(undefined, true);
+    }, delay);
+    return () => clearTimeout(timer);
+  }, [query, suggesting, disabled, searchContextKey]);
+
+  function selectSuggestion(venue: Venue) {
+    if (disabled || (disableDuplicates && selectedStops.some(stop => isSameVenue(stop, venue)))) return;
+    onSelect(venue);
+    autoQuery.current = "";
+    setSuggesting(false);
+    setSuggestIndex(-1);
+    setQuery("");
+    invalidateSearch();
   }
 
   async function findNearby() {
@@ -748,7 +780,7 @@ export default function VenueSearch({
             size="sm"
             variant="outline"
             disabled={visibleLoading || disabled || !anchorCoords}
-            onClick={() => void findNearby()}
+            onClick={() => { autoQuery.current = ""; setSuggesting(false); void findNearby(); }}
             className="min-h-8 text-xs"
           >
             <LocateFixed size={13} aria-hidden />
@@ -758,7 +790,7 @@ export default function VenueSearch({
       </div>
 
       {/* Contextual text search form */}
-      <form className="flex flex-wrap gap-2" onSubmit={findByText}>
+      <form className="flex flex-wrap gap-2" onSubmit={event => { if (suggesting && suggestIndex >= 0 && visibleResults[suggestIndex]) { event.preventDefault(); selectSuggestion(visibleResults[suggestIndex]); } else void findByText(event); }}>
         <input
           aria-label="Nom du bar"
           placeholder={
@@ -768,7 +800,26 @@ export default function VenueSearch({
           }
           className="pr-field flex-1"
           value={query}
-          onChange={(event) => setQuery(event.target.value)}
+          onChange={(event) => {
+            invalidateSearch();
+            autoQuery.current = event.target.value;
+            setSuggesting(true);
+            setSuggestIndex(-1);
+            setQuery(event.target.value);
+          }}
+          role="combobox"
+          aria-autocomplete="list"
+          aria-expanded={suggesting && visibleResults.length > 0}
+          aria-controls={suggesting && visibleResults.length > 0 ? venueListId : undefined}
+          aria-activedescendant={suggesting && suggestIndex >= 0 && visibleResults[suggestIndex] ? `${venueListId}-${suggestIndex}` : undefined}
+          onKeyDown={event => {
+            if (event.key === "Escape") { autoQuery.current = ""; invalidateSearch(); setSuggesting(false); setSuggestIndex(-1); }
+            if (!suggesting || !visibleResults.length) return;
+            if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+              event.preventDefault();
+              setSuggestIndex(i => event.key === "ArrowDown" ? (i + 1) % visibleResults.length : (i <= 0 ? visibleResults.length - 1 : i - 1));
+            }
+          }}
           required
           minLength={2}
         />
@@ -798,7 +849,21 @@ export default function VenueSearch({
         </p>
       )}
 
-      {visibleResults.length > 0 && (
+      {suggesting && visibleResults.length > 0 && (
+        <ul id={venueListId} role="listbox" aria-label="Suggestions d’établissements" className="grid gap-1">
+          {visibleResults.slice(0, 3).map((venue, index) => {
+            const unavailable = disabled || (disableDuplicates && selectedStops.some(stop => isSameVenue(stop, venue)));
+            return <li key={getVenueKey(venue)} role="presentation">
+              <button type="button" id={`${venueListId}-${index}`} role="option" aria-selected={suggestIndex === index} aria-disabled={unavailable} disabled={unavailable} onClick={() => selectSuggestion(venue)}
+                className={`w-full min-h-11 rounded-lg px-3 py-2 text-left border border-slate-700 hover:bg-slate-800 ${suggestIndex === index ? "bg-slate-800 ring-1 ring-rose-400" : ""}`}>
+                <span className="block text-sm font-bold">{venue.name}</span>
+                <span className="block text-xs text-slate-300">{venue.stop_type === "bar" ? "Bar" : "Restauration"} · {[venue.street, venue.city].filter(Boolean).join(", ") || "Adresse indisponible"}</span>
+              </button>
+            </li>;
+          })}
+        </ul>
+      )}
+      {!suggesting && visibleResults.length > 0 && (
         <ul className="flex max-h-80 flex-col divide-y divide-slate-800/80 overflow-y-auto pr-1">
           {visibleResults.map((venue, index) => {
             const key = getVenueKey(venue);
