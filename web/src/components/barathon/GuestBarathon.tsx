@@ -1428,6 +1428,7 @@ export default function GuestBarathon({ code, initial, onReset, member }: {
                   </div>
                 )}
 
+                {member && <Link href={`/app/history/${session.barathon_id}`} className="pr-button">Récapitulatif et dépenses</Link>}
                 <Link
                   href={member ? "/app" : "/"}
                   className="min-h-[48px] w-full py-3 rounded-2xl bg-slate-800 hover:bg-slate-700 text-slate-200 text-sm font-semibold flex items-center justify-center transition"
@@ -1440,6 +1441,7 @@ export default function GuestBarathon({ code, initial, onReset, member }: {
               /* ACTIVE / PLANNED VIEW                                            */
               /* ================================================================ */
               <>
+                {member && preview.status === "started" && <Link href={`/app/history/${session.barathon_id}#depenses`} target="_blank" rel="noopener" className="pr-button">Dépenses</Link>}
                 {member && memberDetail && preview.status === "started" && <ActiveCommands
                   detail={memberDetail} currentStop={currentStop ?? null} userId={session.user_id}
                   role={session.assigned_role} connected={commandsConnected}

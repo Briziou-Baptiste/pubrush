@@ -260,6 +260,13 @@ async function main() {
     return;
   }
 
+  if (process.env.PUBRUSH_EXPENSES_ONLY === "1") {
+    phase = "qualification historique et dépenses";
+    try { await require('./expenses-history.cjs').expensesHistory({ WEB, context, account, request, webLogin }); }
+    finally { await browser.close(); }
+    return;
+  }
+
   if (process.env.PUBRUSH_ACTIVE_ONLY === "1") {
     phase = "qualification barathon actif";
     try { await require('./active.cjs').active({ WEB, context, account, request, webLogin }); }
@@ -478,6 +485,7 @@ async function main() {
     await require('./active.cjs').active({ WEB, context, account, request, webLogin });
     phase = 'tableau de bord et navigation membre';
     await require('./member-space.cjs').memberSpace({ WEB, context, account, barathon, request, staff });
+    await require('./expenses-history.cjs').expensesHistory({ WEB, context, account, request, webLogin });
     phase = 'autorisation administrateur et suppression de compte web';
     const staffContext = await context();
     const staffSession = await webLogin(staffContext, staff);

@@ -137,6 +137,9 @@ export default function MemberSpace({ children }: { children: (props: MemberProp
                   </Link>
                 </DropdownMenuItem>
                 <DropdownMenuItem asChild>
+                  <Link href="/app/expenses" prefetch={false}>Mes dépenses</Link>
+                </DropdownMenuItem>
+                <DropdownMenuItem asChild>
                   <Link href="/profile" prefetch={false}>
                     <UserRound size={15} className="text-slate-400" aria-hidden /> Profil
                   </Link>
