@@ -47,10 +47,17 @@ async function responsive(page, name, widths = [320, 390, 768, 1024, 1280]) {
     assert.equal(overflow, false, name + ' déborde à ' + width + ' px');
     if (name === 'accueil') await assertHeroNotClipped(page, width);
     if (process.env.PUBRUSH_SHOTS && ([320, 390, 1280].includes(width) || (name === 'accueil' && width === 375))) {
-      await page.evaluate(() => Promise.race([
-        Promise.all(Array.from(document.images, image => image.decode().catch(() => {}))),
-        new Promise((_, reject) => setTimeout(() => reject(new Error('Délai de décodage des images dépassé')), 5000)),
-      ]));
+      await page.evaluate(() => {
+        // The admin sidebar and mobile header contain separate lazy-loaded logos.
+        // A display:none image never loads; wait only for rendered images in this capture.
+        const renderedImages = Array.from(document.images).filter(image =>
+          image.getClientRects().length > 0 && getComputedStyle(image).visibility === 'visible');
+        for (const image of renderedImages) image.loading = 'eager';
+        return Promise.race([
+          Promise.all(renderedImages.map(image => image.decode().catch(() => {}))),
+          new Promise((_, reject) => setTimeout(() => reject(new Error('Délai de décodage des images visibles dépassé')), 5000)),
+        ]);
+      });
       await page.screenshot({
         path: join(process.env.PUBRUSH_SHOTS, `pubrush-${name}-${width}.png`),
         fullPage: name !== 'accueil', animations: 'disabled',
