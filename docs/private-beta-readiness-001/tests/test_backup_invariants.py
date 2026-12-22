@@ -276,6 +276,115 @@ class TestBackupC3Invariants(unittest.TestCase):
             self.assertFalse(intent.exists())
             self.assertTrue(valid_keep.exists())
 
+    def test_vps_incomplete_or_invalid_prune_intent_preserves_archives(self) -> None:
+        cases = (
+            "incomplete",
+            "truncated",
+            "mismatched",
+            "extra_line",
+            "extra_bytes",
+            "bundle_directory",
+        )
+        for case in cases:
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as td:
+                root = pathlib.Path(td)
+                backups, tmp_d, bin_d = root / "backups", root / "tmp", root / "bin"
+                (backups / "daily").mkdir(parents=True)
+                (backups / "weekly").mkdir()
+                tmp_d.mkdir()
+                first = backups / "daily" / "pubrush-20261201T033000Z.dump.gz.age"
+                other = backups / "daily" / "pubrush-20261202T033000Z.dump.gz.age"
+                for archive in (first, other):
+                    archive.write_bytes(b"VALID")
+                    archive.with_name(archive.name + ".sha256").write_text(_sha256_line(archive))
+                bundle = _write_bundle(backups / "daily", "pubrush-20261203T033000Z", b"BUNDLE")
+                complete = f"{first}\n{first}.sha256\n"
+                contents = {
+                    "incomplete": f"{first}\n",
+                    "truncated": f"{first}\n{first}.sha256",
+                    "mismatched": f"{first}\n{other}.sha256\n",
+                    "extra_line": complete + f"{other}\n",
+                    "extra_bytes": complete + "\x00",
+                    "bundle_directory": f"{bundle}\n{bundle}.sha256\n",
+                }[case].encode()
+                intent = backups / ".prune-intent"
+                intent.write_bytes(contents)
+                before = {
+                    p: p.read_bytes()
+                    for p in (backups / "daily").rglob("*")
+                    if p.is_file()
+                }
+
+                _make_vps_bin(bin_d, "20261222T033000Z")
+                script = _load_cron_script().replace("/tmp/pubrush-backup-", f"{tmp_d}/pubrush-backup-").replace("/backups", str(backups))
+                result = subprocess.run(
+                    ["/bin/sh", "-eu", "-c", script],
+                    env={"PATH": f"{bin_d}:/usr/bin:/bin", "AGE_RECIPIENT": "age1test"},
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("INVALID_PRUNE_INTENT", result.stderr)
+                self.assertEqual(intent.read_bytes(), contents)
+                self.assertFalse((backups / ".backup.lock").exists())
+                self.assertEqual(
+                    {p: p.read_bytes() for p in (backups / "daily").rglob("*") if p.is_file()},
+                    before,
+                )
+
+    def test_vps_interrupted_prune_journal_publication_is_safe_to_retry(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            backups, tmp_d, bin_d = root / "backups", root / "tmp", root / "bin"
+            daily = backups / "daily"
+            daily.mkdir(parents=True)
+            (backups / "weekly").mkdir()
+            tmp_d.mkdir()
+            victim = daily / "pubrush-20261201T033000Z.dump.gz.age"
+            victim.write_bytes(b"OLD_VALID")
+            victim_sha = victim.with_name(victim.name + ".sha256")
+            victim_sha.write_text(_sha256_line(victim))
+            for day in range(10, 16):
+                _write_bundle(daily, f"pubrush-202612{day}T033000Z", b"KEEP")
+
+            _make_vps_bin(bin_d, "20261222T033000Z")
+            # Interrupt journal publication with only the first line left on disk.
+            # All other renames use the real utility.
+            mv_mock = bin_d / "mv"
+            mv_mock.write_text(
+                '#!/bin/sh\n'
+                'case "${3:-}" in\n'
+                '  */.prune-intent)\n'
+                '    IFS= read -r first < "$2"\n'
+                '    printf "%s\\n" "$first" > "$2"\n'
+                '    exit 1 ;;\n'
+                'esac\n'
+                'exec /bin/mv "$@"\n'
+            )
+            mv_mock.chmod(0o755)
+            script = _load_cron_script().replace("/tmp/pubrush-backup-", f"{tmp_d}/pubrush-backup-").replace("/backups", str(backups))
+            env = {"PATH": f"{bin_d}:/usr/bin:/bin", "AGE_RECIPIENT": "age1test"}
+            interrupted = subprocess.run(
+                ["/bin/sh", "-eu", "-c", script], env=env, capture_output=True, text=True,
+            )
+            self.assertNotEqual(interrupted.returncode, 0)
+            self.assertEqual(victim.read_bytes(), b"OLD_VALID")
+            self.assertEqual(victim_sha.read_text(), _sha256_line(victim))
+            self.assertFalse((backups / ".prune-intent").exists())
+            self.assertEqual((backups / ".prune-intent.tmp").read_text(), f"{victim}\n")
+            self.assertFalse((backups / ".backup.lock").exists())
+
+            mv_mock.unlink()
+            recovered = subprocess.run(
+                ["/bin/sh", "-eu", "-c", script], env=env, capture_output=True, text=True,
+            )
+            self.assertEqual(recovered.returncode, 0, recovered.stderr)
+            self.assertFalse(victim.exists())
+            self.assertFalse(victim_sha.exists())
+            self.assertFalse((backups / ".prune-intent").exists())
+            self.assertFalse((backups / ".prune-intent.tmp").exists())
+            self.assertEqual(len(list(daily.iterdir())), 7)
+
     def test_mac_stale_lock_failure_detected_and_recovered(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             td_p = pathlib.Path(td)

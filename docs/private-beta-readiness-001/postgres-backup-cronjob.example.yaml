@@ -110,15 +110,40 @@ spec:
                   # 2. Nettoyage des résidus .stage-* et reprise de purge interrompue (sous verrou actif).
                   find /backups/daily /backups/weekly -maxdepth 1 -type d -name '.stage-*' -exec rm -rf {} + 2>/dev/null || true
                   PRUNE_INTENT="/backups/.prune-intent"
-                  if [ -f "$PRUNE_INTENT" ]; then
-                    while IFS= read -r victim; do
-                      case "$victim" in
-                        /backups/daily/pubrush-*|/backups/weekly/pubrush-weekly-*)
-                          rm -rf "$victim"
-                          ;;
-                      esac
-                    done < "$PRUNE_INTENT"
+                  PRUNE_TMP="${PRUNE_INTENT}.tmp"
+
+                  validate_prune_intent() {
+                    [ -f "$PRUNE_INTENT" ] && [ ! -L "$PRUNE_INTENT" ] || return 1
+                    IFS= read -r victim < "$PRUNE_INTENT" || return 1
+                    case "${victim%/*}" in
+                      /backups/daily) prefix=pubrush- ;;
+                      /backups/weekly) prefix=pubrush-weekly- ;;
+                      *) return 1 ;;
+                    esac
+                    printf '%s\n' "${victim##*/}" | LC_ALL=C grep -Eq "^${prefix}[0-9]{8}T[0-9]{6}Z\.dump\.gz\.age$" || return 1
+                    # Exiger exactement les deux lignes attendues, y compris les fins de ligne.
+                    printf '%s\n%s\n' "$victim" "${victim}.sha256" | cmp -s - "$PRUNE_INTENT" || return 1
+                    for member in "$victim" "${victim}.sha256"; do
+                      [ ! -L "$member" ] || return 1
+                      if [ -e "$member" ] && [ ! -f "$member" ]; then
+                        return 1
+                      fi
+                    done
+                  }
+
+                  complete_prune_intent() {
+                    if ! validate_prune_intent; then
+                      echo "INVALID_PRUNE_INTENT: $PRUNE_INTENT" >&2
+                      return 1
+                    fi
+                    rm -f "$victim" "${victim}.sha256"
                     rm -f "$PRUNE_INTENT"
+                  }
+
+                  # Un fichier temporaire n'a jamais autorisé une suppression.
+                  rm -f "$PRUNE_TMP"
+                  if [ -e "$PRUNE_INTENT" ] || [ -L "$PRUNE_INTENT" ]; then
+                    complete_prune_intent
                   fi
 
                   publish_bundle() {
@@ -163,10 +188,10 @@ spec:
                         if [ -d "$p" ]; then
                           rm -rf "$p"
                         else
-                          # Journal persistant avant suppression d'une paire plate (récupérable après interruption).
-                          printf '%s\n%s\n' "$p" "${p}.sha256" > "$PRUNE_INTENT"
-                          rm -f "$p" "${p}.sha256"
-                          rm -f "$PRUNE_INTENT"
+                          # Publier le journal complet par renommage atomique sur le même FS.
+                          (umask 077; printf '%s\n%s\n' "$p" "${p}.sha256" > "$PRUNE_TMP")
+                          mv -f "$PRUNE_TMP" "$PRUNE_INTENT"
+                          complete_prune_intent
                         fi
                       fi
                     done

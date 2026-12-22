@@ -135,3 +135,8 @@ Suite reproductible versionnée : [`tests/test_backup_invariants.py`](./tests/te
   - `test_mac_stale_backup_detected_despite_blocked_transfer`
   - `test_rollback_preserves_historical_and_bundle_archives`
 
+### Correctif final du journal de rétention
+
+- Le journal est écrit dans `.prune-intent.tmp` et publié par renommage atomique sur le même système de fichiers, sous le verrou VPS. Un fichier temporaire résiduel est ignoré et retiré au démarrage.
+- La reprise exige un journal de deux lignes exactes, désignant une archive plate quotidienne ou hebdomadaire et son checksum associé. Un journal publié incomplet ou invalide reste en place, provoque l'échec explicite `INVALID_PRUNE_INTENT` et ne déclenche aucune suppression d'archive. Après arrêt des sauvegardes et vérification manuelle des paires, isoler le journal invalide avant de reprendre.
+- Régressions couvertes : `test_vps_incomplete_or_invalid_prune_intent_preserves_archives` et `test_vps_interrupted_prune_journal_publication_is_safe_to_retry` (interruption avant renommage, préservation de la paire, reprise de la rétention).
