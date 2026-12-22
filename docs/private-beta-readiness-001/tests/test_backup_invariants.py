@@ -1,0 +1,236 @@
+"""Reproducible tests for C3 backup invariants (runs against actual YAML/plist scripts)."""
+import os
+import pathlib
+import plistlib
+import subprocess
+import tarfile
+import tempfile
+import time
+import unittest
+import yaml
+
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+CRON_PATH = ROOT / "postgres-backup-cronjob.example.yaml"
+PLIST_PATH = ROOT / "com.pubrush.backup-pull.plist.example"
+
+
+def _load_cron_script() -> str:
+    cron = yaml.safe_load(CRON_PATH.read_text(encoding="utf-8"))
+    return cron["spec"]["jobTemplate"]["spec"]["template"]["spec"]["containers"][0]["command"][3]
+
+
+def _load_pull_script() -> str:
+    plist = plistlib.loads(PLIST_PATH.read_bytes())
+    return plist["ProgramArguments"][3]
+
+
+def _sha256_line(path: pathlib.Path) -> str:
+    return subprocess.check_output(["shasum", "-a", "256", path.name], cwd=path.parent, text=True)
+
+
+def _make_vps_bin(bin_d: pathlib.Path, ts: str, payload: bytes = b"RAW_DATA", fail_step=None) -> None:
+    bin_d.mkdir(parents=True, exist_ok=True)
+    for name in ("pg_dump", "gzip", "age"):
+        p = bin_d / name
+        if name == fail_step:
+            p.write_text("#!/bin/sh\nexit 1\n")
+        elif name == "pg_dump":
+            p.write_text(f"#!/bin/sh\nprintf '%s' '{payload.decode()}'\n")
+        elif name == "gzip":
+            p.write_text('#!/bin/sh\ncat "$3"\n')
+        else:
+            p.write_text('#!/bin/sh\ncp "$5" "$4"\n')
+        p.chmod(0o755)
+    (bin_d / "sha256sum").write_text('#!/bin/sh\nshasum -a 256 "$@"\n')
+    (bin_d / "sha256sum").chmod(0o755)
+    (bin_d / "date").write_text(f'#!/bin/sh\nif [ "${{2:-}}" = "+%u" ]; then echo 1; else echo {ts}; fi\n')
+    (bin_d / "date").chmod(0o755)
+
+
+def _make_tar(src_root: pathlib.Path, out_tar: pathlib.Path) -> None:
+    with tarfile.open(out_tar, "w") as tf:
+        for sub in ("daily", "weekly"):
+            p = src_root / sub
+            if p.exists():
+                tf.add(p, arcname=sub)
+
+
+def _run_pull(dest_root: pathlib.Path, remote_src: pathlib.Path) -> subprocess.CompletedProcess:
+    with tempfile.TemporaryDirectory() as td_bin:
+        bin_d = pathlib.Path(td_bin)
+        tar_src = bin_d / "src.tar"
+        _make_tar(remote_src, tar_src)
+        ssh_mock = bin_d / "ssh"
+        ssh_mock.write_text(f"#!/bin/sh\ncat '{tar_src}'\n")
+        ssh_mock.chmod(0o755)
+        script = _load_pull_script().replace(
+            'DEST="$HOME/pubrush-backups/automated"', f'DEST="{dest_root}"'
+        )
+        return subprocess.run(
+            ["/bin/sh", "-eu", "-c", script],
+            env={"PATH": f"{bin_d}:/usr/bin:/bin", "HOME": str(dest_root)},
+            capture_output=True,
+            text=True,
+        )
+
+
+def _write_bundle(parent: pathlib.Path, name: str, data: bytes) -> pathlib.Path:
+    b = parent / name
+    b.mkdir(parents=True, exist_ok=True)
+    arch = b / f"{name}.dump.gz.age"
+    arch.write_bytes(data)
+    (b / f"{arch.name}.sha256").write_text(_sha256_line(arch))
+    return b
+
+
+class TestBackupC3Invariants(unittest.TestCase):
+    def test_vps_concurrent_lock_fails_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            td_p = pathlib.Path(td)
+            backups, tmp_d, bin_d = td_p / "backups", td_p / "tmp", td_p / "bin"
+            (backups / "daily").mkdir(parents=True)
+            (backups / "weekly").mkdir(parents=True)
+            (backups / ".backup.lock").mkdir()
+            active_stage = backups / "daily" / ".stage-active-run"
+            active_stage.mkdir()
+            (active_stage / "in-progress.dump.gz.age").write_bytes(b"active")
+            tmp_d.mkdir()
+            _make_vps_bin(bin_d, "20261222T033000Z")
+            script = _load_cron_script().replace("/backups", str(backups)).replace("/tmp/", str(tmp_d) + "/")
+            res = subprocess.run(
+                ["/bin/sh", "-eu", "-c", script],
+                env={"PATH": f"{bin_d}:/usr/bin:/bin", "AGE_RECIPIENT": "age1test"},
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("LOCK_HELD_BY_ANOTHER_RUN", res.stderr)
+            # Active run's staging dir MUST NOT be cleaned!
+            self.assertTrue(active_stage.exists())
+
+    def test_vps_collision_identical_and_divergent(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            td_p = pathlib.Path(td)
+            backups, tmp_d, bin_d = td_p / "backups", td_p / "tmp", td_p / "bin"
+            (backups / "daily").mkdir(parents=True)
+            (backups / "weekly").mkdir(parents=True)
+            tmp_d.mkdir()
+            ts = "20261222T033000Z"
+            script = _load_cron_script().replace("/backups", str(backups)).replace("/tmp/", str(tmp_d) + "/")
+
+            # First run creates bundle
+            _make_vps_bin(bin_d, ts, payload=b"SAME")
+            r1 = subprocess.run(
+                ["/bin/sh", "-eu", "-c", script],
+                env={"PATH": f"{bin_d}:/usr/bin:/bin", "AGE_RECIPIENT": "age1test"},
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(r1.returncode, 0, r1.stderr)
+
+            # Second identical run is idempotent success (no nested dir!)
+            r2 = subprocess.run(
+                ["/bin/sh", "-eu", "-c", script],
+                env={"PATH": f"{bin_d}:/usr/bin:/bin", "AGE_RECIPIENT": "age1test"},
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(r2.returncode, 0, r2.stderr)
+            bdir = backups / "daily" / f"pubrush-{ts}"
+            self.assertEqual(sorted(p.name for p in bdir.iterdir()), [f"pubrush-{ts}.dump.gz.age", f"pubrush-{ts}.dump.gz.age.sha256"])
+
+            # Divergent collision fails explicitly and preserves original!
+            _make_vps_bin(bin_d, ts, payload=b"DIFFERENT")
+            r3 = subprocess.run(
+                ["/bin/sh", "-eu", "-c", script],
+                env={"PATH": f"{bin_d}:/usr/bin:/bin", "AGE_RECIPIENT": "age1test"},
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(r3.returncode, 0)
+            self.assertIn("BUNDLE_COLLISION_DIVERGENT", r3.stderr)
+            self.assertEqual((bdir / f"pubrush-{ts}.dump.gz.age").read_bytes(), b"SAME")
+
+    def test_vps_retention_uses_filename_timestamp_not_mtime(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            td_p = pathlib.Path(td)
+            backups, tmp_d, bin_d = td_p / "backups", td_p / "tmp", td_p / "bin"
+            (backups / "daily").mkdir(parents=True)
+            (backups / "weekly").mkdir(parents=True)
+            tmp_d.mkdir()
+            # Create 7 older bundles whose mtime is artificially NEWER than a newer-timestamp bundle
+            now = time.time()
+            for day in range(10, 17):
+                b = _write_bundle(backups / "daily", f"pubrush-202612{day}T033000Z", f"d{day}".encode())
+                os.utime(b, (now + 5000, now + 5000))
+            _make_vps_bin(bin_d, "20261222T033000Z", payload=b"NEWEST")
+            script = _load_cron_script().replace("/backups", str(backups)).replace("/tmp/", str(tmp_d) + "/")
+            res = subprocess.run(
+                ["/bin/sh", "-eu", "-c", script],
+                env={"PATH": f"{bin_d}:/usr/bin:/bin", "AGE_RECIPIENT": "age1test"},
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            remaining = sorted(p.name for p in (backups / "daily").iterdir())
+            self.assertEqual(len(remaining), 7)
+            self.assertIn("pubrush-20261222T033000Z", remaining)
+            self.assertNotIn("pubrush-20261210T033000Z", remaining)
+
+    def test_mac_pull_preserves_historical_flat_and_imports_as_bundle(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            td_p = pathlib.Path(td)
+            dest, rem = td_p / "dest", td_p / "rem"
+            (dest / "daily").mkdir(parents=True)
+            (dest / "weekly").mkdir(parents=True)
+            # Historical flat archive on Mac MUST NEVER be auto-deleted even when > 7 newer bundles arrive!
+            hist = dest / "daily" / "pubrush-20261101T033000Z.dump.gz.age"
+            hist.write_bytes(b"HISTORICAL_MAC_FLAT")
+            (dest / "daily" / f"{hist.name}.sha256").write_text(_sha256_line(hist))
+
+            (rem / "daily").mkdir(parents=True)
+            (rem / "weekly").mkdir(parents=True)
+            # 8 remote bundles -> Mac keeps 7 newest bundles + historical flat archive untouched!
+            for day in range(15, 23):
+                _write_bundle(rem / "daily", f"pubrush-202612{day}T033000Z", f"b{day}".encode())
+
+            r = _run_pull(dest, rem)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertTrue(hist.exists())
+            self.assertEqual(hist.read_bytes(), b"HISTORICAL_MAC_FLAT")
+            bundles = sorted(p.name for p in (dest / "daily").iterdir() if p.is_dir())
+            self.assertEqual(len(bundles), 7)
+            self.assertNotIn("pubrush-20261215T033000Z", bundles)
+            self.assertIn("pubrush-20261222T033000Z", bundles)
+
+    def test_mac_pull_lock_fails_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            td_p = pathlib.Path(td)
+            dest, rem = td_p / "dest", td_p / "rem"
+            dest.mkdir()
+            (dest / ".pull.lock").mkdir()
+            (rem / "daily").mkdir(parents=True)
+            _write_bundle(rem / "daily", "pubrush-20261222T033000Z", b"ok")
+            r = _run_pull(dest, rem)
+            self.assertNotEqual(r.returncode, 0)
+            self.assertIn("PULL_LOCK_HELD", r.stderr)
+
+    def test_mac_pull_divergent_collision_fails_without_overwrite(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            td_p = pathlib.Path(td)
+            dest, rem = td_p / "dest", td_p / "rem"
+            (dest / "daily").mkdir(parents=True)
+            (rem / "daily").mkdir(parents=True)
+            _write_bundle(dest / "daily", "pubrush-20261222T033000Z", b"LOCAL_GOOD")
+            _write_bundle(rem / "daily", "pubrush-20261222T033000Z", b"REMOTE_DIFFERENT")
+            r = _run_pull(dest, rem)
+            self.assertNotEqual(r.returncode, 0)
+            self.assertIn("BUNDLE_COLLISION_DIVERGENT", r.stderr)
+            self.assertEqual(
+                (dest / "daily" / "pubrush-20261222T033000Z" / "pubrush-20261222T033000Z.dump.gz.age").read_bytes(),
+                b"LOCAL_GOOD",
+            )
+
+
+if __name__ == "__main__":
+    unittest.main()

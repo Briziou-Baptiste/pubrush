@@ -90,3 +90,29 @@
    launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.pubrush.backup-pull.plist
    ```
 3. Les archives historiques plates (`*.dump.gz.age`) et les lots atomiques (`pubrush-<TS>/*.dump.gz.age`) coexistent sans migration ni suppression.
+
+---
+
+## 5. Résultats C3 convergence (architecture simplifiée & tests reproductibles)
+
+Suite reproductible versionnée : [`tests/test_backup_invariants.py`](./tests/test_backup_invariants.py) (`python3 -m unittest docs/private-beta-readiness-001/tests/test_backup_invariants.py -v`).
+
+| Scénario C3 | Résultat | Preuve |
+| --- | --- | --- |
+| Exclusion mutuelle VPS (`.backup.lock`, jobs planifiés & manuels) | `PASS` | `LOCK_HELD_BY_ANOTHER_RUN`, `.stage-*` actif préservé |
+| Exclusion mutuelle Mac (`.pull.lock`) | `PASS` | `PULL_LOCK_HELD`, fail-closed |
+| Collision VPS identique (idempotence) | `PASS` | `rc=0`, aucun sous-répertoire imbriqué |
+| Collision VPS divergente | `PASS` | `BUNDLE_COLLISION_DIVERGENT`, contenu existant préservé |
+| Collision Mac divergente | `PASS` | `BUNDLE_COLLISION_DIVERGENT`, lot local valide préservé |
+| Rétention VPS par horodatage réel (`YYYYMMDDTHHMMSSZ`, ignore `mtime`) | `PASS` | `20261210` purgé malgré `mtime` artificiellement récent, `20261222` conservé |
+| Préservation des archives plates historiques Mac + import en lot | `PASS` | archive plate historique intacte malgré > 7 lots récents |
+| Saturation simulée stockage temporaire (`ENOSPC` sur `gzip`) | `PASS` | `rc=1`, `daily=0`, `tmp=0`, verrou libéré |
+| Reprise après `SIGKILL` (verrou + `.stage-*` résiduels) | `PASS` | bloqué fail-closed tant que `.backup.lock` présent ; reprise propre après vérification manuelle et `rmdir` |
+
+### Défaut corrigé pendant l'auto-revue C3
+- En POSIX `/bin/sh`, les variables de fonction sont globales : `publish_bundle` écrasait `src` / `dst` de `import_tree` (seul 1 lot sur 7 était importé). Variables renommées (`pb_src`/`pb_dst`/`pb_name`, `imp_src`/`imp_dst`) et régression couverte par `test_mac_pull_preserves_historical_flat_and_imports_as_bundle`.
+
+### Limites configurées vs comportements réellement démontrés
+- **Limites configurées (K8s)** : `emptyDir` mémoire `sizeLimit: 64Mi`, `resources.limits.memory: 192Mi`, `activeDeadlineSeconds: 300`, `concurrencyPolicy: Forbid`.
+- **Comportements démontrés localement** : suppression immédiate de `RAW_DUMP` / `GZ_DUMP`, échec propre sur `ENOSPC` simulé, verrouillage fail-closed sur exécution concurrente et `SIGKILL`, publication atomique sans imbrication ni écrasement, rétention par horodatage réel. Le déclenchement réel d’un OOMKill cgroup K3s reste un comportement plateforme non provoqué en production.
+
