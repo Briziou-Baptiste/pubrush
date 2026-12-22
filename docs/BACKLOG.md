@@ -36,3 +36,9 @@
 - [ ] **`P0 bis` (Stores) & `IMP-19`** : Apple Team `pubrush-tester`, UDID, `eas build --profile production`, Universal Links et `docs/store/RELEASE_CHECKLIST.md`.
 - [ ] **`IMP-18` (BDE/Festival & Monétisation)** : Passeport d'étapes, broadcast staff, offres B2B2C/Pass ponctuels conformes Loi Évin.
 - [ ] **`IMP-22b` / `IMP-16`** : Valkey multi-pod K3s (> 500–800 WS mesurés) et Push VAPID/Expo.
+
+### PRIVATE-BETA-READINESS-001 / BACKUP-SECURITY — Suivi consolidé (22/12/2026)
+- [x] **ORS** : PR #28 (`chore/ors-prod-config`) fusionnée sur `main` (`cd132a25240231d26d4c1e504e7181a6f4c33011`) — `pubrush-k8s/pubrush-config.yaml` conserve `OPENROUTESERVICE_ENABLED: "false"` par défaut ; `pubrush-k8s/production/pubrush-config.yaml` versionne `"true"` sans clé réelle (CI verte, aucun `kubectl apply` requis).
+- [ ] **Sauvegardes (image qualifiée, activées, transfert SSH/tar, première restauration automatisée validée)** : **premier cycle naturel restant à vérifier** le 23/12/2026 — contrôler le Job `pubrush-db-backup-*` (`03:30 UTC` / `04:30 CET`) et le pull `launchd` (`06:00 CET`). PR #29 (CI `51107859600`, `51109888430`, `51111930231`, `51127304695` `SUCCESS` ; correctif C4 finalization en cours de contre-revue, **non encore déployé en production** ; compatible `main` `e13465f` / PR #30).
+- [ ] **Travaux différés** : alertes Telegram (mutualisation sans modifier TradingSimulator) et 2e copie externe sécurisée de `pubrush-restore.agekey` (hors Mac, jamais sur le VPS).
+- [ ] **Option D** : implémentation Codex à valider avant toute modification Traefik.

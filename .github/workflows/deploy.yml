@@ -77,6 +77,7 @@ jobs:
       - name: Exécuter les tests unitaires des scripts de déploiement et de rollback
         run: |
           python3 -m unittest discover -s pubrush-k8s/monopod/tests -v
+          python3 -m unittest discover -s docs/private-beta-readiness-001/tests -v
 
   invite-postgresql:
     name: Invite Control PostgreSQL 15

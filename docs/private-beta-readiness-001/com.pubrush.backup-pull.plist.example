@@ -1,0 +1,219 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.pubrush.backup-pull</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/bin/sh</string>
+    <string>-eu</string>
+    <string>-c</string>
+    <string>
+      DEST="$HOME/pubrush-backups/automated"
+      mkdir -p "$DEST/daily" "$DEST/weekly"
+      chmod 700 "$DEST" "$DEST/daily" "$DEST/weekly"
+      LOCK_DIR="$DEST/.pull.lock"
+      LOCK_HELD=0
+      PULL_TMP=""
+      PULL_REASON="TRANSFER_OR_VERIFY_FAILED"
+      STATUS_FILE="$DEST/last-pull-status.txt"
+      cleanup() {
+        rc=$?
+        [ -n "$PULL_TMP" ] &amp;&amp; rm -rf "$PULL_TMP"
+        [ "$LOCK_HELD" -eq 1 ] &amp;&amp; rmdir "$LOCK_DIR" 2&gt;/dev/null || true
+        # Contrôle de fraîcheur et signal d'échec local indépendants du verrou et du transfert.
+        now_ts="$(date +%s)"
+        latest_file="$(find "$DEST/daily" -maxdepth 2 -type f -name '*.dump.gz.age' -print 2&gt;/dev/null | xargs ls -1t 2&gt;/dev/null | head -n 1 || true)"
+        if [ -n "$latest_file" ] &amp;&amp; [ -f "$latest_file" ]; then
+          latest_mtime="$(stat -f%m "$latest_file" 2&gt;/dev/null || stat -c%Y "$latest_file" 2&gt;/dev/null || echo 0)"
+          age_hours="$(( (now_ts - latest_mtime) / 3600 ))"
+        else
+          age_hours="UNKNOWN"
+        fi
+        stale="false"
+        if [ "$age_hours" = "UNKNOWN" ] || [ "$age_hours" -gt 36 ]; then
+          stale="true"
+        fi
+        result="OK"
+        reason="OK"
+        if [ "$rc" -ne 0 ]; then
+          result="FAILED"
+          reason="$PULL_REASON"
+        fi
+        tmp_status="${STATUS_FILE}.tmp.$$"
+        printf 'timestamp=%s\nresult=%s\nreason=%s\nlatest_backup_age_hours=%s\nstale=%s\n' \
+          "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$result" "$reason" "$age_hours" "$stale" &gt; "$tmp_status"
+        chmod 600 "$tmp_status"
+        mv -f "$tmp_status" "$STATUS_FILE"
+        if [ "$result" = "FAILED" ] || [ "$stale" = "true" ]; then
+          echo "[PubRush] ALERT: backup-pull result=${result} reason=${reason} age_hours=${age_hours} stale=${stale}" &gt;&amp;2
+          if [ -n "${ALERT_WEBHOOK_URL:-}" ]; then
+            curl -fsS -m 5 -X POST -H 'Content-Type: application/json' \
+              -d "{\"content\":\"[PubRush] Alerte sauvegarde hors VPS (${result}/${reason}, age=${age_hours}h)\"}" \
+              "$ALERT_WEBHOOK_URL" || true
+          fi
+        fi
+      }
+      trap cleanup EXIT
+
+      # 1. Exclusion mutuelle des transferts Mac (fail-closed).
+      if ! mkdir "$LOCK_DIR" 2&gt;/dev/null; then
+        PULL_REASON="LOCK_HELD"
+        echo "PULL_LOCK_HELD: $LOCK_DIR" &gt;&amp;2
+        exit 1
+      fi
+      LOCK_HELD=1
+
+      # 2. Téléchargement et extraction dans un espace temporaire isolé.
+      PULL_TMP="$(mktemp -d "$DEST/.pull-XXXXXX")"
+      ssh -o BatchMode=yes tradingsimulator-vps 'tar -cf - -C /var/lib/pubrush-backups/automated daily weekly' &gt; "$PULL_TMP/transfer.tar"
+      test -s "$PULL_TMP/transfer.tar"
+      mkdir -p "$PULL_TMP/extract"
+      tar -xf "$PULL_TMP/transfer.tar" -C "$PULL_TMP/extract"
+      rm -f "$PULL_TMP/transfer.tar"
+
+      # 3. Validation exhaustive (archives plates et lots) + rejet strict des anomalies.
+      extract_ts() {
+        printf '%s\n' "$1" | sed -n 's/^pubrush-\(weekly-\)\{0,1\}\([0-9]\{8\}T[0-9]\{6\}Z\)\(\.dump\.gz\.age\)\{0,1\}$/\2/p'
+      }
+
+      verify_tree() {
+        dir="$1"
+        require_one="$2"
+        found=0
+        [ -d "$dir" ] || { [ "$require_one" = "0" ] &amp;&amp; return 0 || return 1; }
+        for a in "$dir"/*.dump.gz.age; do
+          [ -e "$a" ] || continue
+          [ -f "${a}.sha256" ] || { echo "MISSING_SHA256: $a" &gt;&amp;2; return 1; }
+          (cd "$dir" &amp;&amp; shasum -a 256 -c "$(basename "${a}.sha256")")
+          found=$((found + 1))
+        done
+        for s in "$dir"/*.sha256; do
+          [ -e "$s" ] || continue
+          base="${s%.sha256}"
+          [ -f "$base" ] || { echo "ORPHAN_SHA256: $s" &gt;&amp;2; return 1; }
+        done
+        for b in "$dir"/*; do
+          [ -d "$b" ] || continue
+          bname="$(basename "$b")"
+          case "$bname" in
+            .*) continue ;;
+          esac
+          arch="${b}/${bname}.dump.gz.age"
+          sha="${arch}.sha256"
+          [ -f "$arch" ] || { echo "BUNDLE_MISSING_ARCHIVE: $b" &gt;&amp;2; return 1; }
+          [ -f "$sha" ] || { echo "BUNDLE_MISSING_SHA256: $b" &gt;&amp;2; return 1; }
+          for extra in "$b"/*; do
+            [ -e "$extra" ] || continue
+            ename="$(basename "$extra")"
+            if [ "$ename" != "${bname}.dump.gz.age" ] &amp;&amp; [ "$ename" != "${bname}.dump.gz.age.sha256" ]; then
+              echo "BUNDLE_UNEXPECTED_FILE: $extra" &gt;&amp;2
+              return 1
+            fi
+          done
+          (cd "$b" &amp;&amp; shasum -a 256 -c "${bname}.dump.gz.age.sha256")
+          found=$((found + 1))
+        done
+        if [ "$require_one" = "1" ] &amp;&amp; [ "$found" -eq 0 ]; then
+          echo "NO_VALID_BACKUP_IN: $dir" &gt;&amp;2
+          return 1
+        fi
+      }
+      verify_tree "$PULL_TMP/extract/daily" 1
+      verify_tree "$PULL_TMP/extract/weekly" 0
+
+      # 4. Publication atomique sans écrasement au format canonique unique (lot).
+      publish_bundle() {
+        pb_src="$1"
+        pb_dst="$2"
+        pb_name="$3"
+        if [ -e "$pb_dst" ]; then
+          if [ -d "$pb_dst" ] \
+            &amp;&amp; cmp -s "${pb_src}/${pb_name}.dump.gz.age" "${pb_dst}/${pb_name}.dump.gz.age" \
+            &amp;&amp; cmp -s "${pb_src}/${pb_name}.dump.gz.age.sha256" "${pb_dst}/${pb_name}.dump.gz.age.sha256" \
+            &amp;&amp; (cd "$pb_dst" &amp;&amp; shasum -a 256 -c "${pb_name}.dump.gz.age.sha256" &gt;/dev/null); then
+            rm -rf "$pb_src"
+            return 0
+          fi
+          echo "BUNDLE_COLLISION_DIVERGENT: $pb_dst" &gt;&amp;2
+          return 1
+        fi
+        mv "$pb_src" "$pb_dst"
+      }
+
+      import_tree() {
+        imp_src="$1"
+        imp_dst="$2"
+        [ -d "$imp_src" ] || return 0
+        # Les imports d'archives plates sont promus en lots atomiques sans toucher aux originaux historiques.
+        for a in "$imp_src"/*.dump.gz.age; do
+          [ -e "$a" ] || continue
+          aname="$(basename "$a")"
+          bname="${aname%.dump.gz.age}"
+          tstage="$(mktemp -d "${imp_dst}/.stage-XXXXXX")"
+          chmod 700 "$tstage"
+          cp -p "$a" "${tstage}/${aname}"
+          cp -p "${a}.sha256" "${tstage}/${aname}.sha256"
+          chmod 600 "${tstage}/${aname}" "${tstage}/${aname}.sha256"
+          publish_bundle "$tstage" "${imp_dst}/${bname}" "$bname"
+        done
+        for b in "$imp_src"/*; do
+          [ -d "$b" ] || continue
+          bname="$(basename "$b")"
+          case "$bname" in
+            .*) continue ;;
+          esac
+          tstage="$(mktemp -d "${imp_dst}/.stage-XXXXXX")"
+          chmod 700 "$tstage"
+          cp -p "${b}/${bname}.dump.gz.age" "${tstage}/${bname}.dump.gz.age"
+          cp -p "${b}/${bname}.dump.gz.age.sha256" "${tstage}/${bname}.dump.gz.age.sha256"
+          chmod 600 "${tstage}/${bname}.dump.gz.age" "${tstage}/${bname}.dump.gz.age.sha256"
+          publish_bundle "$tstage" "${imp_dst}/${bname}" "$bname"
+        done
+      }
+      import_tree "$PULL_TMP/extract/daily" "$DEST/daily"
+      import_tree "$PULL_TMP/extract/weekly" "$DEST/weekly"
+
+      # 5. Rétention par horodatage réel — EXCLUSION TOTALE des archives plates historiques Mac.
+      prune_bundles_by_ts() {
+        target="$1"
+        keep="$2"
+        list_tmp="${PULL_TMP}/prune-list"
+        : &gt; "$list_tmp"
+        for b in "$target"/*; do
+          [ -d "$b" ] || continue
+          bname="$(basename "$b")"
+          case "$bname" in
+            .*) continue ;;
+          esac
+          ts="$(extract_ts "$bname")"
+          [ -n "$ts" ] || continue
+          printf '%s %s\n' "$ts" "$bname" &gt;&gt; "$list_tmp"
+        done
+        count=0
+        sort -r "$list_tmp" | while read -r _ts bname; do
+          count=$((count + 1))
+          [ "$count" -gt "$keep" ] &amp;&amp; rm -rf "${target}/${bname}" || true
+        done
+      }
+      prune_bundles_by_ts "$DEST/daily" 7
+      prune_bundles_by_ts "$DEST/weekly" 4
+      PULL_REASON="OK"
+    </string>
+  </array>
+  <key>StartCalendarInterval</key>
+  <dict>
+    <key>Hour</key>
+    <integer>6</integer>
+    <key>Minute</key>
+    <integer>0</integer>
+  </dict>
+  <key>StandardOutPath</key>
+  <string>/Users/baptistebriziou/pubrush-backups/automated/pull.log</string>
+  <key>StandardErrorPath</key>
+  <string>/Users/baptistebriziou/pubrush-backups/automated/pull.err.log</string>
+  <key>RunAtLoad</key>
+  <false/>
+</dict>
+</plist>
