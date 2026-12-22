@@ -112,7 +112,7 @@ class TestBackupC3Invariants(unittest.TestCase):
             (active_stage / "in-progress.dump.gz.age").write_bytes(b"active")
             tmp_d.mkdir()
             _make_vps_bin(bin_d, "20261222T033000Z")
-            script = _load_cron_script().replace("/backups", str(backups)).replace("/tmp/", str(tmp_d) + "/")
+            script = _load_cron_script().replace("/tmp/pubrush-backup-", f"{tmp_d}/pubrush-backup-").replace("/backups", str(backups))
             res = subprocess.run(
                 ["/bin/sh", "-eu", "-c", script],
                 env={"PATH": f"{bin_d}:/usr/bin:/bin", "AGE_RECIPIENT": "age1test"},
@@ -132,7 +132,7 @@ class TestBackupC3Invariants(unittest.TestCase):
             (backups / "weekly").mkdir(parents=True)
             tmp_d.mkdir()
             ts = "20261222T033000Z"
-            script = _load_cron_script().replace("/backups", str(backups)).replace("/tmp/", str(tmp_d) + "/")
+            script = _load_cron_script().replace("/tmp/pubrush-backup-", f"{tmp_d}/pubrush-backup-").replace("/backups", str(backups))
 
             # First run creates bundle
             _make_vps_bin(bin_d, ts, payload=b"SAME")
@@ -180,7 +180,7 @@ class TestBackupC3Invariants(unittest.TestCase):
                 b = _write_bundle(backups / "daily", f"pubrush-202612{day}T033000Z", f"d{day}".encode())
                 os.utime(b, (now + 5000, now + 5000))
             _make_vps_bin(bin_d, "20261222T033000Z", payload=b"NEWEST")
-            script = _load_cron_script().replace("/backups", str(backups)).replace("/tmp/", str(tmp_d) + "/")
+            script = _load_cron_script().replace("/tmp/pubrush-backup-", f"{tmp_d}/pubrush-backup-").replace("/backups", str(backups))
             res = subprocess.run(
                 ["/bin/sh", "-eu", "-c", script],
                 env={"PATH": f"{bin_d}:/usr/bin:/bin", "AGE_RECIPIENT": "age1test"},
@@ -264,7 +264,7 @@ class TestBackupC3Invariants(unittest.TestCase):
             intent.write_text(f"{backups}/daily/{victim_name}\n{backups}/daily/{victim_name}.sha256\n")
 
             _make_vps_bin(bin_d, "20261222T033000Z", payload=b"NEW_BACKUP")
-            script = _load_cron_script().replace("/backups", str(backups)).replace("/tmp/", str(tmp_d) + "/")
+            script = _load_cron_script().replace("/tmp/pubrush-backup-", f"{tmp_d}/pubrush-backup-").replace("/backups", str(backups))
             res = subprocess.run(
                 ["/bin/sh", "-eu", "-c", script],
                 env={"PATH": f"{bin_d}:/usr/bin:/bin", "AGE_RECIPIENT": "age1test"},
