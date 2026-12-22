@@ -1,0 +1,43 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.pubrush.backup-pull</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/bin/sh</string>
+    <string>-eu</string>
+    <string>-c</string>
+    <string>
+      DEST="$HOME/pubrush-backups/automated"
+      mkdir -p "$DEST/daily" "$DEST/weekly"
+      chmod 700 "$DEST" "$DEST/daily" "$DEST/weekly"
+      ssh -o BatchMode=yes tradingsimulator-vps 'tar -cf - -C /var/lib/pubrush-backups/automated daily weekly' | tar -xf - -C "$DEST"
+      find "$DEST" -type d -exec chmod 700 {} +
+      find "$DEST" -type f -exec chmod 600 {} +
+      (cd "$DEST/daily" &amp;&amp; for s in *.sha256; do [ -f "$s" ] &amp;&amp; shasum -a 256 -c "$s"; done)
+      LATEST="$(ls -1t "$DEST/daily/"*.dump.gz.age | head -n 1)"
+      AGE_HOURS="$(( ($(date +%s) - $(stat -f%m "$LATEST")) / 3600 ))"
+      if [ "$AGE_HOURS" -gt 36 ] &amp;&amp; [ -n "${ALERT_WEBHOOK_URL:-}" ]; then
+        curl -fsS -m 5 -X POST -H 'Content-Type: application/json' \
+          -d "{\"content\":\"[PubRush] Sauvegarde hors VPS stale (${AGE_HOURS}h)\"}" \
+          "$ALERT_WEBHOOK_URL" || true
+      fi
+    </string>
+  </array>
+  <key>StartCalendarInterval</key>
+  <dict>
+    <key>Hour</key>
+    <integer>4</integer>
+    <key>Minute</key>
+    <integer>0</integer>
+  </dict>
+  <key>StandardOutPath</key>
+  <string>/Users/baptistebriziou/pubrush-backups/automated/pull.log</string>
+  <key>StandardErrorPath</key>
+  <string>/Users/baptistebriziou/pubrush-backups/automated/pull.err.log</string>
+  <key>RunAtLoad</key>
+  <false/>
+</dict>
+</plist>

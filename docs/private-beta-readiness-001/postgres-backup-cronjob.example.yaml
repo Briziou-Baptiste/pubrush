@@ -1,0 +1,100 @@
+# MODÈLE NON APPLIQUÉ — Automatisation quotidienne des sauvegardes PostgreSQL PubRush
+# Image qualifiée hors production (non-root UID 10001, PG 15.18, age v1.4.0 PQ, curl 8.23.0)
+# Rétention : 7 quotidiennes + 4 hebdomadaires (dimanche) — tampon VPS < 1 Mo aux volumes actuels
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: pubrush-db-backup
+  namespace: default
+spec:
+  schedule: "30 3 * * *" # 03:30 UTC (heures creuses, hors pics TradingSimulator)
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 1
+      activeDeadlineSeconds: 300
+      template:
+        spec:
+          restartPolicy: Never
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 10001
+            fsGroup: 10001
+          containers:
+            - name: pg-backup
+              image: baptistebriziou/pubrush-backup@sha256:3ae2cb4959c90be0067c575dfbb6263e0106ecc81e953590508abbd88cb32cbc
+              imagePullPolicy: IfNotPresent
+              resources:
+                requests:
+                  cpu: 25m
+                  memory: 64Mi
+                limits:
+                  cpu: 200m
+                  memory: 192Mi
+              env:
+                - name: PGHOST
+                  value: db
+                - name: PGUSER
+                  valueFrom:
+                    configMapKeyRef:
+                      name: pubrush-config
+                      key: DB_USER
+                - name: PGDATABASE
+                  valueFrom:
+                    configMapKeyRef:
+                      name: pubrush-config
+                      key: DB_NAME
+                - name: PGPASSWORD
+                  valueFrom:
+                    secretKeyRef:
+                      name: pubrush-secrets
+                      key: DB_PASSWORD
+                - name: AGE_RECIPIENT
+                  valueFrom:
+                    secretKeyRef:
+                      name: pubrush-backup-secrets
+                      key: AGE_RECIPIENT
+                - name: ALERT_WEBHOOK_URL
+                  valueFrom:
+                    secretKeyRef:
+                      name: pubrush-backup-secrets
+                      key: ALERT_WEBHOOK_URL
+                      optional: true
+              command:
+                - /bin/sh
+                - -eu
+                - -c
+                - |
+                  notify_fail() {
+                    rc=$?
+                    if [ "$rc" -ne 0 ] && [ -n "${ALERT_WEBHOOK_URL:-}" ]; then
+                      curl -fsS -m 5 -X POST -H 'Content-Type: application/json' \
+                        -d '{"content":"[PubRush] Echec sauvegarde PostgreSQL quotidienne"}' \
+                        "$ALERT_WEBHOOK_URL" || true
+                    fi
+                  }
+                  trap notify_fail EXIT
+                  TS="$(date -u +%Y%m%dT%H%M%SZ)"
+                  DOW="$(date -u +%u)"
+                  OUT="/backups/daily/pubrush-${TS}.dump.gz.age"
+                  mkdir -p /backups/daily /backups/weekly
+                  pg_dump --format=custom --no-owner --no-acl | gzip -6 | age -r "$AGE_RECIPIENT" -o "$OUT"
+                  (cd /backups/daily && sha256sum "pubrush-${TS}.dump.gz.age" > "pubrush-${TS}.dump.gz.age.sha256")
+                  chmod 600 "$OUT" "${OUT}.sha256"
+                  if [ "$DOW" = "7" ]; then
+                    cp -f "$OUT" "/backups/weekly/pubrush-weekly-${TS}.dump.gz.age"
+                    (cd /backups/weekly && sha256sum "pubrush-weekly-${TS}.dump.gz.age" > "pubrush-weekly-${TS}.dump.gz.age.sha256")
+                    chmod 600 "/backups/weekly/pubrush-weekly-${TS}.dump.gz.age" "/backups/weekly/pubrush-weekly-${TS}.dump.gz.age.sha256"
+                  fi
+                  ls -1t /backups/daily/*.dump.gz.age 2>/dev/null | tail -n +8 | while read -r f; do rm -f "$f" "${f}.sha256"; done
+                  ls -1t /backups/weekly/*.dump.gz.age 2>/dev/null | tail -n +5 | while read -r f; do rm -f "$f" "${f}.sha256"; done
+              volumeMounts:
+                - name: backups
+                  mountPath: /backups
+          volumes:
+            - name: backups
+              hostPath:
+                path: /var/lib/pubrush-backups/automated
+                type: DirectoryOrCreate
