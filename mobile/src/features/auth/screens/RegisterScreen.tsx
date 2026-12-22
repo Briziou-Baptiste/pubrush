@@ -17,7 +17,7 @@ import {
   View,
 } from 'react-native';
 
-import { loginUser, registerUser, checkUsernameAvailability } from '../../../lib/api';
+import { loginUser, registerUser, checkUsernameAvailability, fetchRegistrationPolicy } from '../../../lib/api';
 import { saveSession } from '../../../lib/authStorage';
 import { isValidEmail, isValidPassword } from '../../../lib/validators';
 import { styles } from '../styles/register.styles';
@@ -31,7 +31,9 @@ export default function RegisterScreen() {
   const [showPassword, setShowPassword] = useState(false);
   const [loading, setLoading] = useState(false);
   const [authenticated, setAuthenticated] = useState(false);
-  useUnsavedNavigation(!authenticated && Boolean(email || username || password), !authenticated && loading);
+  const [betaRequired, setBetaRequired] = useState(false);
+  const [betaCode, setBetaCode] = useState('');
+  useUnsavedNavigation(!authenticated && Boolean(email || username || password || betaCode), !authenticated && loading);
   useEffect(() => {
     if (authenticated) {
       replaceRootRoute(router, { name: 'home' });
@@ -67,6 +69,14 @@ export default function RegisterScreen() {
 
     return () => clearTimeout(delayDebounceId);
   }, [normalizedUsername]);
+
+  useEffect(() => {
+    let active = true;
+    fetchRegistrationPolicy().then(policy => {
+      if (active) setBetaRequired(policy.beta_invite_only);
+    }).catch(() => { /* The registration response will enforce the current policy. */ });
+    return () => { active = false; };
+  }, []);
 
   const openTerms = () => {
     void WebBrowser.openBrowserAsync('https://pubrush.com/terms');
@@ -106,6 +116,11 @@ export default function RegisterScreen() {
       return;
     }
 
+    if (betaRequired && !betaCode.trim()) {
+      Alert.alert('Invitation bêta', 'Entre ton code d’invitation bêta.');
+      return;
+    }
+
     try {
       setLoading(true);
 
@@ -113,7 +128,9 @@ export default function RegisterScreen() {
         email: normalizedEmail,
         username: normalizedUsername,
         password,
+        beta_invite_code: betaCode.trim() || undefined,
       });
+      setBetaCode('');
 
       const result = await loginUser({
         email: normalizedEmail,
@@ -123,6 +140,9 @@ export default function RegisterScreen() {
       await saveSession(result.access_token);
       setAuthenticated(true);
     } catch (error) {
+      if (error instanceof Error && (error as Error & { status?: number }).status === 403) {
+        setBetaRequired(true);
+      }
       Alert.alert(
         'Inscription impossible',
         error instanceof Error ? error.message : 'Erreur inconnue'
@@ -244,6 +264,15 @@ export default function RegisterScreen() {
                   </Text>
                 ) : null}
               </View>
+
+              {betaRequired && (
+                <View style={styles.inputGroup}>
+                  <Text style={styles.label}>Code d’invitation bêta</Text>
+                  <TextInput accessibilityLabel="Code d’invitation bêta" style={styles.input}
+                    value={betaCode} onChangeText={setBetaCode} autoCapitalize="none"
+                    autoCorrect={false} autoComplete="off" />
+                </View>
+              )}
 
               <View style={styles.legalNotice}>
                 <Text style={styles.legalText}>

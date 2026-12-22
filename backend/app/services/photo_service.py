@@ -75,7 +75,8 @@ def check_active_participant(db: Session, barathon_id: int, user_id: int) -> Bar
             BarathonParticipant.user_id == user_id,
         )
     )
-    if not part:
+    user = db.get(User, user_id, populate_existing=True)
+    if not part or user is None or not user.is_active:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Accès interdit : vous n'êtes pas un participant actif de ce barathon.",

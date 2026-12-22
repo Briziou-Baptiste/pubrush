@@ -115,7 +115,7 @@ def submit_on_db(db, code, key, username="Concurrent"):
 def test_postgres_migration_preserves_code_and_old_participant(postgres_invites):
     engine, old_id = postgres_invites
     with Session(engine) as db:
-        assert db.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "d8f42a19c7e3"
+        assert db.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "f6b2a9c8d401"
         old = db.get(Barathon, old_id)
         assert (old.invitation_mode, old.join_code, old.invitation_revision) == ("open_code", "RUSH-OLD", 0)
         assert [p.user.username for p in old.participants] == ["legacy"]
@@ -405,3 +405,72 @@ print(json.dumps([bool(_verified_public_coordinates([RouteCoord(latitude=43.6,lo
     finally:
         with engine.begin() as conn:
             conn.execute(text("ALTER TABLE unavailable_rolling_budget RENAME TO places_provider_rolling_budgets"))
+
+
+def test_postgres_beta_invitation_concurrent_registration(postgres_invites, monkeypatch):
+    from app.main import register
+    from app.models import BetaInvitation
+    from app.schemas import UserCreate
+    from app.services import beta_access
+
+    monkeypatch.setenv("BETA_INVITE_ONLY", "true")
+    engine, _ = postgres_invites
+    with Session(engine) as db:
+        invitation, code = beta_access.create_invitation(db, 24)
+        invitation_id = invitation.id
+        assert db.scalar(select(User.is_active).where(User.username == "legacy")) is True
+    ready = Barrier(2, timeout=5)
+
+    def register_once(index):
+        with Session(engine) as db:
+            ready.wait()
+            try:
+                user = register(UserCreate(email=f"beta{index}@example.com", username=f"beta{index}",
+                                           password="password123", beta_invite_code=code), db)
+                return 201, user.id
+            except HTTPException as error:
+                db.rollback()
+                return error.status_code, None
+
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        results = list(workers.map(register_once, range(2)))
+    assert sorted(status for status, _ in results) == [201, 403]
+    winner = next(user_id for status, user_id in results if status == 201)
+    with Session(engine) as db:
+        row = db.get(BetaInvitation, invitation_id)
+        assert row.user_id == winner and row.used_at is not None
+        assert db.scalar(select(func.count(User.id)).where(User.username.like("beta%"))) == 1
+
+
+def test_postgres_beta_revocation_wins_against_waiting_registration(postgres_invites, monkeypatch):
+    from app.main import register
+    from app.models import BetaInvitation, utc_now
+    from app.schemas import UserCreate
+    from app.services import beta_access
+
+    monkeypatch.setenv("BETA_INVITE_ONLY", "true")
+    engine, _ = postgres_invites
+    with Session(engine) as db:
+        invitation, code = beta_access.create_invitation(db, 24)
+        invitation_id = invitation.id
+    started = Event()
+
+    def register_once():
+        with Session(engine) as db:
+            started.set()
+            with pytest.raises(HTTPException) as rejection:
+                register(UserCreate(email="late@example.com", username="latebeta", password="password123",
+                                    beta_invite_code=code), db)
+            return rejection.value.status_code
+
+    with Session(engine) as db, ThreadPoolExecutor(max_workers=1) as workers:
+        invitation = db.scalar(select(BetaInvitation).where(BetaInvitation.id == invitation_id).with_for_update())
+        invitation.revoked_at = utc_now()
+        db.flush()
+        pending = workers.submit(register_once)
+        assert started.wait(timeout=5)
+        db.commit()
+        assert pending.result(timeout=10) == 403
+    with Session(engine) as db:
+        assert db.get(BetaInvitation, invitation_id).used_at is None
+        assert db.scalar(select(User).where(User.username == "latebeta")) is None

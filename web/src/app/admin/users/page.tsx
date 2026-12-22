@@ -63,6 +63,17 @@ export default function AdminUsers() {
     }
   };
 
+  const handleRevokeAccess = async (userId: number, username: string) => {
+    if (!window.confirm(`Révoquer définitivement l’accès de ${username} et fermer ses sessions ?`)) return;
+    try {
+      await api.revokeAccess(userId);
+      setUsers(previous => previous.map(u => u.id === userId ? { ...u, is_active: false } : u));
+      setMessage({ text: "Accès révoqué.", type: "success" });
+    } catch {
+      setMessage({ text: "Impossible de révoquer l’accès.", type: "error" });
+    }
+  };
+
   const handleDeleteUser = async () => {
     if (!confirmDeleteId) return;
     setDeleteLoading(true);
@@ -168,7 +179,7 @@ export default function AdminUsers() {
                           <div className={styles.userAvatar}>
                             {user.username?.substring(0, 2) || "U"}
                           </div>
-                          <span className={styles.username}>{user.username}</span>
+                          <span className={styles.username}>{user.username}{user.is_active === false && " (accès révoqué)"}</span>
                         </div>
                       </td>
                       <td className={styles.tdEmail}>{user.email}</td>
@@ -186,6 +197,7 @@ export default function AdminUsers() {
                       <td className={styles.tdActions}>
                         <div className={styles.actionsContainer}>
                           <button
+                            disabled={user.is_active === false}
                             onClick={() => handleToggleAdmin(user.id, user.username)}
                             title={user.is_admin ? "Rétrograder membre" : "Promouvoir administrateur"}
                             className={user.is_admin ? styles.btnActionDemote : styles.btnActionPromote}
@@ -193,6 +205,10 @@ export default function AdminUsers() {
                             {user.is_admin ? <UserX className="w-4 h-4" /> : <UserCheck className="w-4 h-4" />}
                           </button>
 
+                          {user.is_active && !user.is_admin && !user.is_guest && (
+                            <button onClick={() => handleRevokeAccess(user.id, user.username)}
+                              className={styles.btnActionDemote} title="Révoquer l’accès">Révoquer l’accès</button>
+                          )}
                           <button
                             onClick={() => setConfirmDeleteId(user.id)}
                             title="Supprimer l'utilisateur"

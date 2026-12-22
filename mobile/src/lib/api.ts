@@ -15,6 +15,7 @@ export type RegisterPayload = {
   email: string;
   username: string;
   password: string;
+  beta_invite_code?: string;
 };
 
 export type LoginPayload = {
@@ -89,6 +90,12 @@ async function handleResponse<T>(response: Response): Promise<T> {
   }
 
   return data as T;
+}
+
+export async function fetchRegistrationPolicy() {
+  const response = await fetchWithTimeout(`${API_BASE_URL}/register`, { cache: 'no-store' });
+  if (!response.ok) throw new Error('Inscription indisponible');
+  return response.json() as Promise<{ beta_invite_only: boolean }>;
 }
 
 export async function registerUser(payload: RegisterPayload) {

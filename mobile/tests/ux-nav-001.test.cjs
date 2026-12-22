@@ -302,7 +302,7 @@ test('successful login and registration clear the auth stack instead of returnin
       '@react-navigation/native': {}, '@react-navigation/elements': { useHeaderHeight: () => 96 },
       'expo-router': { Link: 'Link', useNavigation: () => nav, router: nav.router }, 'expo-web-browser': {}, 'expo-secure-store': {},
       '../../../hooks/useUnsavedNavigation': { useUnsavedNavigation: (...args) => unsavedCalls.push(args) },
-      '../../../lib/api': { loginUser: async () => ({ access_token: 'fake-session' }), registerUser: async () => {}, checkUsernameAvailability: async () => true },
+      '../../../lib/api': { loginUser: async () => ({ access_token: 'fake-session' }), registerUser: async () => {}, fetchRegistrationPolicy: async () => ({ beta_invite_only: false }), checkUsernameAvailability: async () => true },
       '../../../lib/authStorage': { saveSession: async () => { stored = true; } },
     }).default;
     const tree = h.render(Screen);

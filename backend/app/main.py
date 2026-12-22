@@ -16,6 +16,8 @@ from fastapi.middleware.cors import CORSMiddleware
 from starlette.formparsers import MultiPartParser, MultiPartException
 from sqlalchemy import delete, select, func, or_
 from sqlalchemy.orm import Session, selectinload
+from sqlalchemy.exc import IntegrityError
+from starlette.concurrency import run_in_threadpool
 
 # P1-A: Borne de spool mémoire portée à 3 MiB pour éviter tout débordement disque (/tmp)
 # avant application stricte du plafond de requête de 2.06 MiB (2 MiB payload + délimiteurs)
@@ -40,10 +42,10 @@ from app.core.rate_limiter import InMemoryRateLimiter
 from app.api.deps.auth import auth_limiter, get_account_management_user, get_current_user
 from app.api.deps.barathons import get_barathon_with_access
 from app.db import get_db
-from app.models import Role, User, PasswordResetToken, BarathonParticipantRole, Barathon, BarathonJoinRequest, BarathonParticipant, BarathonStop, PartnerEvent, MapFilter, EventTicket, PartnerEventUser, PartnerEventSpot, AppUsageLog
-from app.schemas import MeResponse, RoleRead, TokenResponse, UserCreate, UserLogin, UserRead, UserPublicRead, PasswordResetRequest, PasswordResetConfirm, PasswordChangeRequest, UserUpdatePayload, UserStatsResponse, PartnerEventRead, MapFilterRead, PartnerEventSpotRead, PartnerEventSpotCreate
+from app.models import BetaInvitation, Role, User, PasswordResetToken, BarathonParticipantRole, Barathon, BarathonJoinRequest, BarathonParticipant, BarathonStop, PartnerEvent, MapFilter, EventTicket, PartnerEventUser, PartnerEventSpot, AppUsageLog
+from app.schemas import AdminUserRead, BetaInvitationCreate, BetaInvitationRead, BetaInvitationIssued, MeResponse, RoleRead, TokenResponse, UserCreate, UserLogin, UserRead, UserPublicRead, PasswordResetRequest, PasswordResetConfirm, PasswordChangeRequest, UserUpdatePayload, UserStatsResponse, PartnerEventRead, MapFilterRead, PartnerEventSpotRead, PartnerEventSpotCreate
 from app.security import create_access_token, decode_access_token, hash_password, verify_password
-from app.services import admission_service as admissions, web_auth
+from app.services import admission_service as admissions, beta_access, web_auth
 from app.services.email_service import send_reset_code_email
 from app.services.websocket_service import websocket_service
 from app.websocket.registry import ws_manager
@@ -140,6 +142,7 @@ async def security_headers_middleware(request: Request, call_next):
         web_auth.COOKIE_NAME in request.cookies
         or request.url.path.startswith("/auth/")
         or request.url.path.startswith("/admin/")
+        or request.url.path == "/register"
         or request.url.path.endswith("/web-session")
     ):
         response.headers.update(admissions.NO_STORE)
@@ -192,8 +195,14 @@ def health():
     return {"status": "ok"}
 
 
+@app.get("/register")
+def registration_policy():
+    return {"beta_invite_only": beta_access.invite_only()}
+
+
 @app.post("/register", response_model=UserRead, status_code=status.HTTP_201_CREATED, dependencies=[Depends(auth_limiter)])
 def register(payload: UserCreate, db: Session = Depends(get_db)):
+    invitation = beta_access.find_invitation(db, payload.beta_invite_code) if beta_access.invite_only() else None
     existing_email = db.scalar(
         select(User).where(func.lower(User.email) == func.lower(payload.email))
     )
@@ -219,10 +228,19 @@ def register(payload: UserCreate, db: Session = Depends(get_db)):
         is_admin=False,
     )
 
-    db.add(user)
-    db.commit()
+    try:
+        db.add(user)
+        db.flush()
+        if invitation is not None:
+            beta_access.consume_invitation(db, invitation, user)
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(400, "Cette adresse email ou ce nom d’utilisateur est déjà pris.") from None
+    except HTTPException:
+        db.rollback()
+        raise
     db.refresh(user)
-
     return user
 
 
@@ -263,7 +281,7 @@ def login(payload: UserLogin, db: Session = Depends(get_db)):
 
 
 def get_current_admin_user(current_user: User = Depends(get_current_user)) -> User:
-    if not current_user.is_admin:
+    if not current_user.is_admin or current_user.is_guest:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Vous n'avez pas les droits d'administration nécessaires."
@@ -818,13 +836,38 @@ def log_analytics(
     return {"status": "success"}
 
 
-@app.get("/admin/users", response_model=list[UserRead])
+@app.get("/admin/users", response_model=list[AdminUserRead])
 def get_all_users(
     db: Session = Depends(get_db),
     admin_user: User = Depends(get_current_admin_user),
 ):
     users = db.scalars(select(User).order_by(User.id.asc())).all()
     return users
+
+
+@app.get("/admin/beta-invitations", response_model=list[BetaInvitationRead])
+def list_beta_invitations(db: Session = Depends(get_db), admin_user: User = Depends(get_current_admin_user)):
+    return db.scalars(select(BetaInvitation).order_by(BetaInvitation.id.desc())).all()
+
+
+@app.post("/admin/beta-invitations", response_model=BetaInvitationIssued, status_code=201)
+def issue_beta_invitation(payload: BetaInvitationCreate, db: Session = Depends(get_db),
+                          admin_user: User = Depends(get_current_admin_user)):
+    invitation, code = beta_access.create_invitation(db, payload.expires_in_hours)
+    return BetaInvitationIssued(**BetaInvitationRead.model_validate(invitation).model_dump(), code=code)
+
+
+@app.post("/admin/beta-invitations/{invitation_id}/revoke", response_model=BetaInvitationRead)
+def revoke_beta_invitation(invitation_id: int, db: Session = Depends(get_db),
+                            admin_user: User = Depends(get_current_admin_user)):
+    return beta_access.revoke_invitation(db, invitation_id)
+
+
+@app.post("/admin/users/{user_id}/revoke-access", status_code=204)
+async def revoke_member_access(user_id: int, db: Session = Depends(get_db),
+                               admin_user: User = Depends(get_current_admin_user)):
+    await run_in_threadpool(beta_access.revoke_member, db, user_id)
+    await ws_manager.disconnect_and_close_user(user_id, code=1008, reason="Access revoked")
 
 
 @app.put("/admin/users/{user_id}/toggle-admin", response_model=UserRead)
@@ -838,10 +881,12 @@ def toggle_user_admin(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Vous ne pouvez pas modifier votre propre rôle d'administrateur."
         )
-    user = db.get(User, user_id)
+    user = db.scalar(select(User).where(User.id == user_id).with_for_update())
     if not user:
         raise HTTPException(status_code=404, detail="Utilisateur introuvable.")
     
+    if not user.is_active:
+        raise HTTPException(403, "Ce compte est désactivé.")
     user.is_admin = not user.is_admin
     db.commit()
     db.refresh(user)

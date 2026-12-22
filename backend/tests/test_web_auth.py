@@ -286,7 +286,7 @@ def test_postgres_engine_revision_and_fk_cascades(db_session):
     assert version_num >= 150000
     if os.getenv("WEB_AUTH_REQUIRE_PG15") == "1":
         assert 150000 <= version_num < 160000
-    assert db_session.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "d8f42a19c7e3"
+    assert db_session.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "f6b2a9c8d401"
     fk_rows = db_session.execute(text(
         "SELECT rel.relname, ref.relname, c.confdeltype "
         "FROM pg_constraint c "

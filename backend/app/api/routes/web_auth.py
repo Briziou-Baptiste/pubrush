@@ -50,7 +50,7 @@ async def login_web(
 def read_session(request: Request, db: Session = Depends(get_db)):
     session = web_auth.require_session(request, db)
     user = db.get(User, session.user_id, populate_existing=True)
-    if user is None:
+    if user is None or not user.is_active:
         raise HTTPException(401, "Session web invalide ou expirée.")
     return web_auth.session_payload(user, request.cookies[web_auth.COOKIE_NAME], session)
 
