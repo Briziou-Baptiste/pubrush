@@ -72,7 +72,7 @@ def resolve_authenticated_user(db: Session, token: str) -> User:
     except (TypeError, ValueError):
         raise HTTPException(status_code=401, detail="Invalid token payload") from None
 
-    user = db.get(User, user_id)
+    user = db.get(User, user_id, populate_existing=True)
     if not user or not user.is_active:
         raise HTTPException(status_code=401, detail="User not found or inactive")
 

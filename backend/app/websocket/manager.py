@@ -365,10 +365,20 @@ class WSManager:
         await yield_loop(0)
 
     async def disconnect_and_close_user(self, user_id: int, code: int = 1008, reason: str = "User deleted"):
+        affected_barathons = {
+            room for room, locations in self.barathon_locations.items() if user_id in locations
+        } | {
+            room for room, members in self.barathon_user_sockets.items() if user_id in members
+        }
         self.clear_user_all_locations(user_id)
         for peer in list(self._peers.values()):
             if peer.user_id == user_id:
                 self._invalidate(peer, code, reason)
+        # Queue removal for all observing clients before yielding the event loop.
+        for room in sorted(affected_barathons):
+            self.enqueue_to_barathon(room, {
+                "type": "FRIEND_LOCATION_EXPIRED", "barathon_id": room, "payload": {"user_id": user_id},
+            })
         await yield_loop(0)
 
     def invalidate_barathon_connections(self, barathon_id: int, code: int = 1000, reason: str = ""):

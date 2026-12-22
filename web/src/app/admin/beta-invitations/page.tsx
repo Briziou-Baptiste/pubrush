@@ -2,11 +2,14 @@
 
 import { useEffect, useState } from "react";
 import { api, type BetaInvitation } from "../api";
+import { formatFrDateTime, parseApiDate } from "@/lib/dateTime";
 
 function invitationStatus(invitation: BetaInvitation) {
-  if (invitation.revoked_at) return "Révoquée";
   if (invitation.used_at) return "Utilisée";
-  return new Date(invitation.expires_at + "Z").getTime() <= Date.now() ? "Expirée" : "Disponible";
+  if (invitation.revoked_at) return "Révoquée";
+  const expires = parseApiDate(invitation.expires_at);
+  if (!expires) return "Date invalide";
+  return expires.getTime() <= Date.now() ? "Expirée" : "Disponible";
 }
 
 export default function BetaInvitations() {
@@ -79,7 +82,7 @@ export default function BetaInvitations() {
           <tbody>{invitations.map(invitation => (
             <tr key={invitation.id} className="border-t border-slate-700">
               <td className="p-3">#{invitation.id}</td>
-              <td className="p-3">{new Date(invitation.expires_at + "Z").toLocaleString("fr-FR")}</td>
+              <td className="p-3">{formatFrDateTime(invitation.expires_at)}</td>
               <td className="p-3">{invitationStatus(invitation)}</td>
               <td className="p-3">{invitation.user_id ?? "—"}</td>
               <td className="p-3">
@@ -92,7 +95,7 @@ export default function BetaInvitations() {
         </table>
       </div>
       {!busy && invitations.length === 0 && <p>Aucune invitation.</p>}
-      <p className="text-slate-400 text-sm">La gestion des utilisateurs permet de révoquer un accès déjà activé.</p>
+      <p className="text-slate-400 text-sm">Un code utilisé ne peut plus être révoqué. Pour retirer l’accès associé, utilise la gestion des utilisateurs.</p>
     </div>
   );
 }

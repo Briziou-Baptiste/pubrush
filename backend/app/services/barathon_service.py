@@ -6,7 +6,7 @@ from typing import Optional
 from sqlalchemy import select
 
 from app.db import SessionLocal
-from app.models import Barathon, BarathonJoinRequest, utc_now
+from app.models import Barathon, BarathonJoinRequest, User, utc_now
 from app.services import admission_service as admissions, web_auth
 from app.services.websocket_service import websocket_service
 from app.websocket.registry import ws_manager
@@ -72,7 +72,8 @@ async def get_barathon_participant_info(barathon_id: int, user_id: int) -> tuple
         barathon = db.get(Barathon, barathon_id)
         if barathon is None:
             return None, False
-        return barathon.status, admissions.is_member(db, barathon, user_id)
+        user = db.get(User, user_id)
+        return barathon.status, bool(user and user.is_active and admissions.is_member(db, barathon, user_id))
 
 
 async def is_user_participant(barathon_id: int, user_id: int) -> bool:

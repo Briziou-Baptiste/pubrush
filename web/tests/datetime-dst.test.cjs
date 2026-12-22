@@ -56,3 +56,11 @@ test('standard summer, winter, offset, and arbitrary minute roundtrips', () => {
     assert.equal(dt.localInputToUtcIso('2026-06-15T20:17'), '2026-06-15T18:17:00.000Z');
   }
 });
+
+test('beta invitation expiration parses naive, UTC and offset timestamps as the same instant', () => {
+  const expected = '2026-10-25T01:30:00.000Z';
+  for (const date of ['2026-10-25T01:30:00', '2026-10-25T01:30:00Z', '2026-10-25T02:30:00+01:00']) {
+    assert.equal(dt.parseApiDate(date).toISOString(), expected);
+  }
+  assert.equal(dt.parseApiDate('invalid'), null);
+});

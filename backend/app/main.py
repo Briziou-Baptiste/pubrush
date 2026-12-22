@@ -321,16 +321,16 @@ def get_roles(
 
 @app.post("/forgot-password/request", dependencies=[Depends(forgot_limiter)])
 def request_password_reset(payload: PasswordResetRequest, db: Session = Depends(get_db)):
-    user = db.scalar(select(User).where(User.email == payload.email))
-    if user:
+    user = db.scalar(select(User).where(func.lower(User.email) == func.lower(payload.email)).with_for_update().execution_options(populate_existing=True))
+    if user and user.is_active:
         db.execute(
-            delete(PasswordResetToken).where(PasswordResetToken.email == payload.email)
+            delete(PasswordResetToken).where(func.lower(PasswordResetToken.email) == func.lower(user.email))
         )
 
         code = f"{secrets.randbelow(900000) + 100000}"
         expiration = datetime.now(timezone.utc).replace(tzinfo=None) + timedelta(minutes=15)
         token_entry = PasswordResetToken(
-            email=payload.email,
+            email=user.email,
             token=code,
             expires_at=expiration
         )
@@ -338,13 +338,19 @@ def request_password_reset(payload: PasswordResetRequest, db: Session = Depends(
         db.commit()
 
         # Send real email
-        send_reset_code_email(payload.email, code)
+        send_reset_code_email(user.email, code)
 
     return {"message": "Si un compte est associé à cette adresse email, un code de réinitialisation a été envoyé."}
 
 
 @app.post("/forgot-password/reset", dependencies=[Depends(forgot_limiter)])
 def confirm_password_reset(payload: PasswordResetConfirm, db: Session = Depends(get_db)):
+    # Serialize confirmation with account revocation and use the same response
+    # for revoked, unknown and active accounts with no valid code.
+    user = db.scalar(select(User).where(func.lower(User.email) == func.lower(payload.email)).with_for_update().execution_options(populate_existing=True))
+    if user is None or not user.is_active:
+        raise HTTPException(400, "Le code de réinitialisation est incorrect.")
+
     token_entry = db.scalar(
         select(PasswordResetToken).where(
             func.lower(PasswordResetToken.email) == func.lower(payload.email)
@@ -379,13 +385,6 @@ def confirm_password_reset(payload: PasswordResetConfirm, db: Session = Depends(
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Le code de réinitialisation est incorrect."
-        )
-
-    user = db.scalar(select(User).where(func.lower(User.email) == func.lower(payload.email)))
-    if not user:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Utilisateur introuvable."
         )
 
     if verify_password(payload.new_password, user.password_hash):
@@ -592,36 +591,11 @@ async def delete_my_account(
     current_user: User = Depends(get_account_management_user),
 ):
     target_user_id = current_user.id
-    affected_barathon_ids = {
-        b_id
-        for b_id, locs in ws_manager.barathon_locations.items()
-        if target_user_id in locs
-    } | {
-        b_id
-        for b_id, user_sockets in ws_manager.barathon_user_sockets.items()
-        if target_user_id in user_sockets
-    }
-
     deleted_barathons, changed_queues = _delete_user_data(current_user, db)
     db.commit()
 
     # Disconnect, close active WebSockets, purge RAM locations, and expire markers for peers
     await ws_manager.disconnect_and_close_user(target_user_id, code=1008, reason="User deleted")
-    if affected_barathon_ids:
-        await ws_manager.broadcast_many_to_barathons(
-            [
-                (
-                    b_id,
-                    {
-                        "type": "FRIEND_LOCATION_EXPIRED",
-                        "barathon_id": b_id,
-                        "payload": {"user_id": target_user_id},
-                    },
-                )
-                for b_id in sorted(affected_barathon_ids)
-            ]
-        )
-
     await notify_deleted_user_admissions(db, deleted_barathons, changed_queues)
 
     if web_auth.COOKIE_NAME in request.cookies:
@@ -864,9 +838,8 @@ def revoke_beta_invitation(invitation_id: int, db: Session = Depends(get_db),
 
 
 @app.post("/admin/users/{user_id}/revoke-access", status_code=204)
-async def revoke_member_access(user_id: int, db: Session = Depends(get_db),
-                               admin_user: User = Depends(get_current_admin_user)):
-    await run_in_threadpool(beta_access.revoke_member, db, user_id)
+async def revoke_member_access(user_id: int, admin_user: User = Depends(get_current_admin_user)):
+    await run_in_threadpool(beta_access.revoke_member, user_id)
     await ws_manager.disconnect_and_close_user(user_id, code=1008, reason="Access revoked")
 
 

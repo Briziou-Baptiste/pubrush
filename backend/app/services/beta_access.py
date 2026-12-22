@@ -5,10 +5,11 @@ from datetime import timedelta
 from typing import Optional
 
 from fastapi import HTTPException
-from sqlalchemy import select, update
+from sqlalchemy import delete, func, select, update
 from sqlalchemy.orm import Session
 
-from app.models import BetaInvitation, User, utc_now
+from app import db as database
+from app.models import BetaInvitation, PasswordResetToken, User, utc_now
 from app.services import web_auth
 
 PREFIX = "beta_"
@@ -18,7 +19,8 @@ def invite_only() -> bool:
     default = "true" if os.getenv("ENVIRONMENT", "").lower() == "production" else "false"
     value = os.getenv("BETA_INVITE_ONLY", default).strip().lower()
     if value not in {"true", "false"}:
-        raise RuntimeError("BETA_INVITE_ONLY must be true or false")
+        raise HTTPException(503, "La configuration des inscriptions est invalide.",
+                            headers={"X-Error-Code": "BETA_CONFIGURATION_INVALID", "Cache-Control": "no-store"})
     return value == "true"
 
 
@@ -64,6 +66,8 @@ def revoke_invitation(db: Session, invitation_id: int) -> BetaInvitation:
     invitation = db.scalar(select(BetaInvitation).where(BetaInvitation.id == invitation_id).with_for_update())
     if invitation is None:
         raise HTTPException(404, "Invitation introuvable.")
+    if invitation.used_at is not None:
+        raise HTTPException(409, "Ce code a déjà été utilisé. Révoquez l’accès depuis la gestion des utilisateurs.")
     if invitation.revoked_at is None:
         invitation.revoked_at = utc_now()
     db.commit()
@@ -71,12 +75,15 @@ def revoke_invitation(db: Session, invitation_id: int) -> BetaInvitation:
     return invitation
 
 
-def revoke_member(db: Session, user_id: int) -> None:
-    user = db.scalar(select(User).where(User.id == user_id).with_for_update())
-    if user is None:
-        raise HTTPException(404, "Utilisateur introuvable.")
-    if user.is_admin or user.is_guest:
-        raise HTTPException(403, "Cette action est réservée aux comptes membres non administrateurs.")
-    user.is_active = False
-    web_auth.revoke_user_sessions(db, user.id)
-    db.commit()
+def revoke_member(user_id: int) -> None:
+    # The worker owns its session and transaction; no request session crosses threads.
+    with database.SessionLocal() as db:
+        user = db.scalar(select(User).where(User.id == user_id).with_for_update())
+        if user is None:
+            raise HTTPException(404, "Utilisateur introuvable.")
+        if user.is_admin or user.is_guest:
+            raise HTTPException(403, "Cette action est réservée aux comptes membres non administrateurs.")
+        user.is_active = False
+        db.execute(delete(PasswordResetToken).where(func.lower(PasswordResetToken.email) == func.lower(user.email)))
+        web_auth.revoke_user_sessions(db, user.id)
+        db.commit()

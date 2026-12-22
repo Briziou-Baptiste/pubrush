@@ -1,4 +1,4 @@
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Literal, Optional
 from pydantic import BaseModel, EmailStr, Field, PrivateAttr, field_validator
 
@@ -64,6 +64,13 @@ class BetaInvitationRead(BaseModel):
     user_id: Optional[int]
 
     model_config = {"from_attributes": True}
+
+    @field_validator("created_at", "expires_at", "used_at", "revoked_at")
+    @classmethod
+    def as_utc(cls, value: Optional[datetime]) -> Optional[datetime]:
+        if value is None:
+            return None
+        return value.replace(tzinfo=timezone.utc) if value.tzinfo is None else value.astimezone(timezone.utc)
 
 
 class BetaInvitationIssued(BetaInvitationRead):
