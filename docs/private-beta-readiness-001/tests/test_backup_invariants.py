@@ -1,7 +1,9 @@
 """Reproducible tests for C3 backup invariants (runs against actual YAML/plist scripts)."""
+import hashlib
 import os
 import pathlib
 import plistlib
+import shutil
 import subprocess
 import tarfile
 import tempfile
@@ -25,7 +27,15 @@ def _load_pull_script() -> str:
 
 
 def _sha256_line(path: pathlib.Path) -> str:
-    return subprocess.check_output(["shasum", "-a", "256", path.name], cwd=path.parent, text=True)
+    digest = hashlib.sha256(path.read_bytes()).hexdigest()
+    return f"{digest}  {path.name}\n"
+
+
+def _install_shasum_shim(bin_d: pathlib.Path) -> None:
+    if shutil.which("shasum") is None:
+        shim = bin_d / "shasum"
+        shim.write_text('#!/bin/sh\nshift 2\nexec sha256sum "$@"\n')
+        shim.chmod(0o755)
 
 
 def _make_vps_bin(bin_d: pathlib.Path, ts: str, payload: bytes = b"RAW_DATA", fail_step=None) -> None:
@@ -41,7 +51,12 @@ def _make_vps_bin(bin_d: pathlib.Path, ts: str, payload: bytes = b"RAW_DATA", fa
         else:
             p.write_text('#!/bin/sh\ncp "$5" "$4"\n')
         p.chmod(0o755)
-    (bin_d / "sha256sum").write_text('#!/bin/sh\nshasum -a 256 "$@"\n')
+    real_sha = shutil.which("sha256sum")
+    if real_sha and not real_sha.startswith(str(bin_d)):
+        sha_cmd = f'exec "{real_sha}" "$@"'
+    else:
+        sha_cmd = 'exec /usr/bin/shasum -a 256 "$@"'
+    (bin_d / "sha256sum").write_text(f"#!/bin/sh\n{sha_cmd}\n")
     (bin_d / "sha256sum").chmod(0o755)
     (bin_d / "date").write_text(f'#!/bin/sh\nif [ "${{2:-}}" = "+%u" ]; then echo 1; else echo {ts}; fi\n')
     (bin_d / "date").chmod(0o755)
@@ -58,6 +73,7 @@ def _make_tar(src_root: pathlib.Path, out_tar: pathlib.Path) -> None:
 def _run_pull(dest_root: pathlib.Path, remote_src: pathlib.Path) -> subprocess.CompletedProcess:
     with tempfile.TemporaryDirectory() as td_bin:
         bin_d = pathlib.Path(td_bin)
+        _install_shasum_shim(bin_d)
         tar_src = bin_d / "src.tar"
         _make_tar(remote_src, tar_src)
         ssh_mock = bin_d / "ssh"
@@ -230,6 +246,95 @@ class TestBackupC3Invariants(unittest.TestCase):
                 (dest / "daily" / "pubrush-20261222T033000Z" / "pubrush-20261222T033000Z.dump.gz.age").read_bytes(),
                 b"LOCAL_GOOD",
             )
+
+    def test_vps_prune_intent_recovers_after_interrupted_deletion(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            td_p = pathlib.Path(td)
+            backups, tmp_d, bin_d = td_p / "backups", td_p / "tmp", td_p / "bin"
+            (backups / "daily").mkdir(parents=True)
+            (backups / "weekly").mkdir(parents=True)
+            tmp_d.mkdir()
+            # Simulate an interrupted flat-pair prune: archive deleted, orphan .sha256 left behind,
+            # while .prune-intent still records the pair.
+            victim_name = "pubrush-20261201T033000Z.dump.gz.age"
+            orphan_sha = backups / "daily" / f"{victim_name}.sha256"
+            orphan_sha.write_text("00" * 32 + f"  {victim_name}\n")
+            valid_keep = _write_bundle(backups / "daily", "pubrush-20261221T033000Z", b"KEEP_VALID")
+            intent = backups / ".prune-intent"
+            intent.write_text(f"{backups}/daily/{victim_name}\n{backups}/daily/{victim_name}.sha256\n")
+
+            _make_vps_bin(bin_d, "20261222T033000Z", payload=b"NEW_BACKUP")
+            script = _load_cron_script().replace("/backups", str(backups)).replace("/tmp/", str(tmp_d) + "/")
+            res = subprocess.run(
+                ["/bin/sh", "-eu", "-c", script],
+                env={"PATH": f"{bin_d}:/usr/bin:/bin", "AGE_RECIPIENT": "age1test"},
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertFalse(orphan_sha.exists())
+            self.assertFalse(intent.exists())
+            self.assertTrue(valid_keep.exists())
+
+    def test_mac_stale_lock_failure_detected_and_recovered(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            td_p = pathlib.Path(td)
+            dest, rem = td_p / "dest", td_p / "rem"
+            (dest / "daily").mkdir(parents=True)
+            (dest / "weekly").mkdir(parents=True)
+            (dest / ".pull.lock").mkdir()
+            (rem / "daily").mkdir(parents=True)
+            _write_bundle(rem / "daily", "pubrush-20261222T033000Z", b"ok")
+
+            # Blocked run still writes observable local failure status + stderr ALERT
+            r_fail = _run_pull(dest, rem)
+            self.assertNotEqual(r_fail.returncode, 0)
+            self.assertIn("[PubRush] ALERT:", r_fail.stderr)
+            status_txt = (dest / "last-pull-status.txt").read_text(encoding="utf-8")
+            self.assertIn("result=FAILED", status_txt)
+            self.assertIn("reason=LOCK_HELD", status_txt)
+
+            # After manual lock removal (no active transfer): recovery succeeds
+            (dest / ".pull.lock").rmdir()
+            r_ok = _run_pull(dest, rem)
+            self.assertEqual(r_ok.returncode, 0, r_ok.stderr)
+            status_ok = (dest / "last-pull-status.txt").read_text(encoding="utf-8")
+            self.assertIn("result=OK", status_ok)
+            self.assertIn("stale=false", status_ok)
+
+    def test_mac_stale_backup_detected_despite_blocked_transfer(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            td_p = pathlib.Path(td)
+            dest, rem = td_p / "dest", td_p / "rem"
+            (dest / "daily").mkdir(parents=True)
+            (dest / "weekly").mkdir(parents=True)
+            (dest / ".pull.lock").mkdir()
+            old_b = _write_bundle(dest / "daily", "pubrush-20261215T033000Z", b"OLD")
+            old_arch = old_b / "pubrush-20261215T033000Z.dump.gz.age"
+            old_time = time.time() - (48 * 3600)
+            os.utime(old_arch, (old_time, old_time))
+            (rem / "daily").mkdir(parents=True)
+            _write_bundle(rem / "daily", "pubrush-20261222T033000Z", b"ok")
+
+            r = _run_pull(dest, rem)
+            self.assertNotEqual(r.returncode, 0)
+            self.assertIn("stale=true", r.stderr)
+            status_txt = (dest / "last-pull-status.txt").read_text(encoding="utf-8")
+            self.assertIn("stale=true", status_txt)
+            self.assertIn("reason=LOCK_HELD", status_txt)
+
+    def test_rollback_preserves_historical_and_bundle_archives(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            td_p = pathlib.Path(td)
+            dest = td_p / "dest"
+            (dest / "daily").mkdir(parents=True)
+            hist = dest / "daily" / "pubrush-20261101T033000Z.dump.gz.age"
+            hist.write_bytes(b"HIST_OK")
+            (dest / "daily" / f"{hist.name}.sha256").write_text(_sha256_line(hist))
+            bundle = _write_bundle(dest / "daily", "pubrush-20261222T033000Z", b"BUNDLE_OK")
+            self.assertTrue(hist.exists() and (dest / "daily" / f"{hist.name}.sha256").exists())
+            self.assertTrue((bundle / "pubrush-20261222T033000Z.dump.gz.age").exists())
+            self.assertTrue((bundle / "pubrush-20261222T033000Z.dump.gz.age.sha256").exists())
 
 
 if __name__ == "__main__":

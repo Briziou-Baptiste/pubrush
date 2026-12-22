@@ -107,8 +107,19 @@ spec:
                   fi
                   LOCK_HELD=1
 
-                  # 2. Nettoyage des résidus .stage-* uniquement sous verrou actif.
+                  # 2. Nettoyage des résidus .stage-* et reprise de purge interrompue (sous verrou actif).
                   find /backups/daily /backups/weekly -maxdepth 1 -type d -name '.stage-*' -exec rm -rf {} + 2>/dev/null || true
+                  PRUNE_INTENT="/backups/.prune-intent"
+                  if [ -f "$PRUNE_INTENT" ]; then
+                    while IFS= read -r victim; do
+                      case "$victim" in
+                        /backups/daily/pubrush-*|/backups/weekly/pubrush-weekly-*)
+                          rm -rf "$victim"
+                          ;;
+                      esac
+                    done < "$PRUNE_INTENT"
+                    rm -f "$PRUNE_INTENT"
+                  fi
 
                   publish_bundle() {
                     src="$1"
@@ -152,7 +163,10 @@ spec:
                         if [ -d "$p" ]; then
                           rm -rf "$p"
                         else
+                          # Journal persistant avant suppression d'une paire plate (récupérable après interruption).
+                          printf '%s\n%s\n' "$p" "${p}.sha256" > "$PRUNE_INTENT"
                           rm -f "$p" "${p}.sha256"
+                          rm -f "$PRUNE_INTENT"
                         fi
                       fi
                     done

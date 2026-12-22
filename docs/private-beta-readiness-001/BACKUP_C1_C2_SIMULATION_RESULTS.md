@@ -79,17 +79,23 @@
    ```
 
 ### Repli (rollback sans perte d’archives)
-1. Restaurer le `CronJob` précédent (les lots déjà écrits restent intacts et lisibles) :
-   ```bash
-   kubectl apply -f ~/pubrush-cronjob-pre-c2.yaml
-   ```
-2. Restaurer le `launchd` précédent :
-   ```bash
-   cp ~/pubrush-launchd-pre-c2.plist ~/Library/LaunchAgents/com.pubrush.backup-pull.plist
-   launchctl bootout gui/$(id -u)/com.pubrush.backup-pull 2>/dev/null || true
-   launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.pubrush.backup-pull.plist
-   ```
-3. Les archives historiques plates (`*.dump.gz.age`) et les lots atomiques (`pubrush-<TS>/*.dump.gz.age`) coexistent sans migration ni suppression.
+1. **Suspendre/arrêter les exécutions actives** :
+   - VPS : `kubectl patch cronjob pubrush-db-backup -n default -p '{"spec":{"suspend":true}}'` et attendre la fin (ou vérifier l’absence) de tout pod `pubrush-db-backup-*` (`kubectl get pods -n default -l job-name`).
+   - Mac : `launchctl bootout gui/$(id -u)/com.pubrush.backup-pull 2>/dev/null || true`.
+2. **Protéger et restaurer les configurations** :
+   - VPS : `kubectl apply -f ~/pubrush-cronjob-pre-c2.yaml` (laisser `suspend: true` jusqu’à vérification des droits `0700` et de l’absence de `.backup.lock`).
+   - Mac : restaurer `~/pubrush-launchd-pre-c2.plist` puis recharger via `launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.pubrush.backup-pull.plist`.
+3. **Compatibilité des formats** : les archives historiques plates (`*.dump.gz.age`) et les lots atomiques (`pubrush-<TS>/*.dump.gz.age`) coexistent sans migration ni suppression.
+
+### Récupération sécurisée des verrous résiduels (fail-closed)
+- **VPS (`/var/lib/pubrush-backups/automated/.backup.lock`)** :
+  1. Vérifier qu’**aucun** pod `pubrush-db-backup` ne tourne (`kubectl get pods -n default -o name | grep pubrush-db-backup`).
+  2. Vérifier la date du verrou (`ls -ld /var/lib/pubrush-backups/automated/.backup.lock`).
+  3. Supprimer uniquement le verrou vide : `sudo rmdir /var/lib/pubrush-backups/automated/.backup.lock`.
+- **Mac (`~/pubrush-backups/automated/.pull.lock`)** :
+  1. Vérifier qu’**aucun** processus `backup-pull` / `tar` / `ssh` vers le VPS ne tourne (`ps aux | grep pubrush-backups`).
+  2. Vérifier `~/pubrush-backups/automated/last-pull-status.txt` et `pull.err.log`.
+  3. Supprimer uniquement le verrou vide : `rmdir ~/pubrush-backups/automated/.pull.lock`.
 
 ---
 
@@ -115,4 +121,17 @@ Suite reproductible versionnée : [`tests/test_backup_invariants.py`](./tests/te
 ### Limites configurées vs comportements réellement démontrés
 - **Limites configurées (K8s)** : `emptyDir` mémoire `sizeLimit: 64Mi`, `resources.limits.memory: 192Mi`, `activeDeadlineSeconds: 300`, `concurrencyPolicy: Forbid`.
 - **Comportements démontrés localement** : suppression immédiate de `RAW_DUMP` / `GZ_DUMP`, échec propre sur `ENOSPC` simulé, verrouillage fail-closed sur exécution concurrente et `SIGKILL`, publication atomique sans imbrication ni écrasement, rétention par horodatage réel. Le déclenchement réel d’un OOMKill cgroup K3s reste un comportement plateforme non provoqué en production.
+
+---
+
+## 6. Résultats C4 finalization (2 P1 résolus & intégration CI)
+
+- **Suite CI intégrée** : `.github/workflows/deploy.yml` exécute `python3 -m unittest discover -s docs/private-beta-readiness-001/tests -v` dans `Backend Tests & Deployment Invariants`.
+- **P1 #1 — Purge VPS récupérable** : journal persistant `/backups/.prune-intent` écrit avant la suppression des anciennes paires plates et complété automatiquement au démarrage suivant sous `.backup.lock` (sans supprimer d'archive valide).
+- **P1 #2 — Signal d'échec & fraîcheur indépendants** : contrôle de fraîcheur (`> 36 h`), écriture atomique de `~/pubrush-backups/automated/last-pull-status.txt` (`0600`) et ligne `[PubRush] ALERT:` sur stderr exécutés dans `trap cleanup EXIT`, même si `.pull.lock` est présent ou le transfert échoue (sans dépendance Telegram).
+- **Tests C4 ajoutés** :
+  - `test_vps_prune_intent_recovers_after_interrupted_deletion`
+  - `test_mac_stale_lock_failure_detected_and_recovered`
+  - `test_mac_stale_backup_detected_despite_blocked_transfer`
+  - `test_rollback_preserves_historical_and_bundle_archives`
 

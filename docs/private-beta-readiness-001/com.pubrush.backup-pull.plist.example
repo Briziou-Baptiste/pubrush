@@ -16,14 +16,50 @@
       LOCK_DIR="$DEST/.pull.lock"
       LOCK_HELD=0
       PULL_TMP=""
+      PULL_REASON="TRANSFER_OR_VERIFY_FAILED"
+      STATUS_FILE="$DEST/last-pull-status.txt"
       cleanup() {
+        rc=$?
         [ -n "$PULL_TMP" ] &amp;&amp; rm -rf "$PULL_TMP"
         [ "$LOCK_HELD" -eq 1 ] &amp;&amp; rmdir "$LOCK_DIR" 2&gt;/dev/null || true
+        # Contrôle de fraîcheur et signal d'échec local indépendants du verrou et du transfert.
+        now_ts="$(date +%s)"
+        latest_file="$(find "$DEST/daily" -maxdepth 2 -type f -name '*.dump.gz.age' -print 2&gt;/dev/null | xargs ls -1t 2&gt;/dev/null | head -n 1 || true)"
+        if [ -n "$latest_file" ] &amp;&amp; [ -f "$latest_file" ]; then
+          latest_mtime="$(stat -f%m "$latest_file" 2&gt;/dev/null || stat -c%Y "$latest_file" 2&gt;/dev/null || echo 0)"
+          age_hours="$(( (now_ts - latest_mtime) / 3600 ))"
+        else
+          age_hours="UNKNOWN"
+        fi
+        stale="false"
+        if [ "$age_hours" = "UNKNOWN" ] || [ "$age_hours" -gt 36 ]; then
+          stale="true"
+        fi
+        result="OK"
+        reason="OK"
+        if [ "$rc" -ne 0 ]; then
+          result="FAILED"
+          reason="$PULL_REASON"
+        fi
+        tmp_status="${STATUS_FILE}.tmp.$$"
+        printf 'timestamp=%s\nresult=%s\nreason=%s\nlatest_backup_age_hours=%s\nstale=%s\n' \
+          "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$result" "$reason" "$age_hours" "$stale" &gt; "$tmp_status"
+        chmod 600 "$tmp_status"
+        mv -f "$tmp_status" "$STATUS_FILE"
+        if [ "$result" = "FAILED" ] || [ "$stale" = "true" ]; then
+          echo "[PubRush] ALERT: backup-pull result=${result} reason=${reason} age_hours=${age_hours} stale=${stale}" &gt;&amp;2
+          if [ -n "${ALERT_WEBHOOK_URL:-}" ]; then
+            curl -fsS -m 5 -X POST -H 'Content-Type: application/json' \
+              -d "{\"content\":\"[PubRush] Alerte sauvegarde hors VPS (${result}/${reason}, age=${age_hours}h)\"}" \
+              "$ALERT_WEBHOOK_URL" || true
+          fi
+        fi
       }
       trap cleanup EXIT
 
       # 1. Exclusion mutuelle des transferts Mac (fail-closed).
       if ! mkdir "$LOCK_DIR" 2&gt;/dev/null; then
+        PULL_REASON="LOCK_HELD"
         echo "PULL_LOCK_HELD: $LOCK_DIR" &gt;&amp;2
         exit 1
       fi
@@ -163,15 +199,7 @@
       }
       prune_bundles_by_ts "$DEST/daily" 7
       prune_bundles_by_ts "$DEST/weekly" 4
-
-      # 6. Alerte de fraîcheur (&gt; 36 h) selon l'archive valide la plus récente.
-      LATEST="$(find "$DEST/daily" -maxdepth 2 -type f -name '*.dump.gz.age' -print | xargs ls -1t | head -n 1)"
-      AGE_HOURS="$(( ($(date +%s) - $(stat -f%m "$LATEST")) / 3600 ))"
-      if [ "$AGE_HOURS" -gt 36 ] &amp;&amp; [ -n "${ALERT_WEBHOOK_URL:-}" ]; then
-        curl -fsS -m 5 -X POST -H 'Content-Type: application/json' \
-          -d "{\"content\":\"[PubRush] Sauvegarde hors VPS stale (${AGE_HOURS}h)\"}" \
-          "$ALERT_WEBHOOK_URL" || true
-      fi
+      PULL_REASON="OK"
     </string>
   </array>
   <key>StartCalendarInterval</key>
