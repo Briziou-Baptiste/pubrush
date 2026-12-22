@@ -217,7 +217,7 @@ def approved_guest(db: Session, request_id: str, key: Optional[str]) -> tuple[Us
     if member is None or member.barathon_id != join_request.barathon_id or member.user_id != join_request.requester_id:
         raise admissions.error(409, "L’accès a été révoqué.", "ADMISSION_NOT_APPROVED")
     guest = db.get(User, member.user_id)
-    if guest is None or not guest.is_guest:
+    if guest is None or not guest.is_guest or not guest.is_active:
         raise admissions.error(409, "L’accès a été révoqué.", "ADMISSION_NOT_APPROVED")
     return guest, member
 

@@ -6,7 +6,8 @@ import Link from "next/link";
 import Image from "next/image";
 import { 
   LayoutDashboard, 
-  Users, 
+  Users,
+  Ticket,
   Calendar, 
   LogOut, 
   ArrowLeft,
@@ -104,6 +105,12 @@ export default function AdminLayout({
       icon: Users,
       href: "/admin/users",
       active: pathname === "/admin/users"
+    },
+    {
+      label: "Invitations bêta",
+      icon: Ticket,
+      href: "/admin/beta-invitations",
+      active: pathname === "/admin/beta-invitations"
     },
     {
       label: "Événements & Filtres",

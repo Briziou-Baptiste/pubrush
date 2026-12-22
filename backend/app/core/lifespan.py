@@ -9,7 +9,7 @@ from starlette.concurrency import run_in_threadpool
 logger = logging.getLogger(__name__)
 
 from app import db as database
-from app.models import WebSession, utc_now
+from app.models import User, WebSession, utc_now
 from app.services.barathon_service import barathon_status_watcher
 from app.services.photo_purge import photo_purge_watcher, reconcile_photo_storage
 from app.websocket.registry import ws_manager
@@ -48,8 +48,8 @@ async def location_expiry_watcher(interval_seconds: int = 15, max_age_seconds: f
 
 def live_web_sessions(digests: set[str]) -> set[str]:
     with database.SessionLocal() as db:
-        return set(db.scalars(select(WebSession.digest).where(
-            WebSession.digest.in_(digests), WebSession.expires_at > utc_now(),
+        return set(db.scalars(select(WebSession.digest).join(User, User.id == WebSession.user_id).where(
+            User.is_active.is_(True), WebSession.digest.in_(digests), WebSession.expires_at > utc_now(),
         )))
 
 

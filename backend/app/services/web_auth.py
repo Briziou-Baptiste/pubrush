@@ -23,9 +23,9 @@ SAFE_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
 
 
 def verify_login(db: Session, email: str, password: str, *, lock: bool = False) -> User:
-    query = select(User).where(func.lower(User.email) == func.lower(email))
+    query = select(User).where(func.lower(User.email) == func.lower(email)).execution_options(populate_existing=True)
     user = db.scalar(query.with_for_update() if lock else query)
-    if user is None or not verify_password(password, user.password_hash):
+    if user is None or not verify_password(password, user.password_hash) or not user.is_active:
         raise HTTPException(401, "Email ou mot de passe incorrect")
     return user
 
@@ -52,8 +52,8 @@ def require_origin(request: Request, *, allow_missing: bool = False) -> None:
 def find_session(db: Session, secret: Optional[str]) -> Optional[WebSession]:
     if not valid_secret(secret):
         return None
-    return db.scalar(select(WebSession).where(
-        WebSession.digest == digest(secret), WebSession.expires_at > utc_now(),
+    return db.scalar(select(WebSession).join(User, User.id == WebSession.user_id).where(
+        User.is_active.is_(True), WebSession.digest == digest(secret), WebSession.expires_at > utc_now(),
     ).execution_options(populate_existing=True))
 
 

@@ -17,6 +17,9 @@ const WEB = 'https://localhost:18673';
 const workspace = mkdtempSync(join(tmpdir(), 'pubrush-admissions-'));
 const children = [];
 let edge;
+let betaAdminToken;
+const betaAdminEmail = "beta-admin-fixture@example.com";
+const betaAdminPassword = randomBytes(24).toString("hex");
 let phase = "démarrage isolé";
 const log = openSync(join(workspace, 'services.log'), 'a');
 
@@ -53,7 +56,9 @@ async function request(path, { token, data, method = data ? 'POST' : 'GET' } = {
 
 async function account(username) {
   const data = { email: `${username}@example.com`, username, password: randomBytes(20).toString('hex') };
-  const registration = await request('/register', { data });
+  const invitation = await request('/admin/beta-invitations', { token: betaAdminToken, data: {} });
+  assert.equal(invitation.status, 201);
+  const registration = await request('/register', { data: { ...data, beta_invite_code: (await invitation.json()).code } });
   assert.equal(registration.status, 201);
   const identity = await registration.json();
   const response = await request('/login', { data: { email: data.email, password: data.password } });
@@ -157,6 +162,12 @@ async function main() {
     'import uvicorn',
     'event.listen(engine, "connect", lambda connection, _: connection.execute("PRAGMA foreign_keys=ON"))',
     'Base.metadata.create_all(bind=engine)',
+    'from app.models import User',
+    'from app.security import hash_password',
+    'from app.db import SessionLocal',
+    'with SessionLocal() as db:',
+    '    db.add(User(email=os.environ["PUBRUSH_BETA_ADMIN_EMAIL"], username="BetaAdminFixture", password_hash=hash_password(os.environ["PUBRUSH_BETA_ADMIN_PASSWORD"]), is_admin=True))',
+    '    db.commit()',
     'from app.api.routes import bars',
     'from app.schemas import BarSearchResult',
     'import json',
@@ -179,9 +190,17 @@ async function main() {
     'def identify():',
     '    with engine.connect() as conn:',
     '        return conn.execute(text("SELECT nonce FROM admission_test_identity")).scalar_one()',
+    'from fastapi import HTTPException',
+    '@app.post("/__admission_test_beta_policy")',
+    'def change_test_beta_policy(body: dict):',
+    '    if body.get("nonce") != nonce or body.get("value") not in ("true", "false"):',
+    '        raise HTTPException(403)',
+    '    os.environ["BETA_INVITE_ONLY"] = body["value"]',
+    '    return {"beta_invite_only": body["value"] == "true"}',
     'uvicorn.run(app, host="127.0.0.1", port=18671, access_log=False, log_level="warning")',
   ].join('\n')], 'backend', {
     DATABASE_URL: `sqlite:///${join(workspace, 'admissions.sqlite')}`, PYTHON_DOTENV_DISABLED: '1',
+    BETA_INVITE_ONLY: 'true', PUBRUSH_BETA_ADMIN_EMAIL: betaAdminEmail, PUBRUSH_BETA_ADMIN_PASSWORD: betaAdminPassword,
     PUBRUSH_ADMISSION_TEST_DB: join(workspace, 'admissions.sqlite'), PUBRUSH_ADMISSION_TEST_NONCE: nonce,
     OPENROUTESERVICE_ENABLED: 'true', OPENROUTESERVICE_API_KEY: 'synthetic-test-key', OPENROUTESERVICE_DIRECTIONS_URL: 'https://api.heigit.org/openrouteservice/v2/directions/foot-walking/geojson',
     ALLOWED_ORIGINS: WEB, WEB_AUTH_ORIGIN: WEB, PHOTO_MYSTERY_ENABLED: 'false', TESTING: 'true', JWT_SECRET_KEY: randomBytes(48).toString('hex'),
@@ -194,6 +213,9 @@ async function main() {
   assert.equal(await proofResponse.json(), nonce);
   assert.equal(api.exitCode, null);
   assert.equal(web.exitCode, null);
+  const adminLogin = await request('/login', { data: { email: betaAdminEmail, password: betaAdminPassword } });
+  assert.equal(adminLogin.status, 200);
+  betaAdminToken = (await adminLogin.json()).access_token;
   await loopbackEdge();
   const browser = await chromium.launch({
     executablePath: process.env.PUBRUSH_CHROMIUM || undefined, headless: true,
@@ -215,6 +237,116 @@ async function main() {
     const cookie = (await browserContext.cookies()).find(value => value.name === '__Host-pubrush_session');
     assert(cookie?.httpOnly && cookie.secure && cookie.sameSite === 'Strict');
     return payload;
+  }
+
+  async function qualifyPrivateBeta() {
+    phase = 'inscription bêta web et administration';
+    const staff = await context();
+    const member = await context();
+    try {
+      const signedIn = await staff.request.post(WEB + '/api/auth/login', {
+        headers: { Origin: WEB }, data: { email: betaAdminEmail, password: betaAdminPassword },
+      });
+      assert.equal(signedIn.status(), 200);
+      const staffPage = await staff.newPage();
+      await staffPage.goto(WEB + '/admin/beta-invitations');
+      await staffPage.getByRole('button', { name: 'Créer une invitation' }).click();
+      const issued = staffPage.getByLabel('Nouveau code bêta');
+      await issued.waitFor();
+      const code = await issued.inputValue();
+      await staffPage.getByRole('button', { name: 'Fermer' }).click();
+      const identity = { username: 'BetaChromium', email: 'beta-chromium@example.com', password: randomBytes(20).toString('hex') };
+      assert.equal((await request('/register', { data: identity })).status, 403);
+      const page = await member.newPage();
+      await page.goto(WEB + '/login');
+      await page.getByRole('button', { name: 'Créer un compte' }).click();
+      await page.getByLabel('Code d’invitation bêta').waitFor();
+      await page.getByLabel('Nom d’utilisateur').fill(identity.username);
+      await page.getByLabel('Adresse email').fill(identity.email);
+      await page.getByLabel('Mot de passe', { exact: true }).fill(identity.password);
+      await page.getByLabel('Code d’invitation bêta').fill(code);
+      await page.getByRole('button', { name: 'Créer mon compte' }).click();
+      await page.waitForURL(WEB + '/app');
+      const session = await member.request.get(WEB + '/api/auth/session');
+      assert.equal(session.status(), 200);
+      const memberSession = await session.json();
+      const identityId = memberSession.user.id;
+      assert.equal((await request('/register', { data: { ...identity, username: 'BetaReplay', email: 'replay@example.com', beta_invite_code: code } })).status, 403);
+      assert.equal((await member.request.get(WEB + '/api/admin/beta-invitations')).status(), 403);
+      assert.equal((await member.request.get(WEB + '/admin/beta-invitations', { maxRedirects: 0 })).status(), 307);
+      const native = await request('/login', { data: { email: identity.email, password: identity.password } });
+      assert.equal(native.status, 200);
+      const token = (await native.json()).access_token;
+      const room = await barathon(token, 'open_code', 'Tournée bêta Chromium');
+      // Keep a dedicated real browser WebSocket alive on a public page, so an
+      // application redirect cannot turn revocation into a client-side close.
+      const socketPage = await member.newPage();
+      await socketPage.goto(WEB + '/legal');
+      await socketPage.evaluate(async ({ csrf, roomId }) => {
+        const ticketResponse = await fetch('/api/auth/ws-ticket', {
+          method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': csrf },
+          body: JSON.stringify({ scope: 'barathon', barathon_id: roomId }),
+        });
+        if (!ticketResponse.ok) throw new Error('Unable to issue beta WebSocket ticket');
+        const { ticket } = await ticketResponse.json();
+        const socket = new WebSocket(`wss://${location.host}/api/ws/barathons/${roomId}`, ['pubrush.v1', `ticket.${ticket}`]);
+        globalThis.betaSocketClose = new Promise(resolve => socket.addEventListener('close', event => resolve(event.code), { once: true }));
+        await new Promise((resolve, reject) => {
+          const timer = setTimeout(() => reject(new Error('Missing beta WebSocket PONG')), 8000);
+          socket.addEventListener('open', () => socket.send(JSON.stringify({ type: 'PING', ping_id: 'beta-c1' })));
+          socket.addEventListener('message', event => {
+            const message = JSON.parse(event.data);
+            if (message.type === 'PONG' && message.ping_id === 'beta-c1') { clearTimeout(timer); resolve(); }
+          });
+          socket.addEventListener('error', () => { clearTimeout(timer); reject(new Error('Beta WebSocket failed')); }, { once: true });
+        });
+      }, { csrf: memberSession.csrf_token, roomId: room.id });
+      await staffPage.goto(WEB + '/admin/users');
+      const row = staffPage.getByRole('row').filter({ hasText: identity.username });
+      staffPage.once('dialog', dialog => dialog.accept());
+      await row.getByRole('button', { name: 'Révoquer l’accès' }).click();
+      await row.getByText('accès révoqué', { exact: false }).waitFor();
+      assert.equal((await request('/me', { token })).status, 401);
+      assert.equal((await member.request.get(WEB + '/api/auth/session')).status(), 401);
+      assert.equal(await socketPage.evaluate(() => Promise.race([
+        globalThis.betaSocketClose,
+        new Promise((_, reject) => setTimeout(() => reject(new Error('Revoked WebSocket remained open')), 8000)),
+      ])), 1008);
+      assert(identityId > 0);
+      console.log('PASS private beta registration via Chromium, admin issuance, web/native access and active WebSocket 1008 revocation');
+
+      phase = 'transition des inscriptions publiques';
+      const changed = await request('/__admission_test_beta_policy', { data: { nonce, value: 'false' } });
+      assert.equal(changed.status, 200);
+      try {
+        const publicContext = await context();
+        try {
+          const publicPage = await publicContext.newPage();
+          await publicPage.goto(WEB + '/login');
+          const [policy] = await Promise.all([
+            publicPage.waitForResponse(response => response.url() === WEB + '/api/register' && response.request().method() === 'GET'),
+            publicPage.getByRole('button', { name: 'Créer un compte' }).click(),
+          ]);
+          assert.deepEqual(await policy.json(), { beta_invite_only: false });
+          assert.equal(await publicPage.getByLabel('Code d’invitation bêta').count(), 0);
+          await publicPage.getByLabel('Nom d’utilisateur').fill('PublicChromium');
+          await publicPage.getByLabel('Adresse email').fill('public-chromium@example.com');
+          await publicPage.getByLabel('Mot de passe', { exact: true }).fill(randomBytes(20).toString('hex'));
+          await publicPage.getByRole('button', { name: 'Créer mon compte' }).click();
+          await publicPage.waitForURL(WEB + '/app');
+          assert.equal((await publicContext.request.get(WEB + '/api/auth/session')).status(), 200);
+          assert.equal((await request('/me', { token })).status, 401);
+          assert.equal((await request('/login', { data: { email: identity.email, password: identity.password } })).status, 401);
+          const history = await staff.request.get(WEB + '/api/admin/beta-invitations');
+          assert.equal(history.status(), 200);
+          assert((await history.json()).some(invitation => invitation.user_id === identityId && invitation.used_at));
+        } finally { await publicContext.close(); }
+      } finally {
+        const restored = await request('/__admission_test_beta_policy', { data: { nonce, value: 'true' } });
+        assert.equal(restored.status, 200);
+      }
+      console.log('PASS public registration switch without invitation; expired access stays revoked and beta history is retained');
+    } finally { await staff.close(); await member.close(); }
   }
 
   async function qualifyRouting() {
@@ -286,6 +418,7 @@ async function main() {
     finally { await browser.close(); }
     return;
   }
+  await qualifyPrivateBeta();
   phase = 'installation PWA et perte de connexion';
   await require('./pwa-browser.cjs').qualifyPwa({ WEB, browser, account, webLogin });
   await qualifyRouting();

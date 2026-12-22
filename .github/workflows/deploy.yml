@@ -108,6 +108,11 @@ jobs:
       - uses: actions/checkout@v4
       - run: python -m pip install -r requirements.txt
       - run: python -m pytest -q -ra tests/test_invite_control_postgres.py tests/test_invite_control.py
+      - name: Qualifier les sessions et révocations bêta sur PostgreSQL 15
+        env:
+          WEB_AUTH_PG_TEST_URL: postgresql+psycopg://invite_control_ci@postgres:5432/pubrush_invite_control_ci
+          WEB_AUTH_REQUIRE_PG15: '1'
+        run: python -m pytest -v -s -ra tests/test_beta_access.py tests/test_web_auth.py::test_postgres_engine_revision_and_fk_cascades
 
   # --- PHASE 2 : VALIDATION TYPESCRIPT MOBILE ---
   run-mobile-typecheck:

@@ -14,3 +14,4 @@ data:
   # Production uniquement (le défaut dans ../pubrush-config.yaml reste "false").
   # La clé OPENROUTESERVICE_API_KEY reste gérée exclusivement dans le Secret k8s pubrush-secrets.
   OPENROUTESERVICE_ENABLED: "true"
+  BETA_INVITE_ONLY: "true"

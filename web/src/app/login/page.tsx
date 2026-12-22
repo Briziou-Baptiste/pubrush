@@ -6,6 +6,7 @@ import Footer from "@/components/Footer";
 import { PublicForm } from "@/components/Brand";
 import { Mail, Lock, ShieldAlert, User, Sparkles, Eye, EyeOff } from "lucide-react";
 import { api } from "../admin/api";
+import { WebApiError } from "@/lib/webSession";
 import styles from "./login.module.css";
 
 export default function LoginRegister() {
@@ -21,6 +22,8 @@ export default function LoginRegister() {
   const [regUsername, setRegUsername] = useState("");
   const [regEmail, setRegEmail] = useState("");
   const [regPassword, setRegPassword] = useState("");
+  const [betaRequired, setBetaRequired] = useState(false);
+  const [betaCode, setBetaCode] = useState("");
   const [showRegPassword, setShowRegPassword] = useState(false);
   
   const [loading, setLoading] = useState(false);
@@ -34,6 +37,15 @@ export default function LoginRegister() {
     }).catch(() => { /* Guests and signed-out users can use the form. */ });
     return () => { active = false; };
   }, [router]);
+
+  useEffect(() => {
+    if (activeTab !== "register") return;
+    let active = true;
+    api.registrationPolicy().then(policy => {
+      if (active) setBetaRequired(policy.beta_invite_only);
+    }).catch(() => { /* Registration will report when an invitation is required. */ });
+    return () => { active = false; };
+  }, [activeTab]);
 
   const handleLogin = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -56,7 +68,8 @@ export default function LoginRegister() {
 
     try {
       // 1. Register account
-      await api.register(regUsername, regEmail, regPassword);
+      await api.register(regUsername, regEmail, regPassword, betaCode.trim() || undefined);
+      setBetaCode("");
       
       // 2. Auto-login after registration
       await api.login(regEmail, regPassword);
@@ -64,7 +77,12 @@ export default function LoginRegister() {
       router.replace("/app");
     } catch (err) {
       setLoading(false);
-      setError(err instanceof Error ? err.message : "Erreur lors de l'inscription. L'email ou le nom d'utilisateur est peut-être déjà pris.");
+      if (err instanceof WebApiError && err.status === 403) {
+        setBetaRequired(true);
+        setError("Un code d’invitation bêta valide est nécessaire.");
+      } else {
+        setError(err instanceof Error ? err.message : "Erreur lors de l'inscription.");
+      }
     }
   };
 
@@ -234,6 +252,14 @@ export default function LoginRegister() {
                   </button>
                 </div>
               </div>
+
+              {betaRequired && (
+                <div>
+                  <label htmlFor="betaInviteCode" className={styles.label}>Code d’invitation bêta</label>
+                  <input id="betaInviteCode" type="text" required autoComplete="off" spellCheck={false}
+                    value={betaCode} onChange={(e) => setBetaCode(e.target.value)} className="pr-field" />
+                </div>
+              )}
 
               <button
                 type="submit"

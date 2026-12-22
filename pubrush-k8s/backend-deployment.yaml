@@ -113,6 +113,12 @@ spec:
               key: PHOTO_MYSTERY_ALLOWLIST
               optional: true
         # 6. Routage piéton mutualisé (openrouteservice désactivé par défaut tant que non validé)
+        - name: BETA_INVITE_ONLY
+          valueFrom:
+            configMapKeyRef:
+              name: pubrush-config
+              key: BETA_INVITE_ONLY
+              optional: true
         - name: OPENROUTESERVICE_ENABLED
           valueFrom:
             configMapKeyRef:

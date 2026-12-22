@@ -14,10 +14,19 @@ export async function request(
   }
   const result = await fetchJsonWithTimeout<any>(WEB_API + path, {
     ...options, headers, credentials: "same-origin", cache: "no-store",
-  }, controller, undefined, { parseSuccessBody: path !== "/auth/logout" });
+  }, controller, undefined, { parseSuccessBody: path !== "/auth/logout" && !path.endsWith("/revoke-access") });
   if (!result.ok) throw new WebApiError(result.status);
   return result.data;
 }
+
+export type BetaInvitation = {
+  id: number;
+  created_at: string;
+  expires_at: string;
+  used_at: string | null;
+  revoked_at: string | null;
+  user_id: number | null;
+};
 
 export const api = {
   async login(email: string, password: string): Promise<WebSession> {
@@ -27,10 +36,14 @@ export const api = {
     });
   },
 
-  async register(username: string, email: string, password: string) {
+  async registrationPolicy(): Promise<{ beta_invite_only: boolean }> {
+    return request("/register");
+  },
+
+  async register(username: string, email: string, password: string, betaInviteCode?: string) {
     return request("/register", {
       method: "POST",
-      body: JSON.stringify({ username, email, password }),
+      body: JSON.stringify({ username, email, password, beta_invite_code: betaInviteCode }),
     });
   },
 
@@ -64,6 +77,24 @@ export const api = {
   // Users
   async getUsers() {
     return request('/admin/users');
+  },
+
+  async getBetaInvitations(): Promise<BetaInvitation[]> {
+    return request('/admin/beta-invitations');
+  },
+
+  async createBetaInvitation(expiresInHours: number): Promise<BetaInvitation & { code: string }> {
+    return request('/admin/beta-invitations', {
+      method: 'POST', body: JSON.stringify({ expires_in_hours: expiresInHours }),
+    });
+  },
+
+  async revokeBetaInvitation(id: number): Promise<BetaInvitation> {
+    return request(`/admin/beta-invitations/${id}/revoke`, { method: 'POST' });
+  },
+
+  async revokeAccess(userId: number) {
+    return request(`/admin/users/${userId}/revoke-access`, { method: 'POST' });
   },
 
   async toggleAdmin(userId: number) {

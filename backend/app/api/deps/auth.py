@@ -28,7 +28,7 @@ def get_optional_user(
             raise HTTPException(401, "Les modes d’authentification doivent être utilisés séparément.")
         session = web_auth.require_session(request, db)
         user = db.get(User, session.user_id, populate_existing=True)
-        if user is None:
+        if user is None or not user.is_active:
             raise HTTPException(401, "Session web invalide ou expirée.")
         setattr(request.state, AUTH_MECHANISM_ATTR, AUTH_WEB_SESSION)
         return user
@@ -72,8 +72,8 @@ def resolve_authenticated_user(db: Session, token: str) -> User:
     except (TypeError, ValueError):
         raise HTTPException(status_code=401, detail="Invalid token payload") from None
 
-    user = db.get(User, user_id)
-    if not user:
-        raise HTTPException(status_code=401, detail="User not found")
+    user = db.get(User, user_id, populate_existing=True)
+    if not user or not user.is_active:
+        raise HTTPException(status_code=401, detail="User not found or inactive")
 
     return user

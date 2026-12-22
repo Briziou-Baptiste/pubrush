@@ -27,7 +27,7 @@ async def authenticate_websocket(websocket: WebSocket, target: str) -> tuple[Opt
                 return None, None
             user = db.get(User, session.user_id)
             ticket = protocols[1][len(web_auth.WS_TICKET_PREFIX):]
-            if user is None:
+            if user is None or not user.is_active:
                 return None, None
             db.expunge(session)
             db.expunge(user)

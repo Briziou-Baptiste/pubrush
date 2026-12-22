@@ -302,7 +302,7 @@ test('successful login and registration clear the auth stack instead of returnin
       '@react-navigation/native': {}, '@react-navigation/elements': { useHeaderHeight: () => 96 },
       'expo-router': { Link: 'Link', useNavigation: () => nav, router: nav.router }, 'expo-web-browser': {}, 'expo-secure-store': {},
       '../../../hooks/useUnsavedNavigation': { useUnsavedNavigation: (...args) => unsavedCalls.push(args) },
-      '../../../lib/api': { loginUser: async () => ({ access_token: 'fake-session' }), registerUser: async () => {}, checkUsernameAvailability: async () => true },
+      '../../../lib/api': { loginUser: async () => ({ access_token: 'fake-session' }), registerUser: async () => {}, fetchRegistrationPolicy: async () => ({ beta_invite_only: false }), checkUsernameAvailability: async () => true },
       '../../../lib/authStorage': { saveSession: async () => { stored = true; } },
     }).default;
     const tree = h.render(Screen);
@@ -321,6 +321,70 @@ test('successful login and registration clear the auth stack instead of returnin
     assert.deepEqual(nav.getState().routes.map(r => r.name), ['home']);
     assert.equal(nav.canGoBack(), false);
     assert.equal(nav.actions.some(a => a.type === 'RESET'), false);
+  }
+});
+
+test('private beta mobile registration validates its invitation, sends the code and handles 403', async () => {
+  for (const requiredByPolicy of [true, false]) {
+    const h = harness('ios', { 0: 'BetaMobile@example.test', 1: 'BetaMobile', 2: 'password123' });
+    const nav = stack([{ name: 'login' }, { name: 'register' }], true);
+    const attempts = [];
+    let loginCount = 0;
+    let savedToken;
+    const validCode = `beta_${'A'.repeat(43)}`;
+    const Screen = load('features/auth/screens/RegisterScreen.tsx', {
+      react: h.hooks, 'react-native': { ...h.RN, Image: 'Image' },
+      'react-native-safe-area-context': { SafeAreaView: 'SafeAreaView' },
+      '@expo/vector-icons': { Ionicons: 'Icon' },
+      '@react-navigation/elements': { useHeaderHeight: () => 96 },
+      'expo-router': { Link: 'Link', router: nav.router }, 'expo-web-browser': {},
+      '../../../hooks/useUnsavedNavigation': { useUnsavedNavigation: () => {} },
+      '../../../lib/api': {
+        fetchRegistrationPolicy: async () => ({ beta_invite_only: requiredByPolicy }),
+        checkUsernameAvailability: async () => true,
+        registerUser: async payload => {
+          attempts.push(payload);
+          if (payload.beta_invite_code !== validCode) {
+            throw Object.assign(new Error('Un code d’invitation bêta valide est nécessaire.'), { status: 403 });
+          }
+        },
+        loginUser: async () => { loginCount++; return { access_token: 'qualified-session' }; },
+      },
+      '../../../lib/authStorage': { saveSession: async token => { savedToken = token; } },
+    }).default;
+    let tree = h.render(Screen);
+    const cleanup = h.effects[2]();
+    await Promise.resolve();
+    tree = h.render(Screen);
+    const betaInput = () => find(tree, node => node.type === 'TextInput' && node.props.accessibilityLabel === 'Code d’invitation bêta');
+    const submit = () => find(tree, node => node.type === 'TouchableOpacity' && find(node, child => child.type === 'Text' && child.props.children === 'Créer mon compte')).props.onPress();
+    assert.equal(Boolean(betaInput()), requiredByPolicy);
+    if (requiredByPolicy) {
+      betaInput().props.onChangeText('   ');
+      tree = h.render(Screen);
+      await submit();
+      assert.equal(attempts.length, 0, 'empty invitation must be rejected before the request');
+      assert.equal(h.alerts.at(-1)[0], 'Invitation bêta');
+      betaInput().props.onChangeText('bad-code');
+      tree = h.render(Screen);
+    }
+    await submit();
+    assert.equal(attempts.length, 1);
+    assert.equal(attempts[0].beta_invite_code, requiredByPolicy ? 'bad-code' : undefined);
+    assert.equal(h.alerts.at(-1)[0], 'Inscription impossible');
+    assert.match(h.alerts.at(-1)[1], /invitation bêta/);
+    assert.equal(loginCount, 0);
+    assert.equal(savedToken, undefined);
+    tree = h.render(Screen);
+    assert.ok(betaInput(), '403 must show the invitation field even when policy was public');
+    betaInput().props.onChangeText(`  ${validCode}  `);
+    tree = h.render(Screen);
+    await submit();
+    assert.equal(attempts[1].beta_invite_code, validCode);
+    assert.equal(attempts[1].email, 'betamobile@example.test');
+    assert.equal(loginCount, 1);
+    assert.equal(savedToken, 'qualified-session');
+    cleanup();
   }
 });
 

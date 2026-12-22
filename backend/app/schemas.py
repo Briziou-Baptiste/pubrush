@@ -1,4 +1,4 @@
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Literal, Optional
 from pydantic import BaseModel, EmailStr, Field, PrivateAttr, field_validator
 
@@ -7,6 +7,7 @@ class UserCreate(BaseModel):
     email: EmailStr
     username: str = Field(min_length=3, max_length=50)
     password: str = Field(min_length=8, max_length=128)
+    beta_invite_code: Optional[str] = None
 
     @field_validator("username")
     @classmethod
@@ -44,6 +45,36 @@ class UserRead(BaseModel):
     model_config = {
         "from_attributes": True
     }
+
+
+class AdminUserRead(UserRead):
+    is_active: bool
+
+
+class BetaInvitationCreate(BaseModel):
+    expires_in_hours: int = Field(default=168, ge=1, le=720, strict=True)
+
+
+class BetaInvitationRead(BaseModel):
+    id: int
+    created_at: datetime
+    expires_at: datetime
+    used_at: Optional[datetime]
+    revoked_at: Optional[datetime]
+    user_id: Optional[int]
+
+    model_config = {"from_attributes": True}
+
+    @field_validator("created_at", "expires_at", "used_at", "revoked_at")
+    @classmethod
+    def as_utc(cls, value: Optional[datetime]) -> Optional[datetime]:
+        if value is None:
+            return None
+        return value.replace(tzinfo=timezone.utc) if value.tzinfo is None else value.astimezone(timezone.utc)
+
+
+class BetaInvitationIssued(BetaInvitationRead):
+    code: str
 
 
 class WebSessionResponse(BaseModel):
