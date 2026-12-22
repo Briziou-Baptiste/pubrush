@@ -2,7 +2,10 @@
 
 **Date** : 22 décembre 2026  
 **Base déployée (`main`)** : `f7cd03738d6ff1f10264741b3e29d8a81aaf18ec` (Alembic `d8f42a19c7e3`, 32 tables)  
-**Contraintes respectées** : aucune suppression définitive, aucune rotation de secrets, aucune activation de `CronJob`, aucun secret affiché.
+**Statut sauvegardes** : automatisation **activée**, **première restauration automatisée validée**, **premier cycle naturel restant à vérifier** (23 décembre 2026).  
+**PR #28 (ORS)** : fusionnée sur `main` (`cd132a25240231d26d4c1e504e7181a6f4c33011`).  
+**CI PR #29** : run `51107859600` **`SUCCESS`** (sur `f0d04c8` ; nouveau run déclenché par le correctif C1).  
+**Contraintes respectées** : aucune suppression définitive, aucune rotation de secrets, aucun secret affiché, aucune intervention sur TradingSimulator.
 
 ---
 
@@ -24,10 +27,12 @@
 - **Ressources mesurées** (préservation TradingSimulator & PubRush) :
   - `my-vps` : **5–7 % CPU (`220–295m`)**, **69 % RAM (`2 674–2 693 Mi`)**.
   - `trading-simulator` : ~`1 354 Mi` RAM · `pubrush` : ~`189 Mi` RAM.
-  - Le modèle [postgres-backup-cronjob.example.yaml](./postgres-backup-cronjob.example.yaml) (**non appliqué**) tourne à **`03:30 UTC`**, `concurrencyPolicy: Forbid`, `requests: 25m/64Mi`, `limits: 200m/192Mi`, `activeDeadlineSeconds: 300` : impact négligeable sur `TradingSimulator` et `PubRush`.
+  - Le modèle corrigé [postgres-backup-cronjob.example.yaml](./postgres-backup-cronjob.example.yaml) tourne à **`03:30 UTC`** (`timeZone: "UTC"`), `concurrencyPolicy: Forbid`, `requests: 25m/64Mi`, `limits: 200m/192Mi`, `activeDeadlineSeconds: 300` : impact négligeable sur `TradingSimulator` et `PubRush`.
+  - **Permissions `hostPath` UID `10001`** : Kubernetes n'applique pas `fsGroup` sur `hostPath`. Les répertoires `/var/lib/pubrush-backups/automated`, `daily` et `weekly` doivent être pré-créés en `10001:10001` mode `0700` (`sudo install -d -o 10001 -g 10001 -m 0700 ...`) ; le modèle utilise `type: Directory` pour échouer explicitement si absents.
+  - **Pipeline POSIX fiable** : étapes séquentielles `pg_dump`, `gzip`, `age`, `sha256sum` sous `/bin/sh -eu` (pas de dépendance à `pipefail`), fichiers en clair isolés dans un `emptyDir` mémoire (`/tmp`, `64Mi`), staging dans `/backups/daily/.stage-*` puis `mv` atomique pour empêcher toute publication d'archive incomplète ou de `.sha256` orphelin.
 - **Rétention & alertes** :
   - **7 quotidiennes + 4 hebdomadaires** (dimanche) avec purge automatique des `.dump.gz.age` et `.sha256` excédentaires.
-  - **Alerte d’échec** : `trap notify_fail ERR` vers `ALERT_WEBHOOK_URL` (Secret `pubrush-backup-secrets`).
+  - **Alerte d’échec** : `trap cleanup EXIT` (nettoyage des répertoires temporaires + notification vers `ALERT_WEBHOOK_URL` si `rc != 0`, Secret `pubrush-backup-secrets`).
   - **Point de qualification à finaliser avant activation** : l’image officielle `postgres@sha256:df7bca00…` ne contient pas `age` ; utiliser soit un initContainer/image dédiée épinglée par digest embarquant `age` + `wget`, soit un job léger en deux étapes (`pg_dump | gzip` vers `emptyDir` puis `age` + `sha256sum`).
 - **Transfert sécurisé vers le Mac mini** :
   - Pull planifié (`launchd` sur le Mac mini) via `rsync`/`scp` (clé SSH dédiée en lecture seule, restreinte au répertoire `/var/lib/pubrush-backups/automated` en mode `0700`) → `~/pubrush-backups/automated/` + vérification `shasum -a 256 -c`.
@@ -86,7 +91,7 @@
   - Rétention sur jeu simulé : 10 quotidiennes → **`DAILY_KEPT=7`**, 6 hebdomadaires → **`WEEKLY_KEPT=4`** (paires `.sha256` nettoyées).
   - Rattrapage après indisponibilité du Mac mini (`rsync` simulé) : **`CATCHUP_DAILY=7`**, **`CATCHUP_WEEKLY=4`**. Tampon VPS < 1 Mo aux volumes actuels (`~35 Ko` × 11 = ~`385 Ko`).
   - Alerte d’échec webhook (listener HTTP local) : **`EXIT_CODE=1`**, **`WEBHOOK_RECEIVED=True`**.
-- **Modèle `launchd` Mac mini (non activé)** : [com.pubrush.backup-pull.plist.example](./com.pubrush.backup-pull.plist.example) (`04:00`, pull SSH lecture seule, `shasum -c`, alerte de fraîcheur si > 36 h).
+- **Modèle `launchd` Mac mini** : [com.pubrush.backup-pull.plist.example](./com.pubrush.backup-pull.plist.example) (`06:00` heure locale, pull SSH via archive temporaire, vérification `shasum -a 256 -c` sur `daily` **et** `weekly`, alerte de fraîcheur si > 36 h).
 - **Correspondance des contenus `photo-001-*` (au-delà du nombre d’entrées)** :
   - Vérification SHA-256 fichier par fichier en mémoire (déchiffrement sans extraction sur disque) : **`CONTENT_SHA256_MATCH=TRUE`**, **`69/69` fichiers (`572 392` octets)** concordants (3 entrées métadonnées macOS `._photo-001-*` ignorées).
 - **Clé de restauration** : `~/Library/Application Support/PubRush/Keys/pre-sec-web-20261217075427/pubrush-restore.agekey` (`-rw-------`, `2 089` o, lisible, format `PQ_AGE_V1.4`).
@@ -99,14 +104,20 @@
 
 1. **Incident du 19/12** : techniquement réconcilié (archives pré/post chiffrement K3s + dump PG rechiffré présents + sauvegarde fraîche `d8f42a19c7e3` restaurée `EXACT_MATCH=TRUE` + archive `photo-001-*` vérifiée `69/69` SHA-256). Seule reste la **validation humaine** pour supprimer définitivement les 3 dossiers en clair `photo-001-*`.
 2. **Activation automatisation** : valider la création de `pubrush-backup-secrets` (`AGE_RECIPIENT`, `ALERT_WEBHOOK_URL`), l’activation du `CronJob` et le chargement du `launchd` Mac mini (recommander aussi une **2e copie hors Mac** de la clé privée `pubrush-restore.agekey`).
-3. **ORS & Bêta privée** : merger la [PR #28](https://github.com/Briziou-Baptiste/pubrush/pull/28) et donner le Go pour Codex sur Option D.
+3. **ORS & Bêta privée** : [PR #28](https://github.com/Briziou-Baptiste/pubrush/pull/28) fusionnée sur `main` (`cd132a25240231d26d4c1e504e7181a6f4c33011`) ; donner le Go pour Codex sur Option D.
 
 ---
 
-## 8. Suivi PR #29 & travaux différés (22/12)
+## 8. Suivi PR #29, qualification production & travaux différés (22/12)
 
-- **Alignement horaire DST** : `CronJob` en `timeZone: "UTC"` (`03:30 UTC`, soit `04:30 CET` hiver / `05:30 CEST` été) ; `launchd` `com.pubrush.backup-pull` passé de `04:00` à **`06:00` heure locale** (marge garantie **+1 h 30 en hiver**, **+30 min en été**).
-- **Contrôle du premier cycle planifié (23 décembre 2026)** :
+- **Alignement horaire DST** : `CronJob` en `timeZone: "UTC"` (`03:30 UTC`, soit `04:30 CET` hiver / `05:30 CEST` été) ; `launchd` `com.pubrush.backup-pull` planifié à **`06:00` heure locale** (marge garantie **+1 h 30 en hiver**, **+30 min en été**).
+- **Statut CI PR #29** : run `51107859600` **`SUCCESS`** sur `f0d04c8` (correctif C1 poussé ensuite sur la même PR).
+- **Comparaison lecture seule avec la production (22/12 — aucune modification VPS/Mac effectuée)** :
+  1. **Propagation d’erreurs `pg_dump | gzip | age`** : **AFFECTE la production** (le `CronJob` live `pubrush-db-backup`, `resourceVersion: 5756086`, utilise encore le pipeline direct sous `/bin/sh -eu` sans staging).
+  2. **Permissions `hostPath` UID `10001`** : **Non bloquant en l’état sur le VPS actuel** (`/var/lib/pubrush-backups/automated`, `daily` et `weekly` sont déjà `drwx------ 10001:10001`), **mais** le `CronJob` live utilise encore `type: DirectoryOrCreate` (risque `root:root 0755` sur un nouveau nœud).
+  3. **Vérification SHA-256 `weekly` côté Mac (`launchd`)** : **AFFECTE la production** (`~/Library/LaunchAgents/com.pubrush.backup-pull.plist` ne vérifie actuellement que `$DEST/daily/*.sha256` et n’utilise pas de fichier temporaire pour propager l’erreur `ssh`).
+  4. **Écart `timeZone`** : le `CronJob` live n’a pas `timeZone: "UTC"` explicite (contrairement au modèle).
+- **Contrôle du premier cycle naturel (23 décembre 2026)** :
   - `03:30 UTC` (`04:30 CET`) : vérifier le Job planifié `pubrush-db-backup-*` (`kubectl get jobs -n default`).
   - `06:00 CET` : vérifier la réception sur le Mac mini (`ls -la ~/pubrush-backups/automated/daily/` et `pull.log` / `pull.err.log`).
 - **Travaux différés (hors périmètre immédiat)** :

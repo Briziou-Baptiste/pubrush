@@ -13,10 +13,23 @@
       DEST="$HOME/pubrush-backups/automated"
       mkdir -p "$DEST/daily" "$DEST/weekly"
       chmod 700 "$DEST" "$DEST/daily" "$DEST/weekly"
-      ssh -o BatchMode=yes tradingsimulator-vps 'tar -cf - -C /var/lib/pubrush-backups/automated daily weekly' | tar -xf - -C "$DEST"
+      TAR_TMP="$(mktemp "$DEST/.pull-XXXXXX.tar")"
+      trap 'rm -f "$TAR_TMP"' EXIT
+      ssh -o BatchMode=yes tradingsimulator-vps 'tar -cf - -C /var/lib/pubrush-backups/automated daily weekly' &gt; "$TAR_TMP"
+      test -s "$TAR_TMP"
+      tar -xf "$TAR_TMP" -C "$DEST"
+      rm -f "$TAR_TMP"
       find "$DEST" -type d -exec chmod 700 {} +
       find "$DEST" -type f -exec chmod 600 {} +
-      (cd "$DEST/daily" &amp;&amp; for s in *.sha256; do [ -f "$s" ] &amp;&amp; shasum -a 256 -c "$s"; done)
+      for dir in daily weekly; do
+        (
+          cd "$DEST/$dir"
+          for s in *.sha256; do
+            [ -f "$s" ] || continue
+            shasum -a 256 -c "$s"
+          done
+        )
+      done
       LATEST="$(ls -1t "$DEST/daily/"*.dump.gz.age | head -n 1)"
       AGE_HOURS="$(( ($(date +%s) - $(stat -f%m "$LATEST")) / 3600 ))"
       if [ "$AGE_HOURS" -gt 36 ] &amp;&amp; [ -n "${ALERT_WEBHOOK_URL:-}" ]; then

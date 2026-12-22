@@ -1,7 +1,8 @@
 # PubRush — PRIVATE-BETA-READINESS-001 — Finalisation infrastructure
 
 **Base déployée (`main`)** : `f7cd03738d6ff1f10264741b3e29d8a81aaf18ec` (Lots 1–5 terminés, revus et déployés ; recette physique cumulée **38/38 PASS** dont **10/10 Lot 5 iPhone**, Android à qualifier).  
-**PR ORS dédiée (ouverte, non appliquée)** : [#28](https://github.com/Briziou-Baptiste/pubrush/pull/28) (`chore/ors-prod-config`, commit `fc11230`).  
+**PR ORS dédiée (fusionnée sur `main`)** : [#28](https://github.com/Briziou-Baptiste/pubrush/pull/28) (`chore/ors-prod-config`, commit de merge `cd132a25240231d26d4c1e504e7181a6f4c33011`).  
+**Statut sauvegardes** : automatisation **activée**, **première restauration automatisée validée**, **premier cycle naturel restant à vérifier** (23/12/2026).  
 **Date** : 22 décembre 2026.
 
 ---
@@ -28,7 +29,7 @@ Mesures live (`kubectl top node` / `kubectl top pods -A`) :
 **Conséquences** :
 - Une tâche de sauvegarde **éphémère** (`CronJob` à `03:30 UTC`, `concurrencyPolicy: Forbid`, `requests: 25m/64Mi`, `limits: 200m/192Mi`, `activeDeadlineSeconds: 300`) ne menace pas `TradingSimulator` (~1,2 Gio de marge disponible).
 - Ne jamais lancer de compression lourde multi-cœurs ni de processus résident permanent sur le VPS.
-- Modèle prêt (non appliqué) : [postgres-backup-cronjob.example.yaml](./postgres-backup-cronjob.example.yaml) — rétention **7 quotidiennes + 4 hebdomadaires**, chiffrement `age`, copie hors VPS (rclone/S3 ou pull Mac) et alerte webhook en cas d’échec.
+- Modèle durci (C1, à réconcilier en prod après validation) : [postgres-backup-cronjob.example.yaml](./postgres-backup-cronjob.example.yaml) — rétention **7 quotidiennes + 4 hebdomadaires**, exécution séquentielle POSIX (`pg_dump`, `gzip`, `age`, `sha256sum`) avec staging atomique, `hostPath` `type: Directory` (`10001:10001`, `0700`), copie hors VPS (`launchd` `06:00` vérifiant `daily` + `weekly`) et alerte webhook en cas d’échec.
 
 ### Procédure de sauvegarde PostgreSQL fraîche chiffrée hors VPS + restauration isolée
 ```bash
@@ -70,7 +71,7 @@ chmod 600 "$HOME/pubrush-backups/archive-photo-001-20261028.tar.gz.age"
 
 ## 2. Persistance ORS — PR dédiée #28
 
-- **PR** : `https://github.com/Briziou-Baptiste/pubrush/pull/28` (branche `chore/ors-prod-config`, commit `fc11230`).
+- **PR** : `https://github.com/Briziou-Baptiste/pubrush/pull/28` (branche `chore/ors-prod-config`, **fusionnée** sur `main` via `cd132a25240231d26d4c1e504e7181a6f4c33011`).
 - `pubrush-k8s/pubrush-config.yaml` conserve `OPENROUTESERVICE_ENABLED: "false"` par défaut.
 - `pubrush-k8s/production/pubrush-config.yaml` versionne `OPENROUTESERVICE_ENABLED: "true"` (sans clé réelle).
 - `pubrush-k8s/backend-deployment.yaml` conserve `configMapKeyRef: pubrush-config` (`OPENROUTESERVICE_ENABLED`) et `secretKeyRef: pubrush-secrets` (`OPENROUTESERVICE_API_KEY`).
@@ -112,8 +113,8 @@ chmod 600 "$HOME/pubrush-backups/archive-photo-001-20261028.tar.gz.age"
 
 ## 4. Validations humaines restantes
 
-1. **Merge PR #28** (`chore/ors-prod-config`) — sans `kubectl apply` requis immédiat (live déjà à `"true"`).
-2. **Sauvegarde fraîche + automatisation** : autoriser le dump chiffré frais `d8f42a19c7e3` hors VPS + l’installation du `CronJob` (et préciser la cible hors VPS + webhook d’alerte).
+1. **PR #28 (`chore/ors-prod-config`)** : **fusionnée** sur `main` (`cd132a25240231d26d4c1e504e7181a6f4c33011`), sans `kubectl apply` requis immédiat (live déjà à `"true"`).
+2. **Automatisation sauvegardes** : **activée**, **première restauration automatisée validée**, **premier cycle naturel restant à vérifier** (23/12/2026) ; valider le déploiement en prod du correctif C1 (`postgres-backup-cronjob.example.yaml` + `com.pubrush.backup-pull.plist.example`).
 3. **`photo-001-*`** : autoriser l’archivage chiffré, puis statuer sur la suppression définitive des 3 dossiers en clair et sur l’opportunité d’une rotation des 5 secrets toujours actifs (`DB_PASSWORD`, `JWT_SECRET_KEY`, `PHOTO_AES_KEY`, `SMTP_PASSWORD`, `SMTP_USER`).
 4. **Go pour Codex** : valider la spécification minimale Option D ci-dessus (code bêta unique révocable vs table multi-codes) avant toute implémentation et toute modification Traefik.
 5. **Recette physique Android** : qualifier l’installation PWA sur Chrome Android (iPhone **10/10 PASS**, cumulé **38/38 PASS**).

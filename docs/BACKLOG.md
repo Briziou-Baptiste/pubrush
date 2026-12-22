@@ -38,7 +38,7 @@
 - [ ] **`IMP-22b` / `IMP-16`** : Valkey multi-pod K3s (> 500–800 WS mesurés) et Push VAPID/Expo.
 
 ### PRIVATE-BETA-READINESS-001 / BACKUP-SECURITY — Suivi consolidé (22/12/2026)
-- [ ] **ORS** : PR #28 (`chore/ors-prod-config`) ouverte — `pubrush-k8s/pubrush-config.yaml` conserve `OPENROUTESERVICE_ENABLED: "false"` par défaut ; `pubrush-k8s/production/pubrush-config.yaml` versionne `"true"` sans clé réelle (aucun `kubectl apply` effectué).
-- [ ] **Premier cycle planifié (23/12/2026)** : contrôler le Job `pubrush-db-backup-*` (`03:30 UTC` / `04:30 CET`) et le pull `launchd` (`06:00 CET`).
+- [x] **ORS** : PR #28 (`chore/ors-prod-config`) fusionnée sur `main` (`cd132a25240231d26d4c1e504e7181a6f4c33011`) — `pubrush-k8s/pubrush-config.yaml` conserve `OPENROUTESERVICE_ENABLED: "false"` par défaut ; `pubrush-k8s/production/pubrush-config.yaml` versionne `"true"` sans clé réelle (CI verte, aucun `kubectl apply` requis).
+- [ ] **Sauvegardes (activées, première restauration automatisée validée)** : **premier cycle naturel restant à vérifier** le 23/12/2026 — contrôler le Job `pubrush-db-backup-*` (`03:30 UTC` / `04:30 CET`) et le pull `launchd` (`06:00 CET`). PR #29 (CI initiale run `51107859600` `SUCCESS` ; correctif C1 en cours de contre-revue avant réconciliation prod).
 - [ ] **Travaux différés** : alertes Telegram (mutualisation sans modifier TradingSimulator) et 2e copie externe sécurisée de `pubrush-restore.agekey` (hors Mac, jamais sur le VPS).
 - [ ] **Option D** : implémentation Codex à valider avant toute modification Traefik.
