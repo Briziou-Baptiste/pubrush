@@ -89,7 +89,7 @@ export default function ExpensePanel({ detail, user, onSessionLost }: MemberProp
         <label className="grid gap-1 text-sm">Montant (€)<input required inputMode="decimal" className={inputClass} value={amount} onChange={e => setAmount(e.target.value)} /></label>
         <label className="grid gap-1 text-sm">Description<input maxLength={255} className={inputClass} value={description} onChange={e => setDescription(e.target.value)} /></label>
         <label className="grid gap-1 text-sm">Payeur<select className={inputClass} value={payer} onChange={e => setPayer(Number(e.target.value))}>{report.balances.map(b => <option key={b.user_id} value={b.user_id}>{b.username}</option>)}</select></label>
-        <fieldset className="grid gap-1"><legend className="mb-1 text-sm font-bold">Bénéficiaires (parts égales)</legend>
+        <fieldset disabled={saving} className="grid gap-1"><legend className="mb-1 text-sm font-bold">Bénéficiaires (parts égales)</legend>
           <Button type="button" size="sm" onClick={() => setBeneficiaries(beneficiaries.length === report.balances.length ? [] : report.balances.map(b => b.user_id))}>{beneficiaries.length === report.balances.length ? "Tout décocher" : "Tout cocher"}</Button>
           {report.balances.map(b => <label key={b.user_id} className="flex min-h-10 items-center gap-2"><input type="checkbox" checked={beneficiaries.includes(b.user_id)} onChange={e => setBeneficiaries(previous => e.target.checked ? [...previous, b.user_id] : previous.filter(id => id !== b.user_id))} />{b.username}</label>)}
         </fieldset>

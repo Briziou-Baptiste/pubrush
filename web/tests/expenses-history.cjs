@@ -33,7 +33,18 @@ async function expensesHistory({ WEB, context, account, request, webLogin }) {
     await page.getByRole('button', { name: 'Ajouter une dépense' }).click();
     await page.getByLabel('Montant (€)').fill('40,02');
     await page.getByLabel('Description').fill('Tournée partagée');
-    await page.getByRole('button', { name: 'Enregistrer', exact: true }).click();
+    let unblock;
+    const pending = new Promise(resolve => { unblock = resolve; });
+    await page.route('**/api/barathons/*/expenses', async route => {
+      if (route.request().method() === 'POST') await pending;
+      await route.continue();
+    });
+    try {
+      await page.getByRole('button', { name: 'Enregistrer', exact: true }).click();
+      assert(await page.getByRole('button', { name: 'Tout décocher' }).isDisabled());
+      for (const checkbox of await page.getByRole('checkbox').all()) assert(await checkbox.isDisabled());
+    } finally { unblock(); }
+
     await page.getByText('Tournée partagée', { exact: true }).waitFor();
     const report = await (await request(route + '/expenses', { token: guest.token })).json();
     assert.equal(report.expenses.length, 1);

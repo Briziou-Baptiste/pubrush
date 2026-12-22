@@ -18,6 +18,8 @@
   display: flex;
   justify-content: space-between;
   align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
   margin-bottom: 16px;
   flex-shrink: 0;
 }
@@ -33,6 +35,7 @@
 .periodControls {
   display: flex;
   gap: 2px;
+  max-width: 100%;
   padding: 2px;
   background-color: rgba(2, 6, 23, 0.8);
   border: 1px solid #1e293b;
@@ -140,4 +143,9 @@
   color: #94a3b8;
   text-transform: uppercase;
   letter-spacing: 0.05em;
+}
+
+@media (max-width: 375px) {
+  .chartContainer { padding: 12px; }
+  .periodBtn { padding: 8px; }
 }
