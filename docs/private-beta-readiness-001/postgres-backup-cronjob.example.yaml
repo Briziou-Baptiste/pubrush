@@ -1,6 +1,6 @@
-# MODÈLE NON APPLIQUÉ (à réconcilier avec la prod après validation) — Automatisation quotidienne des sauvegardes PostgreSQL PubRush
+# MODÈLE NON APPLIQUÉ (correctif C2 à déployer après validation) — Sauvegardes PostgreSQL PubRush
 # Image qualifiée hors production (non-root UID 10001, PG 15.18, age v1.4.0 PQ, curl 8.23.0)
-# Rétention : 7 quotidiennes + 4 hebdomadaires (dimanche) — tampon VPS < 1 Mo aux volumes actuels
+# Rétention : 7 quotidiennes + 4 hebdomadaires (dimanche) — compatible format plat historique et lots atomiques
 #
 # PRÉREQUIS IMPÉRATIF (hostPath) :
 #   Kubernetes n'applique pas fsGroup sur un volume hostPath.
@@ -9,6 +9,10 @@
 #       /var/lib/pubrush-backups/automated \
 #       /var/lib/pubrush-backups/automated/daily \
 #       /var/lib/pubrush-backups/automated/weekly
+#
+# LIMITES MÉMOIRE / STOCKAGE :
+#   emptyDir mémoire (/tmp) : 64Mi (brut ~150 Ko + gzip ~35 Ko actuellement).
+#   Si la base brute dépasse 32Mo, augmenter sizeLimit et resources.limits.memory.
 apiVersion: batch/v1
 kind: CronJob
 metadata:
@@ -78,10 +82,12 @@ spec:
                 - |
                   TS="$(date -u +%Y%m%dT%H%M%SZ)"
                   DOW="$(date -u +%u)"
-                  NAME="pubrush-${TS}.dump.gz.age"
-                  WNAME="pubrush-weekly-${TS}.dump.gz.age"
-                  OUT="/backups/daily/${NAME}"
-                  WOUT="/backups/weekly/${WNAME}"
+                  BUNDLE="pubrush-${TS}"
+                  WBUNDLE="pubrush-weekly-${TS}"
+                  NAME="${BUNDLE}.dump.gz.age"
+                  WNAME="${WBUNDLE}.dump.gz.age"
+                  FINAL_DIR="/backups/daily/${BUNDLE}"
+                  WFINAL_DIR="/backups/weekly/${WBUNDLE}"
                   STAGE_DIR=""
                   WSTAGE_DIR=""
                   WORKDIR=""
@@ -97,10 +103,13 @@ spec:
                     fi
                   }
                   trap cleanup EXIT
-                  # Exécution séquentielle compatible POSIX /bin/sh -eu (pas de dépendance à pipefail).
-                  # Les fichiers en clair restent dans un emptyDir mémoire (/tmp), jamais sur hostPath.
+                  # Nettoyage des résidus de staging d'une exécution brutalement interrompue.
+                  find /backups/daily /backups/weekly -maxdepth 1 -type d -name '.stage-*' -exec rm -rf {} + 2>/dev/null || true
+                  # Exécution séquentielle POSIX /bin/sh -eu (pas de dépendance à pipefail).
+                  # Fichiers en clair isolés dans un emptyDir mémoire (/tmp), jamais sur hostPath.
                   WORKDIR="$(mktemp -d /tmp/pubrush-backup-${TS}-XXXXXX)"
                   STAGE_DIR="$(mktemp -d /backups/daily/.stage-${TS}-XXXXXX)"
+                  chmod 700 "$WORKDIR" "$STAGE_DIR"
                   RAW_DUMP="${WORKDIR}/pubrush.dump"
                   GZ_DUMP="${WORKDIR}/pubrush.dump.gz"
                   STAGE_OUT="${STAGE_DIR}/${NAME}"
@@ -108,29 +117,58 @@ spec:
                   pg_dump --format=custom --no-owner --no-acl > "$RAW_DUMP"
                   test -s "$RAW_DUMP"
                   gzip -6 -c "$RAW_DUMP" > "$GZ_DUMP"
+                  rm -f "$RAW_DUMP"
                   test -s "$GZ_DUMP"
                   age -r "$AGE_RECIPIENT" -o "$STAGE_OUT" "$GZ_DUMP"
+                  rm -f "$GZ_DUMP"
                   test -s "$STAGE_OUT"
                   (cd "$STAGE_DIR" && sha256sum "$NAME" > "${NAME}.sha256")
                   test -s "$STAGE_SHA"
+                  (cd "$STAGE_DIR" && sha256sum -c "${NAME}.sha256")
                   chmod 600 "$STAGE_OUT" "$STAGE_SHA"
-                  # Publication atomique sur le même système de fichiers uniquement après succès complet.
-                  mv -f "$STAGE_OUT" "$OUT"
-                  mv -f "$STAGE_SHA" "${OUT}.sha256"
-                  rmdir "$STAGE_DIR"
+                  chmod 700 "$STAGE_DIR"
+                  # Publication atomique d'un répertoire-lot complet (archive + checksum) sur le même FS.
+                  mv "$STAGE_DIR" "$FINAL_DIR"
                   STAGE_DIR=""
                   if [ "$DOW" = "7" ]; then
                     WSTAGE_DIR="$(mktemp -d /backups/weekly/.stage-${TS}-XXXXXX)"
-                    cp -f "$OUT" "${WSTAGE_DIR}/${WNAME}"
+                    chmod 700 "$WSTAGE_DIR"
+                    cp -f "${FINAL_DIR}/${NAME}" "${WSTAGE_DIR}/${WNAME}"
                     (cd "$WSTAGE_DIR" && sha256sum "$WNAME" > "${WNAME}.sha256")
+                    test -s "${WSTAGE_DIR}/${WNAME}.sha256"
+                    (cd "$WSTAGE_DIR" && sha256sum -c "${WNAME}.sha256")
                     chmod 600 "${WSTAGE_DIR}/${WNAME}" "${WSTAGE_DIR}/${WNAME}.sha256"
-                    mv -f "${WSTAGE_DIR}/${WNAME}" "$WOUT"
-                    mv -f "${WSTAGE_DIR}/${WNAME}.sha256" "${WOUT}.sha256"
-                    rmdir "$WSTAGE_DIR"
+                    chmod 700 "$WSTAGE_DIR"
+                    mv "$WSTAGE_DIR" "$WFINAL_DIR"
                     WSTAGE_DIR=""
                   fi
-                  ls -1t /backups/daily/*.dump.gz.age 2>/dev/null | tail -n +8 | while read -r f; do rm -f "$f" "${f}.sha256"; done
-                  ls -1t /backups/weekly/*.dump.gz.age 2>/dev/null | tail -n +5 | while read -r f; do rm -f "$f" "${f}.sha256"; done
+                  # Rétention compatible format plat historique (*.dump.gz.age) et lots atomiques (dossiers).
+                  prune_dir() {
+                    target="$1"
+                    keep="$2"
+                    count=0
+                    for entry in $(ls -1t "$target" 2>/dev/null); do
+                      case "$entry" in
+                        .*|*.sha256) continue ;;
+                        *.dump.gz.age)
+                          count=$((count + 1))
+                          if [ "$count" -gt "$keep" ]; then
+                            rm -f "${target}/${entry}" "${target}/${entry}.sha256"
+                          fi
+                          ;;
+                        pubrush-*)
+                          if [ -d "${target}/${entry}" ]; then
+                            count=$((count + 1))
+                            if [ "$count" -gt "$keep" ]; then
+                              rm -rf "${target}/${entry}"
+                            fi
+                          fi
+                          ;;
+                      esac
+                    done
+                  }
+                  prune_dir /backups/daily 7
+                  prune_dir /backups/weekly 4
               volumeMounts:
                 - name: backups
                   mountPath: /backups

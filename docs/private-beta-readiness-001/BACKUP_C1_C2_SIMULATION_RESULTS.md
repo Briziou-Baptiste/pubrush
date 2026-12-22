@@ -1,0 +1,92 @@
+# Résultats de qualification C1 / C2 & procédure d’application/repli
+
+**Date** : 22 décembre 2026  
+**Périmètre** : scripts réels extraits de [`postgres-backup-cronjob.example.yaml`](./postgres-backup-cronjob.example.yaml) et [`com.pubrush.backup-pull.plist.example`](./com.pubrush.backup-pull.plist.example).  
+**Nature** : simulations locales non sensibles (aucun secret, aucune donnée utilisateur, aucune modification de production).
+
+---
+
+## 1. Résultats des simulations C1 (HEAD `e9777bd`, CI run `51109888430` `SUCCESS`)
+
+| Scénario | Résultat | Détails |
+| --- | --- | --- |
+| Syntaxe YAML CronJob + plist `06:00` | `PASS` | `timeZone: "UTC"`, `hostPath.type: Directory` |
+| Échec `pg_dump` | `PASS` | `rc=1`, `daily=0`, `tmp=0` |
+| Échec `gzip` | `PASS` | `rc=1`, `daily=0`, `tmp=0` |
+| Échec `age` | `PASS` | `rc=1`, `daily=0`, `tmp=0` |
+| Exécution nominale | `PASS` | `rc=0`, archive + `.sha256` publiés, `tmp=0` |
+| Archive hebdomadaire corrompue | `PASS` | `rc=1`, détecté par `shasum -a 256 -c` |
+| Répertoire non inscriptible (`0500`) | `PASS` | `rc=1`, `daily=0` |
+
+---
+
+## 2. Résultats des simulations C2 (lots atomiques + transfert Mac isolé)
+
+| Scénario | Résultat | Détails |
+| --- | --- | --- |
+| Échec `pg_dump` (lot atomique) | `PASS` | `rc=1`, `published=0`, `tmp=0` |
+| Échec `gzip` (lot atomique) | `PASS` | `rc=1`, `published=0`, `tmp=0` |
+| Échec `age` (lot atomique) | `PASS` | `rc=1`, `published=0`, `tmp=0` |
+| Reprise après interruption (`.stage-*` résiduel) + rétention mixte | `PASS` | `stale_cleaned=1`, `bundles=1`, `flat_kept=6`, `total_logical=7` |
+| Archive plate sans checksum | `PASS` | Rejeté (`MISSING_SHA256`), `local_preserved=True` |
+| Checksum orphelin sans archive | `PASS` | Rejeté (`ORPHAN_SHA256`), `local_preserved=True` |
+| Lot hebdomadaire corrompu | `PASS` | Rejeté par `shasum -a 256 -c`, `local_preserved=True` |
+| Transfert SSH interrompu (`rc=255`) & `tar` tronqué | `PASS` | Rejetés, `local_preserved=True`, `tmp_cleaned=True` |
+| Pull valide mixte (historique plat + lots atomiques `daily`/`weekly`) | `PASS` | `hist_kept=True`, `daily_bundle=True`, `weekly_bundle=True` |
+| Bornes mémoire / stockage | `PASS` | `emptyDir=64Mi_Memory`, `limit=192Mi`, `rm -f` immédiat après chaque étape |
+
+---
+
+## 3. Analyse des limites mémoire et stockage
+
+- **Volume actuel de la base** : brut ~`150 Ko`, `gzip -6` ~`35 Ko`, `age` ~`35 Ko`.
+- **Tampon en clair (`/tmp`)** : `emptyDir` avec `medium: Memory` et `sizeLimit: 64Mi` (supprime immédiatement `RAW_DUMP` après `gzip` et `GZ_DUMP` après `age` pour limiter le pic mémoire).
+- **Limite conteneur** : `resources.limits.memory: 192Mi` (le `tmpfs` `emptyDir` est imputé à la mémoire du cgroup du pod ; `192Mi` laisse > `120Mi` de marge pour `pg_dump`, `gzip` et `age`).
+- **Seuil d’évolution** : si la base brute dépasse `32Mo`, augmenter `sizeLimit` (ex. `128Mi`) et `resources.limits.memory` (ex. `256Mi–384Mi`).
+- **Stockage `hostPath` VPS** : tampon de 7 quotidiennes + 4 hebdomadaires ≈ `< 1 Mo` aux volumes actuels (même format plat ou lot).
+
+---
+
+## 4. Procédure d’application et de repli (préservation des archives existantes)
+
+> **À exécuter uniquement après validation humaine explicite (non appliqué à ce jour).**
+
+### Application (VPS puis Mac)
+1. **Sauvegarder l’état live actuel** (sans toucher aux archives) :
+   ```bash
+   kubectl get cronjob pubrush-db-backup -n default -o yaml > ~/pubrush-cronjob-pre-c2.yaml
+   cp ~/Library/LaunchAgents/com.pubrush.backup-pull.plist ~/pubrush-launchd-pre-c2.plist
+   ```
+2. **Vérifier les permissions `hostPath` sur le VPS** (ne jamais utiliser `chmod 777`) :
+   ```bash
+   ls -ld /var/lib/pubrush-backups/automated /var/lib/pubrush-backups/automated/daily /var/lib/pubrush-backups/automated/weekly
+   # Attendu : drwx------ 10001 10001 (sinon: sudo install -d -o 10001 -g 10001 -m 0700 ...)
+   ```
+3. **Appliquer le `CronJob` C2** :
+   ```bash
+   kubectl apply -f docs/private-beta-readiness-001/postgres-backup-cronjob.example.yaml
+   ```
+4. **Déclencher un job ponctuel de contrôle et vérifier le lot atomique** :
+   ```bash
+   kubectl create job --from=cronjob/pubrush-db-backup pubrush-db-backup-c2-check -n default
+   kubectl wait --for=condition=complete job/pubrush-db-backup-c2-check -n default --timeout=120s
+   ```
+5. **Recharger le `launchd` Mac** :
+   ```bash
+   cp docs/private-beta-readiness-001/com.pubrush.backup-pull.plist.example ~/Library/LaunchAgents/com.pubrush.backup-pull.plist
+   launchctl bootout gui/$(id -u)/com.pubrush.backup-pull 2>/dev/null || true
+   launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.pubrush.backup-pull.plist
+   ```
+
+### Repli (rollback sans perte d’archives)
+1. Restaurer le `CronJob` précédent (les lots déjà écrits restent intacts et lisibles) :
+   ```bash
+   kubectl apply -f ~/pubrush-cronjob-pre-c2.yaml
+   ```
+2. Restaurer le `launchd` précédent :
+   ```bash
+   cp ~/pubrush-launchd-pre-c2.plist ~/Library/LaunchAgents/com.pubrush.backup-pull.plist
+   launchctl bootout gui/$(id -u)/com.pubrush.backup-pull 2>/dev/null || true
+   launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.pubrush.backup-pull.plist
+   ```
+3. Les archives historiques plates (`*.dump.gz.age`) et les lots atomiques (`pubrush-<TS>/*.dump.gz.age`) coexistent sans migration ni suppression.

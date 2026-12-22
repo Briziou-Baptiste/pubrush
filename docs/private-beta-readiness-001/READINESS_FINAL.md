@@ -2,7 +2,7 @@
 
 **Base déployée (`main`)** : `f7cd03738d6ff1f10264741b3e29d8a81aaf18ec` (Lots 1–5 terminés, revus et déployés ; recette physique cumulée **38/38 PASS** dont **10/10 Lot 5 iPhone**, Android à qualifier).  
 **PR ORS dédiée (fusionnée sur `main`)** : [#28](https://github.com/Briziou-Baptiste/pubrush/pull/28) (`chore/ors-prod-config`, commit de merge `cd132a25240231d26d4c1e504e7181a6f4c33011`).  
-**Statut sauvegardes** : automatisation **activée**, **première restauration automatisée validée**, **premier cycle naturel restant à vérifier** (23/12/2026).  
+**Statut sauvegardes** : image qualifiée, automatisation **activée** (transfert **SSH/tar** via `launchd` `06:00`), **première restauration automatisée validée**, **premier cycle naturel restant à vérifier** (23/12/2026). **Correctifs C1/C2 non encore déployés en production.**  
 **Date** : 22 décembre 2026.
 
 ---
@@ -29,7 +29,7 @@ Mesures live (`kubectl top node` / `kubectl top pods -A`) :
 **Conséquences** :
 - Une tâche de sauvegarde **éphémère** (`CronJob` à `03:30 UTC`, `concurrencyPolicy: Forbid`, `requests: 25m/64Mi`, `limits: 200m/192Mi`, `activeDeadlineSeconds: 300`) ne menace pas `TradingSimulator` (~1,2 Gio de marge disponible).
 - Ne jamais lancer de compression lourde multi-cœurs ni de processus résident permanent sur le VPS.
-- Modèle durci (C1, à réconcilier en prod après validation) : [postgres-backup-cronjob.example.yaml](./postgres-backup-cronjob.example.yaml) — rétention **7 quotidiennes + 4 hebdomadaires**, exécution séquentielle POSIX (`pg_dump`, `gzip`, `age`, `sha256sum`) avec staging atomique, `hostPath` `type: Directory` (`10001:10001`, `0700`), copie hors VPS (`launchd` `06:00` vérifiant `daily` + `weekly`) et alerte webhook en cas d’échec.
+- Modèle durci (C2, non encore déployé en prod) : [postgres-backup-cronjob.example.yaml](./postgres-backup-cronjob.example.yaml) — rétention **7 quotidiennes + 4 hebdomadaires**, exécution séquentielle POSIX (`pg_dump`, `gzip`, `age`, `sha256sum`, `sha256sum -c`) avec publication atomique d’un répertoire-lot complet, nettoyage des résidus `.stage-*`, `hostPath` `type: Directory` (`10001:10001`, `0700`), transfert **SSH/tar** isolé (`launchd` `06:00`) vérifiant exhaustivement `daily` + `weekly` sans écrasement des sauvegardes locales valides. Détails et procédure d’application/repli : [BACKUP_C1_C2_SIMULATION_RESULTS.md](./BACKUP_C1_C2_SIMULATION_RESULTS.md).
 
 ### Procédure de sauvegarde PostgreSQL fraîche chiffrée hors VPS + restauration isolée
 ```bash
@@ -114,7 +114,7 @@ chmod 600 "$HOME/pubrush-backups/archive-photo-001-20261028.tar.gz.age"
 ## 4. Validations humaines restantes
 
 1. **PR #28 (`chore/ors-prod-config`)** : **fusionnée** sur `main` (`cd132a25240231d26d4c1e504e7181a6f4c33011`), sans `kubectl apply` requis immédiat (live déjà à `"true"`).
-2. **Automatisation sauvegardes** : **activée**, **première restauration automatisée validée**, **premier cycle naturel restant à vérifier** (23/12/2026) ; valider le déploiement en prod du correctif C1 (`postgres-backup-cronjob.example.yaml` + `com.pubrush.backup-pull.plist.example`).
+2. **Automatisation sauvegardes** : image qualifiée, **activées** (SSH/tar), **première restauration automatisée validée**, **premier cycle naturel restant à vérifier** (23/12/2026) ; valider le déploiement en prod des correctifs C1/C2 (voir [BACKUP_C1_C2_SIMULATION_RESULTS.md](./BACKUP_C1_C2_SIMULATION_RESULTS.md)).
 3. **`photo-001-*`** : autoriser l’archivage chiffré, puis statuer sur la suppression définitive des 3 dossiers en clair et sur l’opportunité d’une rotation des 5 secrets toujours actifs (`DB_PASSWORD`, `JWT_SECRET_KEY`, `PHOTO_AES_KEY`, `SMTP_PASSWORD`, `SMTP_USER`).
 4. **Go pour Codex** : valider la spécification minimale Option D ci-dessus (code bêta unique révocable vs table multi-codes) avant toute implémentation et toute modification Traefik.
 5. **Recette physique Android** : qualifier l’installation PWA sur Chrome Android (iPhone **10/10 PASS**, cumulé **38/38 PASS**).

@@ -13,24 +13,128 @@
       DEST="$HOME/pubrush-backups/automated"
       mkdir -p "$DEST/daily" "$DEST/weekly"
       chmod 700 "$DEST" "$DEST/daily" "$DEST/weekly"
-      TAR_TMP="$(mktemp "$DEST/.pull-XXXXXX.tar")"
-      trap 'rm -f "$TAR_TMP"' EXIT
-      ssh -o BatchMode=yes tradingsimulator-vps 'tar -cf - -C /var/lib/pubrush-backups/automated daily weekly' &gt; "$TAR_TMP"
-      test -s "$TAR_TMP"
-      tar -xf "$TAR_TMP" -C "$DEST"
-      rm -f "$TAR_TMP"
-      find "$DEST" -type d -exec chmod 700 {} +
-      find "$DEST" -type f -exec chmod 600 {} +
-      for dir in daily weekly; do
-        (
-          cd "$DEST/$dir"
-          for s in *.sha256; do
-            [ -f "$s" ] || continue
-            shasum -a 256 -c "$s"
+      PULL_TMP="$(mktemp -d "$DEST/.pull-XXXXXX")"
+      cleanup() {
+        rm -rf "$PULL_TMP"
+      }
+      trap cleanup EXIT
+      # 1. Téléchargement et extraction dans un espace temporaire isolé.
+      ssh -o BatchMode=yes tradingsimulator-vps 'tar -cf - -C /var/lib/pubrush-backups/automated daily weekly' &gt; "$PULL_TMP/transfer.tar"
+      test -s "$PULL_TMP/transfer.tar"
+      mkdir -p "$PULL_TMP/extract"
+      tar -xf "$PULL_TMP/transfer.tar" -C "$PULL_TMP/extract"
+      rm -f "$PULL_TMP/transfer.tar"
+      # 2. Vérification exhaustive archives/checksums (format plat historique ET lots atomiques).
+      verify_tree() {
+        dir="$1"
+        require_one="$2"
+        found=0
+        [ -d "$dir" ] || { [ "$require_one" = "0" ] &amp;&amp; return 0 || return 1; }
+        # Rejeter les archives plates sans checksum.
+        for a in "$dir"/*.dump.gz.age; do
+          [ -e "$a" ] || continue
+          [ -f "${a}.sha256" ] || { echo "MISSING_SHA256: $a" &gt;&amp;2; return 1; }
+          (cd "$dir" &amp;&amp; shasum -a 256 -c "$(basename "${a}.sha256")")
+          found=$((found + 1))
+        done
+        # Rejeter les checksums orphelins (format plat).
+        for s in "$dir"/*.sha256; do
+          [ -e "$s" ] || continue
+          base="${s%.sha256}"
+          [ -f "$base" ] || { echo "ORPHAN_SHA256: $s" &gt;&amp;2; return 1; }
+        done
+        # Vérifier chaque lot atomique (répertoire non caché).
+        for b in "$dir"/*; do
+          [ -d "$b" ] || continue
+          bname="$(basename "$b")"
+          case "$bname" in
+            .*) continue ;;
+          esac
+          arch="${b}/${bname}.dump.gz.age"
+          sha="${arch}.sha256"
+          [ -f "$arch" ] || { echo "BUNDLE_MISSING_ARCHIVE: $b" &gt;&amp;2; return 1; }
+          [ -f "$sha" ] || { echo "BUNDLE_MISSING_SHA256: $b" &gt;&amp;2; return 1; }
+          for extra in "$b"/*; do
+            [ -e "$extra" ] || continue
+            ename="$(basename "$extra")"
+            if [ "$ename" != "${bname}.dump.gz.age" ] &amp;&amp; [ "$ename" != "${bname}.dump.gz.age.sha256" ]; then
+              echo "BUNDLE_UNEXPECTED_FILE: $extra" &gt;&amp;2
+              return 1
+            fi
           done
-        )
-      done
-      LATEST="$(ls -1t "$DEST/daily/"*.dump.gz.age | head -n 1)"
+          (cd "$b" &amp;&amp; shasum -a 256 -c "${bname}.dump.gz.age.sha256")
+          found=$((found + 1))
+        done
+        if [ "$require_one" = "1" ] &amp;&amp; [ "$found" -eq 0 ]; then
+          echo "NO_VALID_BACKUP_IN: $dir" &gt;&amp;2
+          return 1
+        fi
+      }
+      verify_tree "$PULL_TMP/extract/daily" 1
+      verify_tree "$PULL_TMP/extract/weekly" 0
+      # 3. Publication uniquement des ensembles validés (aucun écrasement d'une sauvegarde locale valide).
+      publish_tree() {
+        src="$1"
+        dst="$2"
+        [ -d "$src" ] || return 0
+        for a in "$src"/*.dump.gz.age; do
+          [ -e "$a" ] || continue
+          aname="$(basename "$a")"
+          if [ ! -e "${dst}/${aname}" ] || [ ! -e "${dst}/${aname}.sha256" ]; then
+            tstage="$(mktemp -d "${dst}/.pub-XXXXXX")"
+            cp -p "$a" "${tstage}/${aname}"
+            cp -p "${a}.sha256" "${tstage}/${aname}.sha256"
+            chmod 600 "${tstage}/${aname}" "${tstage}/${aname}.sha256"
+            mv -f "${tstage}/${aname}" "${dst}/${aname}"
+            mv -f "${tstage}/${aname}.sha256" "${dst}/${aname}.sha256"
+            rmdir "$tstage"
+          fi
+        done
+        for b in "$src"/*; do
+          [ -d "$b" ] || continue
+          bname="$(basename "$b")"
+          case "$bname" in
+            .*) continue ;;
+          esac
+          if [ ! -d "${dst}/${bname}" ]; then
+            tstage="$(mktemp -d "${dst}/.pub-XXXXXX")"
+            chmod 700 "$tstage"
+            cp -p "${b}/${bname}.dump.gz.age" "${tstage}/${bname}.dump.gz.age"
+            cp -p "${b}/${bname}.dump.gz.age.sha256" "${tstage}/${bname}.dump.gz.age.sha256"
+            chmod 600 "${tstage}/${bname}.dump.gz.age" "${tstage}/${bname}.dump.gz.age.sha256"
+            mv "$tstage" "${dst}/${bname}"
+          fi
+        done
+      }
+      publish_tree "$PULL_TMP/extract/daily" "$DEST/daily"
+      publish_tree "$PULL_TMP/extract/weekly" "$DEST/weekly"
+      # 4. Droits stricts et rétention compatible (anciens fichiers plats + nouveaux lots).
+      find "$DEST/daily" "$DEST/weekly" -type d -exec chmod 700 {} +
+      find "$DEST/daily" "$DEST/weekly" -type f -exec chmod 600 {} +
+      prune_dir() {
+        target="$1"
+        keep="$2"
+        count=0
+        for entry in $(ls -1t "$target" 2&gt;/dev/null); do
+          case "$entry" in
+            .*|*.sha256) continue ;;
+            *.dump.gz.age)
+              count=$((count + 1))
+              [ "$count" -gt "$keep" ] &amp;&amp; rm -f "${target}/${entry}" "${target}/${entry}.sha256" || true
+              ;;
+            pubrush-*)
+              if [ -d "${target}/${entry}" ]; then
+                count=$((count + 1))
+                [ "$count" -gt "$keep" ] &amp;&amp; rm -rf "${target}/${entry}" || true
+              fi
+              ;;
+          esac
+        done
+      }
+      prune_dir "$DEST/daily" 7
+      prune_dir "$DEST/weekly" 4
+      # 5. Alerte de fraîcheur (&gt; 36 h).
+      LATEST="$(find "$DEST/daily" -maxdepth 2 -type f -name '*.dump.gz.age' -print | xargs ls -1t | head -n 1)"
       AGE_HOURS="$(( ($(date +%s) - $(stat -f%m "$LATEST")) / 3600 ))"
       if [ "$AGE_HOURS" -gt 36 ] &amp;&amp; [ -n "${ALERT_WEBHOOK_URL:-}" ]; then
         curl -fsS -m 5 -X POST -H 'Content-Type: application/json' \
