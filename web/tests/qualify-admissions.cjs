@@ -197,7 +197,7 @@ async function main() {
   await loopbackEdge();
   const browser = await chromium.launch({
     executablePath: process.env.PUBRUSH_CHROMIUM || undefined, headless: true,
-    args: ['--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE localhost'],
+    args: ['--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE localhost', '--ignore-certificate-errors'],
   });
   async function context() {
     const value = await browser.newContext({ serviceWorkers: 'block', ignoreHTTPSErrors: true });
@@ -281,6 +281,13 @@ async function main() {
     return;
   }
 
+  if (process.env.PUBRUSH_PWA_ONLY === "1") {
+    try { await require('./pwa-browser.cjs').qualifyPwa({ WEB, browser, account, webLogin }); }
+    finally { await browser.close(); }
+    return;
+  }
+  phase = 'installation PWA et perte de connexion';
+  await require('./pwa-browser.cjs').qualifyPwa({ WEB, browser, account, webLogin });
   await qualifyRouting();
   phase = "recette membre et file d’admission temps réel";
   const recipeHost = await account('RecipeHost');
@@ -485,6 +492,7 @@ async function main() {
     await require('./active.cjs').active({ WEB, context, account, request, webLogin });
     phase = 'tableau de bord et navigation membre';
     await require('./member-space.cjs').memberSpace({ WEB, context, account, barathon, request, staff });
+    phase = 'historique et dépenses';
     await require('./expenses-history.cjs').expensesHistory({ WEB, context, account, request, webLogin });
     phase = 'autorisation administrateur et suppression de compte web';
     const staffContext = await context();

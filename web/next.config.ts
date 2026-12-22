@@ -19,6 +19,7 @@ const nextConfig: NextConfig = {
     ];
 
     return [
+      { source: "/sw.js", headers: [{ key: "Cache-Control", value: "no-store" }] },
       {
         source: "/photo-capture",
         headers: privateNoStoreHeaders,

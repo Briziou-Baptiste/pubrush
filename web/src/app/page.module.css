@@ -25,19 +25,19 @@
 }
 
 .mobileDropdown {
-  @apply xl:hidden border-t border-slate-900 bg-slate-950 px-6 py-6 flex flex-col gap-4;
+  @apply xl:hidden border-t border-slate-800 bg-slate-950 px-3 py-3 grid gap-2;
+}
+
+.mobileDropdown > a {
+  @apply min-h-11;
+}
+
+.secondaryLinks {
+  @apply grid border-y border-slate-800 py-1;
 }
 
 .mobileNavLink {
-  @apply flex min-h-11 items-center text-sm font-medium py-2 text-slate-300 hover:text-white no-underline;
-}
-
-.mobileNavBtnJoin {
-  @apply w-full text-center font-bold bg-amber-500 hover:bg-amber-400 text-slate-950 py-3.5 rounded-xl mt-2 block no-underline transition;
-}
-
-.mobileNavBtnDownload {
-  @apply w-full text-center font-bold bg-gradient-to-r from-rose-500 to-violet-600 py-3.5 rounded-xl mt-2 block text-white no-underline;
+  @apply flex min-h-11 items-center gap-2 rounded-lg px-3 text-sm font-medium text-slate-300 hover:bg-slate-900 hover:text-white no-underline;
 }
 
 /* Hero Section */
@@ -70,7 +70,7 @@
 }
 
 .heroJoinBtn {
-  @apply inline-flex items-center justify-center gap-2.5 min-h-[48px] px-6 py-3.5 rounded-xl bg-gradient-to-r from-amber-500 to-amber-600 hover:from-amber-400 hover:to-amber-500 text-slate-950 font-black text-sm sm:text-base shadow-lg shadow-amber-500/25 transition-all duration-200 hover:-translate-y-0.5 w-full sm:w-auto no-underline;
+  @apply inline-flex items-center justify-center gap-2.5 min-h-[48px] px-6 py-3.5 rounded-xl bg-slate-800 border border-slate-700 hover:bg-slate-700 text-slate-100 font-black text-sm sm:text-base shadow-lg shadow-slate-950/25 transition-all duration-200 hover:-translate-y-0.5 w-full sm:w-auto no-underline;
 }
 
 .downloadContainer {
@@ -255,7 +255,7 @@
 }
 
 .ctaBtn {
-  @apply w-full bg-gradient-to-r from-amber-500 to-amber-600 hover:from-amber-400 hover:to-amber-500 text-slate-950 text-xs font-black py-2.5 rounded-xl flex items-center justify-center gap-1.5 shadow-lg shadow-amber-500/20 cursor-pointer transition;
+  @apply w-full bg-slate-800 border border-slate-700 hover:bg-slate-700 text-slate-100 text-xs font-black py-2.5 rounded-xl flex items-center justify-center gap-1.5 shadow-lg shadow-amber-500/20 cursor-pointer transition;
 }
 
 /* Features */

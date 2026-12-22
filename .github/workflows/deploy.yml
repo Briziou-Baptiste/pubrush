@@ -178,8 +178,8 @@ jobs:
         with:
           python-version: '3.11'
 
-      - name: Qualifier les admissions dans Chromium isolé
-        timeout-minutes: 6
+      - name: Qualifier les parcours web et dépenses dans Chromium isolé
+        timeout-minutes: 10
         if: github.event_name == 'pull_request'
         env:
           NEXT_TELEMETRY_DISABLED: '1'

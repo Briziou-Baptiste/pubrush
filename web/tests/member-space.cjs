@@ -96,6 +96,22 @@ async function memberSpace({ WEB, context, account, barathon, request, staff }) 
     await page.goto(WEB);
     await responsive(page, 'accueil', [320, 375, 390, 768, 1024, 1280]);
     console.log('PASS hero: contenu et texte non rognés à 320, 375, 390, 768, 1024 et 1280 px.');
+    for (const width of [320, 375, 390]) {
+      await page.setViewportSize({ width, height: 844 });
+      const toggle = page.getByRole('button', { name: 'Menu', exact: true });
+      await toggle.click();
+      const nav = page.locator('#mobile-navigation');
+      assert.deepEqual(await nav.getByRole('link').allTextContents(), ['Connexion', 'Rejoindre un barathon', 'Fonctionnalités', 'Événements', 'Contact', 'Télécharger l’app']);
+      assert(await nav.evaluate(element => element.scrollWidth <= element.clientWidth));
+      if (process.env.PUBRUSH_SHOTS) await page.screenshot({path: join(process.env.PUBRUSH_SHOTS, `pubrush-menu-after-${width}.png`)});
+      await nav.getByRole('link').first().focus();
+      await page.keyboard.press('Escape');
+      assert.equal(await toggle.getAttribute('aria-expanded'), 'false');
+      assert(await toggle.evaluate(element => document.activeElement === element));
+    }
+    await page.setViewportSize({ width: 1280, height: 900 });
+    if (process.env.PUBRUSH_SHOTS) await page.screenshot({path: join(process.env.PUBRUSH_SHOTS, 'pubrush-menu-after-1280.png')});
+
     await link('Connexion').click();
     await heading('Connexion').waitFor();
     await responsive(page, 'connexion');

@@ -33,7 +33,18 @@ async function expensesHistory({ WEB, context, account, request, webLogin }) {
     await page.getByRole('button', { name: 'Ajouter une dépense' }).click();
     await page.getByLabel('Montant (€)').fill('40,02');
     await page.getByLabel('Description').fill('Tournée partagée');
-    await page.getByRole('button', { name: 'Enregistrer', exact: true }).click();
+    let unblock;
+    const pending = new Promise(resolve => { unblock = resolve; });
+    await page.route('**/api/barathons/*/expenses', async route => {
+      if (route.request().method() === 'POST') await pending;
+      await route.continue();
+    });
+    try {
+      await page.getByRole('button', { name: 'Enregistrer', exact: true }).click();
+      assert(await page.getByRole('button', { name: 'Tout décocher' }).isDisabled());
+      for (const checkbox of await page.getByRole('checkbox').all()) assert(await checkbox.isDisabled());
+    } finally { unblock(); }
+
     await page.getByText('Tournée partagée', { exact: true }).waitFor();
     const report = await (await request(route + '/expenses', { token: guest.token })).json();
     assert.equal(report.expenses.length, 1);
@@ -44,13 +55,13 @@ async function expensesHistory({ WEB, context, account, request, webLogin }) {
       await page.setViewportSize({ width, height: 900 });
       assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false);
       await page.evaluate(() => window.scrollTo(0, 0));
-      if (process.env.PUBRUSH_SHOTS) await page.screenshot({path: join(process.env.PUBRUSH_SHOTS, `lot4-recap-${width}.png`), fullPage: true});
+      if (process.env.PUBRUSH_SHOTS) await page.screenshot({path: join(process.env.PUBRUSH_SHOTS, `pubrush-lot4-recap-${width}.png`), fullPage: true});
     }
     const guestPage = await guestContext.newPage();
     await guestPage.setViewportSize({ width: 390, height: 844 });
     await guestPage.goto(WEB + '/app/expenses');
     await guestPage.getByText('Tu dois 20,01', { exact: false }).waitFor();
-    if (process.env.PUBRUSH_SHOTS) await guestPage.screenshot({path: join(process.env.PUBRUSH_SHOTS, 'lot4-personal-expenses-390.png'), fullPage: true});
+    if (process.env.PUBRUSH_SHOTS) await guestPage.screenshot({path: join(process.env.PUBRUSH_SHOTS, 'pubrush-lot4-personal-expenses-390.png'), fullPage: true});
     await guestPage.getByRole('link', { name: /Soirée des quais/ }).click();
     guestPage.once('dialog', dialog => dialog.accept());
     await guestPage.getByRole('button', { name: 'Enregistrer le remboursement' }).click();

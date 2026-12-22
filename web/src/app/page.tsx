@@ -1,6 +1,7 @@
 "use client";
 
 import React, { useEffect, useState } from "react";
+import { InstallPubRush } from "@/components/Pwa";
 import { Header } from "@/components/Brand";
 import { readWebSession, type WebUser } from "@/lib/webSession";
 import Link from "next/link";
@@ -91,108 +92,36 @@ export default function Home() {
 
       {/* Navigation */}
       <Header menu={mobileMenuOpen && (
-          <div className={styles.mobileDropdown}>
-            <a 
-              href="#features" 
-              onClick={() => setMobileMenuOpen(false)}
-              className={styles.mobileNavLink}
-            >
-              Fonctionnalités
-            </a>
-            <a 
-              href="#events" 
-              onClick={() => setMobileMenuOpen(false)}
-              className={styles.mobileNavLink}
-            >
-              Événements
-            </a>
-            <a 
-              href="#contact" 
-              onClick={() => setMobileMenuOpen(false)}
-              className={styles.mobileNavLink}
-            >
-              Contact
-            </a>
-            <Link 
-              href="/join" 
-              onClick={() => setMobileMenuOpen(false)}
-              className={styles.mobileNavBtnJoin}
-            >
-              Rejoindre un barathon
-            </Link>
-            {memberUser ? (
-              <>
-                <Link
-                  href="/app"
-                  onClick={() => setMobileMenuOpen(false)}
-                  className={styles.mobileNavLink}
-                >
-                  Mon espace
-                </Link>
-                {memberUser.is_admin && (
-                  <Link
-                    href="/admin"
-                    onClick={() => setMobileMenuOpen(false)}
-                    className={styles.mobileNavLink}
-                  >
-                    Administration
-                  </Link>
-                )}
-              </>
-            ) : (
-              <Link 
-                href="/login" 
-                onClick={() => setMobileMenuOpen(false)}
-                className={styles.mobileNavLink}
-              >
-                Connexion
-              </Link>
-            )}
-            <a 
-              href="#download" 
-              onClick={() => setMobileMenuOpen(false)}
-              className={styles.mobileNavBtnDownload}
-            >
-              Télécharger l’app
-            </a>
+        <nav id="mobile-navigation" aria-label="Navigation principale" className={styles.mobileDropdown}
+          onKeyDown={event => { if (event.key === "Escape") { setMobileMenuOpen(false); document.getElementById("navigation-toggle")?.focus(); } }}>
+          <Link href={memberUser ? "/app" : "/login"} onClick={() => setMobileMenuOpen(false)} className="pr-button pr-primary">
+            <User size={18} aria-hidden />{memberUser ? "Mon espace" : "Connexion"}
+          </Link>
+          <Link href="/join" onClick={() => setMobileMenuOpen(false)} className="pr-button">
+            <KeyRound size={18} aria-hidden />Rejoindre un barathon
+          </Link>
+          <div className={styles.secondaryLinks}>
+            <a href="#features" onClick={() => setMobileMenuOpen(false)} className={styles.mobileNavLink}><Sparkles size={16} aria-hidden />Fonctionnalités</a>
+            <a href="#events" onClick={() => setMobileMenuOpen(false)} className={styles.mobileNavLink}><Calendar size={16} aria-hidden />Événements</a>
+            <a href="#contact" onClick={() => setMobileMenuOpen(false)} className={styles.mobileNavLink}><Mail size={16} aria-hidden />Contact</a>
+            {memberUser?.is_admin && <Link href="/admin" onClick={() => setMobileMenuOpen(false)} className={styles.mobileNavLink}>Administration</Link>}
           </div>
-        )}>
-          {/* Desktop Links */}
-          <div className={styles.desktopLinks}>
-            <a href="#features" className={styles.navLink}>Fonctionnalités</a>
-            <a href="#events" className={styles.navLink}>Événements</a>
-            <a href="#contact" className={styles.navLink}>Contact</a>
-            <Link href="/join" className="pr-button pr-invite">
-              Rejoindre un barathon
-            </Link>
-            {memberUser ? (
-              <>
-                <Link href="/app" className="pr-button">
-                  Mon espace
-                </Link>
-                {memberUser.is_admin && (
-                  <Link href="/admin" className="pr-button">
-                    Administration
-                  </Link>
-                )}
-              </>
-            ) : (
-              <Link href="/login" className="pr-button">
-                Connexion
-              </Link>
-            )}
-            <a href="#download" className="pr-button pr-primary">
-              Télécharger l’app
-            </a>
-          </div>
-
-          {/* Burger Menu Button */}
-          <button
-            onClick={() => setMobileMenuOpen(!mobileMenuOpen)}
-            aria-expanded={mobileMenuOpen} aria-label="Menu" className={styles.burgerBtn}
-          >
-            {mobileMenuOpen ? <X className="w-6 h-6" /> : <Menu className="w-6 h-6" />}
-          </button>
+          <a href="#download" onClick={() => setMobileMenuOpen(false)} className={styles.mobileNavLink}>Télécharger l’app</a>
+        </nav>
+      )}>
+        <nav aria-label="Navigation principale" className={styles.desktopLinks}>
+          <a href="#features" className={styles.navLink}>Fonctionnalités</a>
+          <a href="#events" className={styles.navLink}>Événements</a>
+          <a href="#contact" className={styles.navLink}>Contact</a>
+          {memberUser?.is_admin && <Link href="/admin" className={styles.navLink}>Administration</Link>}
+          {memberUser ? <Link href="/app" className="pr-button pr-primary">Mon espace</Link> : <Link href="/login" className="pr-button pr-primary">Connexion</Link>}
+          <Link href="/join" className="pr-button">Rejoindre un barathon</Link>
+          <a href="#download" className={styles.navLink}>Télécharger l’app</a>
+        </nav>
+        <button id="navigation-toggle" type="button" onClick={() => setMobileMenuOpen(!mobileMenuOpen)}
+          aria-expanded={mobileMenuOpen} aria-controls={mobileMenuOpen ? "mobile-navigation" : undefined} aria-label="Menu" className={styles.burgerBtn}>
+          {mobileMenuOpen ? <X className="w-6 h-6" /> : <Menu className="w-6 h-6" />}
+        </button>
       </Header>
 
       {/* Hero Section */}
@@ -222,6 +151,7 @@ export default function Home() {
 
           {/* Premium Redesigned Download CTAs */}
           <div id="download" className={styles.downloadContainer}>
+            <InstallPubRush />
             <a 
               href="https://apps.apple.com" 
               target="_blank" 
