@@ -8,6 +8,7 @@ metadata:
   namespace: default
 spec:
   schedule: "30 3 * * *" # 03:30 UTC (heures creuses, hors pics TradingSimulator)
+  timeZone: "UTC"
   concurrencyPolicy: Forbid
   successfulJobsHistoryLimit: 3
   failedJobsHistoryLimit: 3

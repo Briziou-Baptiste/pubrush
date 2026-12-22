@@ -100,3 +100,15 @@
 1. **Incident du 19/12** : techniquement réconcilié (archives pré/post chiffrement K3s + dump PG rechiffré présents + sauvegarde fraîche `d8f42a19c7e3` restaurée `EXACT_MATCH=TRUE` + archive `photo-001-*` vérifiée `69/69` SHA-256). Seule reste la **validation humaine** pour supprimer définitivement les 3 dossiers en clair `photo-001-*`.
 2. **Activation automatisation** : valider la création de `pubrush-backup-secrets` (`AGE_RECIPIENT`, `ALERT_WEBHOOK_URL`), l’activation du `CronJob` et le chargement du `launchd` Mac mini (recommander aussi une **2e copie hors Mac** de la clé privée `pubrush-restore.agekey`).
 3. **ORS & Bêta privée** : merger la [PR #28](https://github.com/Briziou-Baptiste/pubrush/pull/28) et donner le Go pour Codex sur Option D.
+
+---
+
+## 8. Suivi PR #29 & travaux différés (22/12)
+
+- **Alignement horaire DST** : `CronJob` en `timeZone: "UTC"` (`03:30 UTC`, soit `04:30 CET` hiver / `05:30 CEST` été) ; `launchd` `com.pubrush.backup-pull` passé de `04:00` à **`06:00` heure locale** (marge garantie **+1 h 30 en hiver**, **+30 min en été**).
+- **Contrôle du premier cycle planifié (23 décembre 2026)** :
+  - `03:30 UTC` (`04:30 CET`) : vérifier le Job planifié `pubrush-db-backup-*` (`kubectl get jobs -n default`).
+  - `06:00 CET` : vérifier la réception sur le Mac mini (`ls -la ~/pubrush-backups/automated/daily/` et `pull.log` / `pull.err.log`).
+- **Travaux différés (hors périmètre immédiat)** :
+  - **Alertes Telegram** : mutualisation avec le canal existant (sans modification de TradingSimulator) pour notifier échecs et absence de sauvegarde récente (> 36 h).
+  - **Seconde copie externe de la clé privée** (`pubrush-restore.agekey`) : sauvegarde hors Mac (support USB/SSD APFS chiffré ou gestionnaire de mots de passe), **jamais sur le VPS**.
