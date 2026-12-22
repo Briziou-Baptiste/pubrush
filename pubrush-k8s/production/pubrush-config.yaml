@@ -1,0 +1,16 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: pubrush-config
+data:
+  DB_PORT: "5432"
+  DB_NAME: "pubrush"
+  DB_USER: "pubrush"
+  SMTP_HOST: "smtp.gmail.com"
+  SMTP_PORT: "587"
+  SMTP_FROM: "noreply@pubrush.com"
+  PHOTO_MYSTERY_ENABLED: "false"
+  PHOTO_MYSTERY_ALLOWLIST: ""
+  # Production uniquement (le défaut dans ../pubrush-config.yaml reste "false").
+  # La clé OPENROUTESERVICE_API_KEY reste gérée exclusivement dans le Secret k8s pubrush-secrets.
+  OPENROUTESERVICE_ENABLED: "true"
