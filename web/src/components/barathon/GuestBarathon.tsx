@@ -4,6 +4,7 @@ import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useSta
 import { flushSync } from "react-dom";
 import dynamic from "next/dynamic";
 import { Brand } from "@/components/Brand";
+import { Rushy } from "@/components/Rushy";
 import Link from "next/link";
 import {
   Beer,
@@ -1358,17 +1359,14 @@ export default function GuestBarathon({ code, initial, onReset, member }: {
             {isTerminal ? (
               <div className="flex flex-col gap-4">
                 <div className="relative overflow-hidden rounded-3xl bg-gradient-to-b from-slate-900 via-slate-900/95 to-slate-950 border border-emerald-500/30 p-6 text-center shadow-2xl">
-                  <div className="w-14 h-14 rounded-2xl bg-emerald-500/15 border border-emerald-500/30 flex items-center justify-center mx-auto mb-3">
-                    <Flag
-                      className="w-7 h-7 text-emerald-400"
-                      aria-hidden="true"
-                    />
+                  <div className="mx-auto mb-2 flex justify-center">
+                    <Rushy state="completed" size={112} animate="cheer" priority />
                   </div>
                   <h1 className="text-2xl font-black text-white text-balance mb-1">
                     Barathon terminé !
                   </h1>
                   <p className="text-sm text-slate-300 text-pretty mb-4">
-                    Le partage GPS et la connexion temps réel ont été arrêtés automatiquement.
+                    Bravo, soirée bouclée ! Le partage GPS et la connexion temps réel ont été arrêtés automatiquement.
                   </p>
                   <div className="inline-flex items-center gap-2 px-4 py-2 rounded-2xl bg-slate-950/70 border border-slate-800 text-xs font-semibold text-amber-300">
                     <CheckCircle2

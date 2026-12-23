@@ -18,6 +18,7 @@ import {
   Users,
 } from "lucide-react";
 import MemberSpace, { type MemberProps } from "@/components/MemberSpace";
+import { Rushy, RushyBanner } from "@/components/Rushy";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
@@ -70,7 +71,7 @@ function useList<K extends keyof Lists>(kind: K, { user, onSessionLost }: Member
       </Button>
     </div>
   ) : data === undefined ? (
-    <p role="status" className="text-sm text-slate-400">Chargement…</p>
+    <RushyBanner state="loading" message="Rushy prépare la suite…" size={44} animate="bob" />
   ) : null;
   return { data, notice };
 }
@@ -113,16 +114,19 @@ function SpotlightActive({
 
       {notice ?? (item ? (
         <>
-          <div className="min-w-0">
-            <h2 className="truncate text-xl font-black tracking-tight text-white sm:text-2xl">
-              {item.name}
-            </h2>
-            <p className="mt-1.5 flex items-center gap-1.5 text-sm text-slate-300">
-              <MapPin size={15} className="shrink-0 text-rose-400" aria-hidden />
-              <span className="truncate">
-                {stop ? `Étape en cours · ${stop.name}` : formatFrDateTime(item.start_datetime)}
-              </span>
-            </p>
+          <div className="flex items-start justify-between gap-3">
+            <div className="min-w-0">
+              <h2 className="truncate text-xl font-black tracking-tight text-white sm:text-2xl">
+                {item.name}
+              </h2>
+              <p className="mt-1.5 flex items-center gap-1.5 text-sm text-slate-300">
+                <MapPin size={15} className="shrink-0 text-rose-400" aria-hidden />
+                <span className="truncate">
+                  {stop ? `Étape en cours · ${stop.name}` : formatFrDateTime(item.start_datetime)}
+                </span>
+              </p>
+            </div>
+            <Rushy state="active" size={64} animate="float" decorative />
           </div>
           <div className="flex flex-wrap items-center gap-2">
             <Button asChild variant="primary" size="sm">
@@ -141,7 +145,7 @@ function SpotlightActive({
           </div>
         </>
       ) : (
-        <p className="text-sm text-slate-400">Aucun barathon en cours.</p>
+        <RushyBanner state="empty" message="Aucun barathon en cours. Rushy s’ennuie un peu…" size={52} />
       ))}
     </section>
   );
@@ -176,20 +180,23 @@ function SpotlightNext({
 
       {notice ?? (item ? (
         <>
-          <div className="min-w-0">
-            <h2 className="truncate text-xl font-black tracking-tight text-white sm:text-2xl">
-              {item.name}
-            </h2>
-            <p className="mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-sm text-slate-300">
-              <span className="inline-flex items-center gap-1">
-                <Route size={14} className="text-violet-400" aria-hidden />
-                {item.stops.length} étape{item.stops.length > 1 ? "s" : ""}
-              </span>
-              <span className="inline-flex items-center gap-1">
-                <Users size={14} className="text-violet-400" aria-hidden />
-                {item.participants_count} participant{item.participants_count > 1 ? "s" : ""}
-              </span>
-            </p>
+          <div className="flex items-start justify-between gap-3">
+            <div className="min-w-0">
+              <h2 className="truncate text-xl font-black tracking-tight text-white sm:text-2xl">
+                {item.name}
+              </h2>
+              <p className="mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-sm text-slate-300">
+                <span className="inline-flex items-center gap-1">
+                  <Route size={14} className="text-violet-400" aria-hidden />
+                  {item.stops.length} étape{item.stops.length > 1 ? "s" : ""}
+                </span>
+                <span className="inline-flex items-center gap-1">
+                  <Users size={14} className="text-violet-400" aria-hidden />
+                  {item.participants_count} participant{item.participants_count > 1 ? "s" : ""}
+                </span>
+              </p>
+            </div>
+            <Rushy state="upcoming" size={64} decorative />
           </div>
           <div className="flex flex-wrap items-center gap-2">
             {isCreator ? (
@@ -208,7 +215,7 @@ function SpotlightNext({
         </>
       ) : (
         <div className="flex flex-wrap items-center justify-between gap-2">
-          <p className="text-sm text-slate-400">Aucun barathon prévu.</p>
+          <RushyBanner state="empty" message="Aucun barathon prévu. Lance la prochaine soirée !" size={48} />
           <Button asChild size="sm" variant="outline">
             <Link href="/app/create">
               <Plus size={14} aria-hidden /> Planifier
@@ -345,7 +352,7 @@ function DashboardContent(props: MemberProps) {
             {pastList.length > 0 && <Badge variant="muted">{pastList.length}</Badge>}
           </div>
           {past.notice ?? (!pastList.length ? (
-            <p className="text-sm text-slate-400">Aucun barathon passé.</p>
+            <RushyBanner state="completed" message="Tes barathons terminés apparaîtront ici." size={48} />
           ) : (
             <>
               <ul className="divide-y divide-slate-800/80">

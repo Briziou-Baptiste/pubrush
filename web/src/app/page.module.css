@@ -50,7 +50,7 @@
 }
 
 .heroTag {
-  @apply inline-flex items-center gap-2 px-3 py-1.5 rounded-full bg-slate-900 border border-slate-800 text-slate-300 text-xs font-semibold tracking-wide mb-6;
+  @apply inline-flex items-center gap-2 px-3 py-1.5 rounded-full bg-slate-900 border border-slate-800 text-slate-300 text-xs font-semibold tracking-wide;
 }
 
 .heroTitle {
@@ -58,7 +58,7 @@
 }
 
 .heroTitleGradient {
-  @apply bg-gradient-to-r from-rose-500 via-pink-500 to-violet-500 bg-clip-text text-transparent;
+  @apply bg-gradient-to-r from-[#EC4899] via-[#A855F7] to-[#7C3AED] bg-clip-text text-transparent;
 }
 
 .heroDesc {

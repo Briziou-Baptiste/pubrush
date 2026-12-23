@@ -3,6 +3,7 @@
 import React, { useEffect, useState } from "react";
 import { useRouter } from "next/navigation";
 import { PublicForm } from "@/components/Brand";
+import { Rushy } from "@/components/Rushy";
 import { ArrowRight, KeyRound, PartyPopper } from "lucide-react";
 import { readWebSession } from "@/lib/webSession";
 import { normalizeJoinCode } from "@/lib/barathon/types";
@@ -33,14 +34,18 @@ export default function JoinByCodePage() {
 
   return (
     <PublicForm member={member}>
-          <div className="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-amber-500/10 border border-amber-500/20 text-amber-400 text-xs font-semibold mb-4">
-            <PartyPopper className="w-3.5 h-3.5" aria-hidden="true" />
-            <span>Rejoindre un barathon</span>
+          <div className="mb-4 flex items-center gap-3">
+            <Rushy state="invite" size={62} animate="wave" priority />
+            <div>
+              <div className="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-[#FBBF24]/10 border border-[#FBBF24]/25 text-[#FBBF24] text-xs font-semibold mb-1">
+                <PartyPopper className="w-3.5 h-3.5" aria-hidden="true" />
+                <span>Rejoindre un barathon</span>
+              </div>
+              <h1 className="text-xl font-black text-white tracking-tight text-balance">
+                Entre ton code d&apos;invitation
+              </h1>
+            </div>
           </div>
-
-          <h1 className="text-2xl font-black text-white tracking-tight text-balance mb-2">
-            Entre ton code d&apos;invitation
-          </h1>
           <p className="text-sm text-slate-400 text-pretty mb-6">
             Saisis le code de l’organisateur pour vérifier l’invitation avant de rejoindre la soirée.
           </p>

@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" role="img" aria-label="PR">
+  <defs>
+    <linearGradient id="pr-bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#EC4899" />
+      <stop offset="55%" stop-color="#A855F7" />
+      <stop offset="100%" stop-color="#7C3AED" />
+    </linearGradient>
+  </defs>
+  <rect width="128" height="128" rx="30" fill="url(#pr-bg)" />
+  <g transform="skewX(-10) translate(14, 0)">
+    <text x="15" y="84" font-family="'Baloo 2', 'Fredoka', 'Nunito', 'Arial Rounded MT Bold', system-ui, sans-serif" font-size="70" font-weight="800" letter-spacing="-4">
+      <tspan fill="#F8FAFC">PR</tspan>
+    </text>
+  </g>
+  <path d="M22 98 C 52 90, 82 91, 108 97 L 104 105 C 80 99, 54 99, 25 106 Z" fill="#F8FAFC" opacity="0.95" />
+</svg>

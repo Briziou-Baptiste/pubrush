@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 360 112" width="360" height="112" role="img" aria-label="PubRush">
+  <defs>
+    <linearGradient id="pr-rush-grad-l" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#EC4899" />
+      <stop offset="100%" stop-color="#7C3AED" />
+    </linearGradient>
+  </defs>
+  <g transform="skewX(-8) translate(16, 0)">
+    <text x="6" y="76" font-family="'Baloo 2', 'Fredoka', 'Nunito', 'Arial Rounded MT Bold', system-ui, sans-serif" font-size="78" font-weight="800" letter-spacing="-2.5">
+      <tspan fill="#020617">Pub</tspan><tspan fill="url(#pr-rush-grad-l)">Rush</tspan>
+    </text>
+  </g>
+  <path d="M138 92 C 195 79, 275 81, 336 90 L 331 99 C 272 91, 198 89, 141 100 Z" fill="url(#pr-rush-grad-l)" />
+</svg>

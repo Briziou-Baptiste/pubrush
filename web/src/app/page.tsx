@@ -3,6 +3,7 @@
 import React, { useEffect, useState } from "react";
 import { InstallPubRush } from "@/components/Pwa";
 import { Header } from "@/components/Brand";
+import { Rushy } from "@/components/Rushy";
 import { readWebSession, type WebUser } from "@/lib/webSession";
 import Link from "next/link";
 import { 
@@ -127,9 +128,12 @@ export default function Home() {
       {/* Hero Section */}
       <section id="hero" className={styles.heroSection}>
         <div className={styles.heroLeft}>
-          <div className={styles.heroTag}>
-            <Sparkles className="w-3.5 h-3.5 text-rose-500 animate-pulse" />
-            Planifiez, explorez, partagez
+          <div className="mb-3 flex max-w-full flex-wrap items-center justify-center gap-2.5 lg:justify-start">
+            <Rushy state="hero" size={54} animate="float" priority />
+            <div className={`${styles.heroTag} max-w-full whitespace-normal text-center`}>
+              <Sparkles className="w-3.5 h-3.5 shrink-0 text-[#EC4899]" aria-hidden="true" />
+              <span>Organise • Vis • Partage tes barathons</span>
+            </div>
           </div>
           
           <h1 className={styles.heroTitle}>

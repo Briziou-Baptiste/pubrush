@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 180 68" width="180" height="68" role="img" aria-label="Rushy">
+  <g transform="skewX(-8) translate(10, 0)">
+    <text x="4" y="48" font-family="'Baloo 2', 'Fredoka', 'Nunito', 'Arial Rounded MT Bold', system-ui, sans-serif" font-size="48" font-weight="800" fill="#F8FAFC" letter-spacing="-1">Rushy</text>
+  </g>
+  <path d="M12 58 C 52 48, 98 48, 152 54 L 148 61 C 96 56, 54 56, 15 65 Z" fill="#EC4899" />
+</svg>

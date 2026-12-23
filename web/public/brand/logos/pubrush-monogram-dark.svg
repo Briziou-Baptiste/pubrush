@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" role="img" aria-label="PR">
+  <defs>
+    <linearGradient id="pr-mono-swoosh" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#F8FAFC" />
+      <stop offset="100%" stop-color="#EC4899" />
+    </linearGradient>
+  </defs>
+  <g transform="skewX(-10) translate(14, 0)">
+    <text x="15" y="84" font-family="'Baloo 2', 'Fredoka', 'Nunito', 'Arial Rounded MT Bold', system-ui, sans-serif" font-size="70" font-weight="800" letter-spacing="-4">
+      <tspan fill="#F8FAFC">P</tspan><tspan fill="#EC4899">R</tspan>
+    </text>
+  </g>
+  <path d="M22 98 C 52 90, 82 91, 108 97 L 104 105 C 80 99, 54 99, 25 106 Z" fill="url(#pr-mono-swoosh)" />
+</svg>
