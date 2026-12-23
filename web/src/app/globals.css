@@ -1,4 +1,5 @@
 @import "tailwindcss";
+@import "../generated/brandTokens.css";
 
 /* Typographies officielles embarquées localement (SIL OFL 1.1, aucune dépendance réseau) */
 @font-face {
@@ -31,17 +32,6 @@
 }
 
 :root {
-  --background: #020617;
-  --foreground: #f8fafc;
-  --surface: #0f172a;
-  --surface-elevated: #141928;
-  --border: #1e293b;
-  --accent-rose: #ec4899;
-  --accent-violet: #7c3aed;
-  --accent-yellow: #fbbf24;
-  --text-muted: #94a3b8;
-  --font-display: "Baloo 2", "Fredoka", "Nunito", "Arial Rounded MT Bold", system-ui, sans-serif;
-  --font-geist-sans: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
   --font-geist-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
 }
 

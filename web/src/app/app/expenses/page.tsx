@@ -4,7 +4,7 @@ import { useEffect, useState } from "react";
 import Link from "next/link";
 import { ChevronRight } from "lucide-react";
 import MemberSpace, { type MemberProps } from "@/components/MemberSpace";
-import { Rushy, RushyBanner } from "@/components/Rushy";
+import { RUSHY_STATES, Rushy, RushyBanner } from "@/components/Rushy";
 import { Button } from "@/components/ui/button";
 import { request } from "@/lib/barathon/member";
 import { euros, type PersonalBalance } from "@/lib/barathon/expenses";
@@ -32,7 +32,7 @@ function Balances({ onSessionLost }: MemberProps) {
       <Rushy state="expenses" size={56} priority />
       <div>
         <h1 className="pr-title">Mes dépenses</h1>
-        <p className="text-sm text-slate-400">Les comptes sont clairs, sans prise de tête.</p>
+        <p className="text-sm text-slate-400">{RUSHY_STATES.expenses.copy}</p>
       </div>
     </div>
     <section className="pr-card grid gap-3"><h2 className="text-lg font-bold">Dettes et créances</h2>

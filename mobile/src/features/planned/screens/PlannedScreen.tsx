@@ -207,6 +207,9 @@ export default function PlannedScreen() {
         ) : (
           <FlatList
             data={barathons}
+            ListHeaderComponent={barathons.length > 0 ? (
+              <Rushy state="upcoming" size={64} decorative style={{ alignSelf: 'center', marginBottom: 8 }} />
+            ) : undefined}
             extraData={{ deletingBarathonId, currentUserId }}
             refreshing={loading}
             onRefresh={() => void loadData()}
@@ -229,7 +232,7 @@ export default function PlannedScreen() {
              )}
             ListEmptyComponent={
               <View style={styles.emptyState}>
-                <Rushy state="upcoming" size={112} decorative style={{ marginBottom: 8 }} />
+                <Rushy state="empty" size={112} decorative style={{ marginBottom: 8 }} />
                 <Text style={styles.emptyStateTitle}>Aucun barathon prévu</Text>
                 <Text style={styles.emptyStateText}>
                   Rushy s’ennuie un peu… Planifie ta prochaine soirée !

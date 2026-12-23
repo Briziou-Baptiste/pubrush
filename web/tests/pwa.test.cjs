@@ -6,7 +6,7 @@ const vm = require('node:vm');
 
 const worker = readFileSync(resolve(__dirname, '../public/sw.js'), 'utf8');
 
-test('PWA worker intercepts only same-origin GET navigations and stores no response', async () => {
+test('PWA keeps private navigations network-only and excludes API requests', async () => {
   const listeners = {};
   const requests = [];
   const network = new Response('online');

@@ -1,92 +1,16 @@
 import Image from "next/image";
+import { BRAND_TOKENS, RUSHY_TOKEN_STATES } from "../generated/brandTokens";
 
-export type RushyState =
-  | "hero"
-  | "loading"
-  | "searching"
-  | "upcoming"
-  | "active"
-  | "completed"
-  | "empty"
-  | "not-found"
-  | "offline"
-  | "invite"
-  | "expenses";
+export type RushyState = "hero" | keyof typeof RUSHY_TOKEN_STATES;
 
-export type RushyMeta = {
-  src: string;
-  alt: string;
-  copy: string;
-  label: string;
-};
-
-export const RUSHY_STATES: Record<RushyState, RushyMeta> = {
+export const RUSHY_STATES = {
   hero: {
-    src: "/brand/rushy/rushy-hero.webp",
+    file: "rushy-hero",
     alt: "Rushy, la mascotte officielle de PubRush, court avec ses lunettes de soleil",
-    copy: "Organise • Vis • Partage tes barathons",
-    label: "Rushy",
+    copy: BRAND_TOKENS.tagline,
+    label: BRAND_TOKENS.mascot,
   },
-  loading: {
-    src: "/brand/rushy/rushy-loading.webp",
-    alt: "Rushy court en regardant sa montre",
-    copy: "Rushy prépare la suite…",
-    label: "Chargement",
-  },
-  searching: {
-    src: "/brand/rushy/rushy-searching.webp",
-    alt: "Rushy consulte une carte avec un repère rose",
-    copy: "On repère les meilleurs spots autour de toi.",
-    label: "Recherche de bars",
-  },
-  upcoming: {
-    src: "/brand/rushy/rushy-upcoming.webp",
-    alt: "Rushy porte sa casquette rose et son sac violet, prêt à partir",
-    copy: "Tout est prêt pour le départ !",
-    label: "Barathon à venir",
-  },
-  active: {
-    src: "/brand/rushy/rushy-active.webp",
-    alt: "Rushy court à toute allure avec ses lunettes de soleil",
-    copy: "C’est parti ! Profite de chaque étape.",
-    label: "Barathon en cours",
-  },
-  completed: {
-    src: "/brand/rushy/rushy-completed.webp",
-    alt: "Rushy saute de joie en levant son verre",
-    copy: "Bravo, barathon terminé !",
-    label: "Barathon terminé",
-  },
-  empty: {
-    src: "/brand/rushy/rushy-empty.webp",
-    alt: "Rushy fait une sieste sur un pouf violet",
-    copy: "Rushy s’ennuie un peu… Lance un barathon !",
-    label: "Aucun barathon",
-  },
-  "not-found": {
-    src: "/brand/rushy/rushy-not-found.webp",
-    alt: "Rushy hésite devant un panneau 404",
-    copy: "Oups, cette étape est introuvable.",
-    label: "Erreur 404",
-  },
-  offline: {
-    src: "/brand/rushy/rushy-offline.webp",
-    alt: "Rushy regarde son téléphone hors ligne",
-    copy: "Connexion perdue. Rushy garde le cap dès qu’elle revient.",
-    label: "Hors ligne",
-  },
-  invite: {
-    src: "/brand/rushy/rushy-invite.webp",
-    alt: "Rushy fait signe de la main pour inviter ses amis",
-    copy: "Ramène ta bande, la soirée commence ici !",
-    label: "Invitation",
-  },
-  expenses: {
-    src: "/brand/rushy/rushy-expenses.webp",
-    alt: "Rushy pointe une calculatrice violette affichant le symbole euro",
-    copy: "Les comptes sont clairs, sans prise de tête.",
-    label: "Dépenses",
-  },
+  ...RUSHY_TOKEN_STATES,
 };
 
 export type RushyAnimation = "none" | "bob" | "float" | "cheer" | "wave";
@@ -117,7 +41,7 @@ export function Rushy({
   const meta = RUSHY_STATES[state];
   return (
     <Image
-      src={meta.src}
+      src={`/brand/rushy/${meta.file}.webp`}
       alt={decorative ? "" : meta.alt}
       width={size}
       height={size}

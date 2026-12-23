@@ -65,28 +65,23 @@ export function Rushy({
   style?: StyleProp<ImageStyle>;
 }) {
   const translateY = useRef(new Animated.Value(0)).current;
-  const [reduceMotion, setReduceMotion] = useState(false);
+  const [reduceMotion, setReduceMotion] = useState(true);
 
   useEffect(() => {
-    let mounted = true;
+    let acceptInitial = true;
+    const subscription = AccessibilityInfo.addEventListener('reduceMotionChanged', enabled => {
+      acceptInitial = false;
+      setReduceMotion(enabled);
+    });
     AccessibilityInfo.isReduceMotionEnabled()
-      .then((enabled) => {
-        if (mounted) setReduceMotion(Boolean(enabled));
+      .then(enabled => {
+        if (acceptInitial) setReduceMotion(enabled);
       })
-      .catch(() => {
-        // Leave default false if unavailable.
-      });
-
-    const subscription = AccessibilityInfo.addEventListener(
-      'reduceMotionChanged',
-      (enabled) => {
-        if (mounted) setReduceMotion(Boolean(enabled));
-      }
-    );
+      .catch(() => { /* Keep the illustration static if the preference is unknown. */ });
 
     return () => {
-      mounted = false;
-      subscription?.remove();
+      acceptInitial = false;
+      subscription.remove();
     };
   }, []);
 

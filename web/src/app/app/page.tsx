@@ -71,7 +71,7 @@ function useList<K extends keyof Lists>(kind: K, { user, onSessionLost }: Member
       </Button>
     </div>
   ) : data === undefined ? (
-    <RushyBanner state="loading" message="Rushy prépare la suite…" size={44} animate="bob" />
+    <RushyBanner state="loading" size={44} animate="bob" />
   ) : null;
   return { data, notice };
 }

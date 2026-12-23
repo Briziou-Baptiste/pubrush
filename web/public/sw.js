@@ -1,5 +1,5 @@
 // Cache ONLY immutable public brand assets (never API responses, sessions, credentials or private data).
-const BRAND_CACHE = 'pubrush-brand-v1';
+const BRAND_CACHE = 'pubrush-brand-v2';
 const PUBLIC_BRAND_ASSETS = [
   '/brand/rushy/rushy-offline.webp',
   '/brand/rushy/rushy-hero.webp',
@@ -8,10 +8,11 @@ const PUBLIC_BRAND_ASSETS = [
 ];
 
 self.addEventListener('install', event => {
-  event.waitUntil(
-    caches.open(BRAND_CACHE).then(cache => cache.addAll(PUBLIC_BRAND_ASSETS)).catch(() => {})
-  );
-  self.skipWaiting();
+  // An incomplete installation must leave the previous worker in control.
+  const requests = PUBLIC_BRAND_ASSETS.map(path => new Request(path, {
+    credentials: 'omit', redirect: 'error', cache: 'reload',
+  }));
+  event.waitUntil(caches.open(BRAND_CACHE).then(cache => cache.addAll(requests)));
 });
 
 self.addEventListener('activate', event => {
@@ -28,15 +29,9 @@ self.addEventListener('fetch', event => {
   if (request.method !== 'GET' || url.origin !== self.location.origin) return;
 
   // Serve strictly allow-listed public static brand assets from cache first.
-  if (PUBLIC_BRAND_ASSETS.includes(url.pathname)) {
+  if (!url.search && PUBLIC_BRAND_ASSETS.includes(url.pathname)) {
     event.respondWith(
-      caches.match(url.pathname).then(cached => cached || fetch(request).then(res => {
-        if (res.ok) {
-          const copy = res.clone();
-          void caches.open(BRAND_CACHE).then(c => c.put(url.pathname, copy));
-        }
-        return res;
-      }))
+      caches.match(request, { cacheName: BRAND_CACHE }).then(cached => cached || fetch(request))
     );
     return;
   }

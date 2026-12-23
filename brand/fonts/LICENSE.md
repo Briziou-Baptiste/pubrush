@@ -1,6 +1,6 @@
-# Licences des typographies embarquées
+# Polices distribuées sous SIL Open Font License 1.1
 
-- **Baloo 2** (`baloo-2-latin-800.woff2`) — Copyright Ek Type, sous licence **SIL Open Font License 1.1** (`@fontsource/baloo-2`).
-- **Inter** (`inter-latin-400.woff2`, `inter-latin-600.woff2`, `inter-latin-700.woff2`) — Copyright Rasmus Andersson, sous licence **SIL Open Font License 1.1** (`@fontsource/inter`).
+- Baloo 2 Latin 800, @fontsource/baloo-2 — [Copyright 2019 The Baloo 2 Project Authors et licence complète](Baloo2-OFL.txt)
+- Inter Latin 400, 600 et 700, @fontsource/inter — [Copyright 2020 The Inter Project Authors et licence complète](Inter-OFL.txt)
 
-Toutes les polices sont servies localement sans aucune dépendance réseau externe.
+Les textes originaux proviennent de Google Fonts, dossiers [baloo2](https://github.com/google/fonts/tree/main/ofl/baloo2) et [inter](https://github.com/google/fonts/tree/main/ofl/inter). Le script de synchronisation les distribue avec les fichiers WOFF2 dans `web/public/fonts/`.

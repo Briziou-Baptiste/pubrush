@@ -75,6 +75,7 @@ syncDir(path.join(BRAND, "logos"), path.join(ROOT, "web/public/brand/logos"), ".
 
 // 3. Embedded SIL OFL 1.1 fonts (no external network dependency)
 syncDir(path.join(BRAND, "fonts"), path.join(ROOT, "web/public/fonts"), ".woff2");
+syncDir(path.join(BRAND, "fonts"), path.join(ROOT, "web/public/fonts"), "-OFL.txt");
 
 // 4. Web icons & PWA
 const ICONS = path.join(BRAND, "icons");
@@ -108,6 +109,23 @@ export const RUSHY_TOKEN_STATES = BRAND_TOKENS.rushyStates;
 `;
 syncText(generatedTs, path.join(ROOT, "web/src/generated/brandTokens.ts"));
 syncText(generatedTs, path.join(ROOT, "mobile/src/generated/brandTokens.ts"));
+
+const generatedCss = `/* Generated from brand/tokens.json by sync-brand-assets.mjs. */
+:root {
+  --background: ${tokens.colors.night};
+  --foreground: ${tokens.colors.ivory};
+  --surface: ${tokens.colors.surface};
+  --surface-elevated: ${tokens.colors.surfaceElevated};
+  --border: ${tokens.colors.border};
+  --accent-rose: ${tokens.colors.rose};
+  --accent-violet: ${tokens.colors.violet};
+  --accent-yellow: ${tokens.colors.yellow};
+  --text-muted: ${tokens.colors.gray};
+  --font-display: "${tokens.typography.display}", "Fredoka", "Nunito", "Arial Rounded MT Bold", system-ui, sans-serif;
+  --font-geist-sans: "${tokens.typography.body}", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+}
+`;
+syncText(generatedCss, path.join(ROOT, "web/src/generated/brandTokens.css"));
 
 if (CHECK) {
   if (drift.length > 0) {
