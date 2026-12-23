@@ -14,6 +14,7 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { Header } from "./Brand";
+import { RushyBanner } from "./Rushy";
 
 const desktopPrimaryLinks = [
   { href: "/app", label: "Accueil", icon: House },
@@ -174,7 +175,7 @@ export default function MemberSpace({ children }: { children: (props: MemberProp
               </button>
             </>
           ) : (
-            <p role="status" className="text-sm text-slate-300">Chargement de ton espace…</p>
+            <RushyBanner state="loading" message="Rushy ouvre ton espace…" size={56} animate="bob" className="py-6" />
           )}
         </main>
       )}

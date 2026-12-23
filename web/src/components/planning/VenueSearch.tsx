@@ -13,6 +13,7 @@ import {
   X,
 } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
+import { Rushy, RushyBanner } from "@/components/Rushy";
 import { Button } from "@/components/ui/button";
 import {
   DEFAULT_RADIUS_MINUTES,
@@ -573,7 +574,10 @@ export default function VenueSearch({
   return (
     <section className="pr-card flex flex-col gap-3">
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <h2 className="text-base font-bold text-white">Rechercher des bars</h2>
+        <div className="flex items-center gap-2">
+          <Rushy state="searching" size={38} decorative />
+          <h2 className="text-base font-bold text-white">Rechercher des bars</h2>
+        </div>
         {activeCity && (
           <Badge variant="muted" className="gap-1 text-[11px]">
             <MapPin className="size-3 text-rose-400" aria-hidden />
@@ -844,9 +848,11 @@ export default function VenueSearch({
         </p>
       )}
       {visibleSearched && !visibleResults.length && !visibleProviderNotice && (
-        <p className="text-xs text-slate-400">
-          Aucun bar trouvé. Essaie d’élargir le rayon, de déplacer la carte ou de changer de mot-clé.
-        </p>
+        <RushyBanner
+          state="searching"
+          size={44}
+          message="Aucun bar trouvé. Essaie d’élargir le rayon, de déplacer la carte ou de changer de mot-clé."
+        />
       )}
 
       {suggesting && visibleResults.length > 0 && (

@@ -1,7 +1,7 @@
 const {test}=require('node:test'), assert=require('node:assert/strict'), fs=require('node:fs'), path=require('node:path'), Module=require('node:module'), ts=require('typescript'), React=require('react');
 const {BaseRouter}=require('expo-router/build/react-navigation/routers/BaseRouter');
 const src=path.resolve(__dirname,'../src');
-function load(relative,mocks={}) { const file=path.resolve(src,relative), mod=new Module(file,module); mod.paths=module.paths; mod.require=n=>{if (n === '../../admissions/AdmissionControls') return { __esModule: true, default: () => null, AdmissionModePicker: () => null, AdmissionButton: () => null }; if(Object.hasOwn(mocks,n))return mocks[n]; if(n.startsWith('.')) {let f=path.resolve(path.dirname(file),n); let ext=['.ts','.tsx'].find(x=>fs.existsSync(f+x)); if(ext)return load(path.relative(src,f+ext),mocks);} return require(n);}; mod._compile(ts.transpileModule(fs.readFileSync(file,'utf8'),{compilerOptions:{module:ts.ModuleKind.CommonJS,jsx:ts.JsxEmit.ReactJSX,esModuleInterop:true}}).outputText,file); return mod.exports; }
+function load(relative,mocks={}) { const file=path.resolve(src,relative), mod=new Module(file,module); mod.paths=module.paths; mod.require=n=>{if (n === '../../admissions/AdmissionControls') return { __esModule: true, default: () => null, AdmissionModePicker: () => null, AdmissionButton: () => null }; if(Object.hasOwn(mocks,n))return mocks[n]; if(n.endsWith('.png'))return n; if(n.startsWith('.')) {let f=path.resolve(path.dirname(file),n); let ext=['.ts','.tsx'].find(x=>fs.existsSync(f+x)); if(ext)return load(path.relative(src,f+ext),mocks);} return require(n);}; mod._compile(ts.transpileModule(fs.readFileSync(file,'utf8'),{compilerOptions:{module:ts.ModuleKind.CommonJS,jsx:ts.JsxEmit.ReactJSX,esModuleInterop:true}}).outputText,file); return mod.exports; }
 function find(n,p) {if(!n||typeof n!=='object')return []; return [...(p(n)?[n]:[]),...React.Children.toArray(n.props?.children).flatMap(c=>find(c,p))];}
 class Unknown extends Error {}
 function screen(create) {
@@ -59,5 +59,67 @@ test('planned screen refresh on focus exposes the newly created barathon', async
   }).default;
   const render=()=>{cursor=refCursor=0;tree=Component();};render();focus();await Promise.resolve();await Promise.resolve();render();
   assert.equal(calls,1);assert.deepEqual(find(tree,x=>x.type==='FlatList')[0].props.data,[item]);
+  const list = find(tree, node => node.type === 'FlatList')[0].props;
+  assert.equal(list.ListHeaderComponent.props.state, 'upcoming');
+  assert.equal(list.ListEmptyComponent.props.children[0].props.state, 'empty');
   focus();await Promise.resolve();await Promise.resolve();render();assert.equal(calls,2);
+});
+
+test('Rushy stays static until motion is allowed and ignores stale initial preferences', async () => {
+  const effects = [];
+  let preference, listener, resolveInitial;
+  const initial = new Promise(resolve => { resolveInitial = resolve; });
+  const hooks = {
+    ...React,
+    useEffect: effect => effects.push(effect),
+    useRef: current => ({ current }),
+    useState(value) {
+      preference ??= value;
+      return [preference, enabled => { preference = enabled; }];
+    },
+  };
+  let running = false;
+  const native = {
+    StyleSheet: { create: styles => styles },
+    Image: 'Image',
+    AccessibilityInfo: {
+      isReduceMotionEnabled: () => initial,
+      addEventListener(event, callback) {
+        assert.equal(event, 'reduceMotionChanged');
+        listener = callback;
+        return { remove() { listener = null; } };
+      },
+    },
+    Animated: {
+      View: 'AnimatedView',
+      Value: class { setValue() {} },
+      timing() {},
+      sequence() {},
+      loop: () => ({ start() { running = true; }, stop() { running = false; } }),
+    },
+    Easing: { inOut() {} },
+  };
+  const { Rushy } = load('components/Rushy.tsx', { react: hooks, 'react-native': native });
+  const render = () => {
+    effects.length = 0;
+    return Rushy({ state: 'loading', animate: 'bob' });
+  };
+  assert.equal(render().type, 'Image');
+  const unsubscribe = effects[0]();
+  effects[1]();
+  assert.equal(running, false);
+  listener(true);
+  resolveInitial(false);
+  await initial;
+  assert.equal(render().type, 'Image');
+  listener(false);
+  assert.equal(render().type, 'AnimatedView');
+  const stop = effects[1]();
+  assert.equal(running, true);
+  listener(true);
+  stop();
+  assert.equal(render().type, 'Image');
+  assert.equal(running, false);
+  unsubscribe();
+  assert.equal(listener, null);
 });

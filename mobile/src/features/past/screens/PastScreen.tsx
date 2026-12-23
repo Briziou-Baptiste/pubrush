@@ -1,5 +1,6 @@
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { router, useFocusEffect } from 'expo-router';
+import { Rushy, RushyBanner } from '../../../components/Rushy';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   ActivityIndicator,
@@ -83,7 +84,7 @@ export default function PastScreen() {
 
         {loading ? (
           <View style={styles.centerState}>
-            <ActivityIndicator size="large" />
+            <RushyBanner state="loading" size={88} animate="bob" message="Rushy ouvre ton historique…" />
           </View>
         ) : (
           <FlatList
@@ -104,9 +105,10 @@ export default function PastScreen() {
             )}
             ListEmptyComponent={
               <View style={styles.emptyState}>
+                <Rushy state="empty" size={112} decorative style={{ marginBottom: 8 }} />
                 <Text style={styles.emptyStateTitle}>Aucun barathon passé</Text>
                 <Text style={styles.emptyStateText}>
-                  Les anciens barathons apparaîtront ici.
+                  Tes barathons terminés apparaîtront ici.
                 </Text>
               </View>
             }

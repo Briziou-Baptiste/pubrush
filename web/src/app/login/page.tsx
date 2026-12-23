@@ -4,6 +4,7 @@ import React, { useState, useEffect } from "react";
 import { useRouter } from "next/navigation";
 import Footer from "@/components/Footer";
 import { PublicForm } from "@/components/Brand";
+import { Rushy } from "@/components/Rushy";
 import { Mail, Lock, ShieldAlert, User, Sparkles, Eye, EyeOff } from "lucide-react";
 import { api } from "../admin/api";
 import { WebApiError } from "@/lib/webSession";
@@ -88,8 +89,13 @@ export default function LoginRegister() {
 
   return (
     <PublicForm login footer={<Footer />}>
-      <p className="pr-kicker">Espace personnel</p>
-      <h1 className="pr-title mt-2 mb-6">{activeTab === "login" ? "Connexion" : "Inscription"}</h1>
+      <div className="mb-5 flex items-center gap-3">
+        <Rushy state={activeTab === "login" ? "hero" : "invite"} size={58} animate="float" priority />
+        <div>
+          <p className="pr-kicker">Espace personnel</p>
+          <h1 className="pr-title mt-0.5">{activeTab === "login" ? "Connexion" : "Inscription"}</h1>
+        </div>
+      </div>
           {/* Tabs header */}
           <div className={styles.tabs}>
             <button

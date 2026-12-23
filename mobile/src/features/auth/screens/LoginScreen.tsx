@@ -1,5 +1,6 @@
 import { Link, router } from 'expo-router';
 import { replaceRootRoute } from '../../../lib/navigation';
+import { Rushy } from '../../../components/Rushy';
 //
 //  HomeScreen.tsx
 //  
@@ -82,14 +83,10 @@ export default function LoginScreen() {
         >
           <View style={styles.container}>
             <View style={styles.header}>
-              <Image
-                source={require('../../../../assets/images/logo.png')}
-                style={styles.logo}
-                resizeMode="contain"
-              />
+              <Rushy state="hero" size={96} animate="float" decorative />
               <Text style={styles.brand}>PubRush</Text>
               <Text style={styles.subtitle}>
-                Connecte-toi pour retrouver tes tournées
+                Organise • Vis • Partage tes barathons
               </Text>
             </View>
 

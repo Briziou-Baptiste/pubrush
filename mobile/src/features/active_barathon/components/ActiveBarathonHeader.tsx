@@ -1,6 +1,7 @@
 import { memo } from 'react';
 import { Alert, Text, TouchableOpacity, View } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
+import { Rushy } from '../../../components/Rushy';
 
 import { styles } from '../styles/activeBarathon.styles';
 import { formatRemainingTime, getTimerTone } from '../utils/activeBarathon.timer';
@@ -64,6 +65,7 @@ function ActiveBarathonHeader({
     <View style={styles.headerCard}>
       {/* Ligne du haut : Titre + Actions */}
       <View style={styles.headerTopRow}>
+        <Rushy state={isSousSolMode ? 'offline' : 'active'} size={36} decorative />
         <View style={styles.headerTextBlock}>
           <Text style={styles.title} numberOfLines={1}>
             {title}

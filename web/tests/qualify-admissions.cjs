@@ -114,6 +114,11 @@ async function loopbackEdge() {
   }
 
   edge = https.createServer({ key: readFileSync(key), cert: readFileSync(cert) }, (req, res) => {
+    if (req.url === '/previous-sw.js') {
+      res.writeHead(200, { 'Content-Type': 'application/javascript', 'Cache-Control': 'no-store' });
+      res.end("self.addEventListener('install', event => event.waitUntil(caches.open('pubrush-brand-v1')));");
+      return;
+    }
     const proxy = upstream(req);
     proxy.on('response', answer => { res.writeHead(answer.statusCode, answer.headers); answer.pipe(res); });
     proxy.on('error', () => { if (!res.headersSent) res.writeHead(502); res.end(); });
@@ -418,9 +423,14 @@ async function main() {
     finally { await browser.close(); }
     return;
   }
-  await qualifyPrivateBeta();
-  phase = 'installation PWA et perte de connexion';
-  await require('./pwa-browser.cjs').qualifyPwa({ WEB, browser, account, webLogin });
+  try {
+    await qualifyPrivateBeta();
+    phase = 'installation PWA et perte de connexion';
+    await require('./pwa-browser.cjs').qualifyPwa({ WEB, browser, account, webLogin });
+  } catch (error) {
+    await browser.close();
+    throw error;
+  }
   await qualifyRouting();
   phase = "recette membre et file d’admission temps réel";
   const recipeHost = await account('RecipeHost');
@@ -687,7 +697,7 @@ async function main() {
 
 main().catch(failure => {
   // Avoid printing Playwright request details, which may contain a session token or short ticket.
-  const location = failure.stack?.split('\n').find(line => /(?:member-space|planning|active|qualify-admissions)\.cjs:\d+/.test(line));
+  const location = failure.stack?.split('\n').find(line => /(?:member-space|planning|active|pwa-browser|qualify-admissions)\.cjs:\d+/.test(line));
   console.error(phase, failure.name, failure.message.split('\n')[0], location?.trim() ?? '');
   process.exitCode = 1;
 }).finally(stop);

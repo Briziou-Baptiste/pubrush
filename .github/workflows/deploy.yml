@@ -135,6 +135,9 @@ jobs:
           cd mobile
           npm ci --legacy-peer-deps --ignore-scripts
 
+      - name: Vérifier la synchronisation des ressources de marque
+        run: node scripts/sync-brand-assets.mjs --check
+
       - name: Valider les types TypeScript mobile
         run: |
           cd mobile

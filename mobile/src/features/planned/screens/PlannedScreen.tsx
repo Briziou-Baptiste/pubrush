@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { router, useFocusEffect } from 'expo-router';
+import { Rushy, RushyBanner } from '../../../components/Rushy';
 import {
   ActivityIndicator,
   Alert,
@@ -201,11 +202,14 @@ export default function PlannedScreen() {
 
         {loading ? (
           <View style={styles.centerState}>
-            <ActivityIndicator size="large" />
+            <RushyBanner state="loading" size={88} animate="bob" message="Rushy récupère tes barathons…" />
           </View>
         ) : (
           <FlatList
             data={barathons}
+            ListHeaderComponent={barathons.length > 0 ? (
+              <Rushy state="upcoming" size={64} decorative style={{ alignSelf: 'center', marginBottom: 8 }} />
+            ) : undefined}
             extraData={{ deletingBarathonId, currentUserId }}
             refreshing={loading}
             onRefresh={() => void loadData()}
@@ -228,9 +232,10 @@ export default function PlannedScreen() {
              )}
             ListEmptyComponent={
               <View style={styles.emptyState}>
+                <Rushy state="empty" size={112} decorative style={{ marginBottom: 8 }} />
                 <Text style={styles.emptyStateTitle}>Aucun barathon prévu</Text>
                 <Text style={styles.emptyStateText}>
-                  Les prochains barathons apparaîtront ici.
+                  Rushy s’ennuie un peu… Planifie ta prochaine soirée !
                 </Text>
               </View>
             }

@@ -2,6 +2,7 @@ import { useUnsavedNavigation } from '../../../hooks/useUnsavedNavigation';
 import { useHeaderHeight } from '@react-navigation/elements';
 import { Link, router } from 'expo-router';
 import { replaceRootRoute } from '../../../lib/navigation';
+import { Rushy } from '../../../components/Rushy';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import * as WebBrowser from 'expo-web-browser';
 import { useEffect, useMemo, useState } from 'react';
@@ -166,14 +167,10 @@ export default function RegisterScreen() {
         >
           <View style={styles.container}>
             <View style={styles.header}>
-              <Image
-                source={require('../../../../assets/images/logo.png')}
-                style={styles.logo}
-                resizeMode="contain"
-              />
+              <Rushy state="invite" size={96} animate="float" decorative />
               <Text style={styles.brand}>PubRush</Text>
               <Text style={styles.subtitle}>
-                Crée ton compte et démarre ton expérience
+                Ramène ta bande, la soirée commence ici !
               </Text>
             </View>
 

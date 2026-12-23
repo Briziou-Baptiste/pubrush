@@ -3,13 +3,29 @@ import Link from "next/link";
 import type { ReactNode } from "react";
 
 export function Brand({ compact = false, href = "/" }: { compact?: boolean; href?: string }) {
-  const size = compact ? 28 : 38;
+  const iconSize = compact ? 30 : 38;
+  const wordmarkW = compact ? 92 : 114;
+  const wordmarkH = compact ? 29 : 36;
   return (
-    <Link href={href} aria-label="PubRush" className="inline-flex min-h-11 shrink-0 items-center gap-2.5">
-      <Image src="/logo_artistic.png" alt="" width={size} height={size} className="rounded-xl object-contain" />
-      <span className={`font-black tracking-tight text-white ${compact ? "text-lg" : "text-2xl"}`}>
-        Pub<span className="text-rose-500">Rush</span>
-      </span>
+    <Link href={href} aria-label="PubRush" className="inline-flex min-h-11 shrink-0 items-center gap-2">
+      <Image
+        src="/brand/rushy/rushy-hero.webp"
+        alt=""
+        width={iconSize}
+        height={iconSize}
+        priority
+        unoptimized
+        className="shrink-0 object-contain"
+      />
+      <Image
+        src="/brand/logos/pubrush-wordmark-dark.svg"
+        alt=""
+        width={wordmarkW}
+        height={wordmarkH}
+        priority
+        unoptimized
+        className="shrink-0 object-contain"
+      />
     </Link>
   );
 }
@@ -34,8 +50,8 @@ export function PublicForm({ children, login = false, member = false, footer }: 
           ? <Link className="pr-button pr-invite" href="/join">Invitation</Link>
           : <Link className="pr-button" href="/login">Connexion</Link>}
       </Header>
-      <main className="flex flex-1 items-center justify-center px-4 py-10 bg-[radial-gradient(ellipse_at_50%_25%,rgb(244_63_94_/_0.08),transparent_60%)]">
-        <div className="pr-card w-full max-w-md shadow-2xl">{children}</div>
+      <main className="flex flex-1 items-center justify-center px-4 py-10 bg-[radial-gradient(ellipse_at_50%_20%,rgb(124_58_237_/_0.14),rgb(236_72_153_/_0.07)_35%,transparent_68%)]">
+        <div className="pr-card w-full max-w-md shadow-2xl border-slate-800/90">{children}</div>
       </main>
       {footer}
     </div>

@@ -1,0 +1,14 @@
+/* Generated from brand/tokens.json by sync-brand-assets.mjs. */
+:root {
+  --background: #020617;
+  --foreground: #F8FAFC;
+  --surface: #0F172A;
+  --surface-elevated: #141928;
+  --border: #1E293B;
+  --accent-rose: #EC4899;
+  --accent-violet: #7C3AED;
+  --accent-yellow: #FBBF24;
+  --text-muted: #94A3B8;
+  --font-display: "Baloo 2", "Fredoka", "Nunito", "Arial Rounded MT Bold", system-ui, sans-serif;
+  --font-geist-sans: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+}

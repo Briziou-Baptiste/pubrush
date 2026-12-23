@@ -12,6 +12,7 @@ function load(relative, mocks = {}) {
   mod.paths = module.paths;
   mod.require = name => {
     if (Object.hasOwn(mocks, name)) return mocks[name];
+    if (name.endsWith('.png')) return name;
     if (name.startsWith('.')) {
       const target = path.resolve(path.dirname(file), name);
       const ext = ['.ts', '.tsx'].find(ext => fs.existsSync(target + ext));

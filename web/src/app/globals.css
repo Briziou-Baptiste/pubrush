@@ -1,14 +1,37 @@
 @import "tailwindcss";
+@import "../generated/brandTokens.css";
+
+/* Typographies officielles embarquées localement (SIL OFL 1.1, aucune dépendance réseau) */
+@font-face {
+  font-family: "Baloo 2";
+  font-style: normal;
+  font-weight: 800;
+  font-display: swap;
+  src: url("/fonts/baloo-2-latin-800.woff2") format("woff2");
+}
+@font-face {
+  font-family: "Inter";
+  font-style: normal;
+  font-weight: 400;
+  font-display: swap;
+  src: url("/fonts/inter-latin-400.woff2") format("woff2");
+}
+@font-face {
+  font-family: "Inter";
+  font-style: normal;
+  font-weight: 600;
+  font-display: swap;
+  src: url("/fonts/inter-latin-600.woff2") format("woff2");
+}
+@font-face {
+  font-family: "Inter";
+  font-style: normal;
+  font-weight: 700;
+  font-display: swap;
+  src: url("/fonts/inter-latin-700.woff2") format("woff2");
+}
 
 :root {
-  --background: #07070c;
-  --foreground: #f1f5f9;
-  --surface: #0f121d;
-  --surface-elevated: #141928;
-  --border: #1e293b;
-  --accent-rose: #e11d48;
-  --accent-violet: #7c3aed;
-  --font-geist-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
   --font-geist-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
 }
 
@@ -57,16 +80,58 @@ body {
     @apply inline-flex min-h-10 cursor-pointer items-center justify-center gap-2 rounded-xl border border-slate-700/90 bg-slate-800/90 px-3.5 py-2 text-sm font-semibold text-slate-100 transition-colors hover:border-slate-600 hover:bg-slate-700/90 disabled:cursor-not-allowed disabled:opacity-50;
   }
   .pr-primary {
-    @apply border-transparent bg-linear-to-r from-rose-600 to-violet-700 bg-origin-border text-white shadow-sm shadow-rose-950/40 hover:from-rose-500 hover:to-violet-600;
+    @apply border-transparent bg-linear-to-r from-[#EC4899] to-[#7C3AED] bg-origin-border text-white shadow-sm shadow-violet-950/50 hover:from-[#F472B6] hover:to-[#8B5CF6];
   }
   .pr-invite {
-    @apply border-amber-500/35 bg-amber-500/15 text-amber-200 hover:bg-amber-500/25 hover:text-amber-100;
+    @apply border-[#FBBF24]/40 bg-[#FBBF24]/15 text-[#FDE68A] hover:bg-[#FBBF24]/25 hover:text-[#FEF3C7];
   }
   .pr-continue {
-    @apply border-transparent bg-amber-400 font-bold text-slate-950 hover:bg-amber-300;
+    @apply border-transparent bg-[#FBBF24] font-bold text-[#020617] hover:bg-amber-300;
   }
   .pr-kicker {
-    @apply text-[11px] uppercase tracking-widest font-bold text-rose-400;
+    @apply text-[11px] uppercase tracking-widest font-bold text-[#EC4899];
+  }
+}
+
+/* Animations légères Rushy (respectent prefers-reduced-motion) */
+@keyframes rushy-bob {
+  0%, 100% { transform: translateY(0); }
+  50% { transform: translateY(-4px); }
+}
+@keyframes rushy-float {
+  0%, 100% { transform: translateY(0) rotate(-1deg); }
+  50% { transform: translateY(-6px) rotate(1deg); }
+}
+@keyframes rushy-cheer {
+  0%, 100% { transform: translateY(0) scale(1); }
+  30% { transform: translateY(-9px) scale(1.04) rotate(-2deg); }
+  60% { transform: translateY(-2px) scale(1.01) rotate(2deg); }
+}
+@keyframes rushy-wave {
+  0%, 100% { transform: rotate(0deg); }
+  25% { transform: rotate(-4deg); }
+  75% { transform: rotate(4deg); }
+}
+
+.rushy-anim-bob { animation: rushy-bob 1.8s ease-in-out infinite; }
+.rushy-anim-float { animation: rushy-float 3.6s ease-in-out infinite; }
+.rushy-anim-cheer { animation: rushy-cheer 2.2s ease-in-out infinite; }
+.rushy-anim-wave { animation: rushy-wave 2.6s ease-in-out infinite; }
+
+@media (prefers-reduced-motion: reduce) {
+  .rushy-anim-bob,
+  .rushy-anim-float,
+  .rushy-anim-cheer,
+  .rushy-anim-wave,
+  .animate-pulse,
+  .animate-spin,
+  .animate-bounce,
+  .animate-ping {
+    animation: none !important;
+  }
+  *, *::before, *::after {
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
   }
 }
 

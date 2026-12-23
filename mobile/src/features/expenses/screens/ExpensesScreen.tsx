@@ -10,6 +10,7 @@ import {
 } from 'react-native';
 import { router, useFocusEffect } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
+import { Rushy, RushyBanner } from '../../../components/Rushy';
 
 import { fetchMyBarathonBalances, BarathonBalance } from '../../../lib/api';
 import { getAccessToken } from '../../../lib/authStorage';
@@ -93,14 +94,14 @@ export default function ExpensesScreen() {
         </View>
 
         {loading ? (
-          <ActivityIndicator size="large" color="#111827" style={{ marginTop: 40 }} />
+          <RushyBanner state="loading" size={84} animate="bob" message="Rushy vérifie les comptes…" />
         ) : errorMsg ? (
           <View style={styles.messageCard}>
             <Text style={styles.errorText}>{errorMsg}</Text>
           </View>
         ) : balances.length === 0 ? (
           <View style={styles.messageCard}>
-            <Ionicons name="sparkles-outline" size={44} color="#10B981" style={{ marginBottom: 12 }} />
+            <Rushy state="expenses" size={108} decorative style={{ marginBottom: 12 }} />
             <Text style={styles.emptyText}>Aucune dette ou créance en cours !</Text>
           </View>
         ) : (

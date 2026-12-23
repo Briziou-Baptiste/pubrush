@@ -23,6 +23,7 @@ import {
 import { api } from "../admin/api";
 import styles from "./deleteAccount.module.css";
 import Footer from "../../components/Footer";
+import { Brand } from "@/components/Brand";
 
 const PRIVACY_EMAILS = "privacy@pubrush.app, pubrush.app@gmail.com";
 const MAIL_SUBJECT = "Demande de suppression de compte PubRush";
@@ -129,20 +130,7 @@ export default function DeleteAccountPage() {
       {/* Navbar */}
       <nav className={styles.navbar}>
         <div className={styles.navContainer}>
-          <Link href="/" className={styles.brandLink}>
-            <div className={styles.brandLogo}>
-              <Image 
-                src="/logo_artistic.png" 
-                alt="PubRush Logo" 
-                width={24} 
-                height={24} 
-                className="rounded object-contain"
-              />
-            </div>
-            <span className={styles.brandText}>
-              Pub<span className={styles.brandHighlight}>Rush</span>
-            </span>
-          </Link>
+          <Brand compact href="/" />
           <Link href="/" className={styles.backLink}>
             <ArrowLeft className="w-4 h-4" />
             Retour à l'accueil
