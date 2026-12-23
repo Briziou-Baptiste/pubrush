@@ -28,22 +28,35 @@ async function qualifyPwa({ WEB, browser, account, webLogin }) {
   const context = await browser.newContext({ ignoreHTTPSErrors: true, serviceWorkers: 'allow', viewport: { width: 390, height: 844 } });
   try {
     const user = await account('PwaMember');
-    const page = await context.newPage();
-    // A previous script URL gives Chromium a real waiting worker on upgrade.
-    await page.goto(WEB + '/manifest.webmanifest');
-    await page.evaluate(async () => {
-      await navigator.serviceWorker.register('/sw.js?previous');
+    const previous = await context.newPage();
+    await previous.goto(WEB + '/manifest.webmanifest');
+    await previous.evaluate(async () => {
+      await navigator.serviceWorker.register('/previous-sw.js');
       await navigator.serviceWorker.ready;
-      await caches.open('pubrush-brand-v1');
     });
+    const upgrade = context.waitForEvent('serviceworker', worker => worker.url() === WEB + '/sw.js');
+    await previous.goto(WEB);
+    const worker = await upgrade;
+    await previous.waitForFunction(async () => {
+      const registration = await navigator.serviceWorker.getRegistration();
+      return registration?.waiting?.state === 'installed';
+    });
+    assert.equal(await previous.evaluate(() => navigator.serviceWorker.controller.scriptURL), WEB + '/previous-sw.js');
+    assert.ok((await previous.evaluate(() => caches.keys())).includes('pubrush-brand-v1'));
+
+    // Observe activation from the worker. Opening a new client too soon can keep the old one active.
+    await previous.close();
+    await worker.evaluate(async () => {
+      const deadline = Date.now() + 15000;
+      while (self.registration.active?.scriptURL !== self.location.href ||
+             self.registration.active.state !== 'activated') {
+        if (Date.now() > deadline) throw new Error('Pending worker did not activate after the last client closed');
+        await new Promise(resolve => setTimeout(resolve, 50));
+      }
+    });
+    const page = await context.newPage();
     await page.goto(WEB);
-    await page.waitForFunction(async () => Boolean((await navigator.serviceWorker.getRegistration())?.waiting));
-    assert.equal(await page.evaluate(() => navigator.serviceWorker.controller.scriptURL), WEB + '/sw.js?previous');
-    assert.ok((await page.evaluate(() => caches.keys())).includes('pubrush-brand-v1'));
-    await page.goto('about:blank');
-    await page.goto(WEB);
-    await page.waitForFunction(() => navigator.serviceWorker.controller?.state === 'activated'
-      && navigator.serviceWorker.controller.scriptURL.endsWith('/sw.js'));
+    assert.equal(await page.evaluate(() => navigator.serviceWorker.controller.scriptURL), WEB + '/sw.js');
     await assertPublicCache(page);
     const manifest = await (await context.request.get(WEB + '/manifest.webmanifest')).json();
     assert.equal(manifest.display, 'standalone');
