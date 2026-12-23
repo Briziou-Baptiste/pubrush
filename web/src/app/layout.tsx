@@ -1,5 +1,4 @@
 import { PwaProvider } from "@/components/Pwa";
-import { OfflineBanner } from "@/components/OfflineBanner";
 import type { Metadata, Viewport } from "next";
 import "./globals.css";
 import LegacyWebSessionCleanup from "@/components/LegacyWebSessionCleanup";
@@ -30,7 +29,6 @@ export default function RootLayout({
     <html lang="fr" className="h-full antialiased font-sans">
       <body className="min-h-full flex flex-col bg-[#020617] text-[#F8FAFC]">
         <LegacyWebSessionCleanup />
-        <OfflineBanner />
         <PwaProvider>{children}</PwaProvider>
       </body>
     </html>

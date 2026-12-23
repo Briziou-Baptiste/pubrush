@@ -15,6 +15,7 @@ import { Image } from 'expo-image';
 import * as Clipboard from 'expo-clipboard';
 import { invitationMessage } from '../utils/invitationMessage';
 import { Ionicons } from '@expo/vector-icons';
+import { Rushy } from '../../../components/Rushy';
 
 type Props = {
   visible: boolean;
@@ -64,13 +65,14 @@ export function InviteFriendsContent({
         <View style={styles.modalCard}>
           {/* Header */}
           <View style={styles.headerRow}>
+            <Rushy state="invite" size={44} decorative />
             <View style={{ flex: 1 }}>
               <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
-                <Ionicons name="qr-code-outline" size={20} color="#2563EB" />
+                <Ionicons name="qr-code-outline" size={20} color="#7C3AED" />
                 <Text style={[styles.title, { flexShrink: 1 }]}>Inviter des amis</Text>
               </View>
               <Text style={styles.subtitle}>
-                Rejoindre en 1 seconde sans créer de compte !
+                Ramène ta bande en 1 seconde !
               </Text>
             </View>
             <TouchableOpacity accessibilityRole="button" accessibilityLabel="Fermer" onPress={onClose} style={[styles.closeButton, navigationControlStyles.close]}>

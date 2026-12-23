@@ -10,7 +10,7 @@ import {
 } from 'react-native';
 import { router, useFocusEffect } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
-import { Rushy, RushyBanner } from '@/components/Rushy';
+import { Rushy, RushyBanner } from '../../../components/Rushy';
 
 import { fetchMyBarathonBalances, BarathonBalance } from '../../../lib/api';
 import { getAccessToken } from '../../../lib/authStorage';

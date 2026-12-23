@@ -2,6 +2,7 @@
 
 import { createContext, useContext, useEffect, useState, type ReactNode } from "react";
 import { Download } from "lucide-react";
+import { Rushy } from "./Rushy";
 
 interface InstallPrompt extends Event {
   prompt(): Promise<void>;
@@ -70,7 +71,16 @@ export function PwaProvider({ children }: { children: ReactNode }) {
   }, []);
 
   return <InstallContext.Provider value={{ prompt, installed, ios, clearPrompt: () => setPrompt(null) }}>
-    {offline && <p role="status" className="bg-slate-800 px-3 py-2 text-center text-sm text-slate-100">Hors connexion. Certaines actions sont indisponibles.</p>}
+    {offline && (
+      <div
+        role="status"
+        aria-live="polite"
+        className="sticky top-0 z-50 flex items-center justify-center gap-2.5 border-b border-[#EC4899]/40 bg-[#020617]/95 px-3 py-2 text-center text-xs sm:text-sm font-medium text-[#F8FAFC] backdrop-blur-md"
+      >
+        <Rushy state="offline" size={32} decorative />
+        <span>Hors connexion. Rushy garde le cap dès que la connexion revient.</span>
+      </div>
+    )}
     {update && <p role="status" className="bg-slate-800 px-3 py-2 text-center text-sm text-slate-100">Mise à jour disponible. Ferme toutes les fenêtres PubRush puis rouvre l’application après ta soirée.</p>}
     {children}
   </InstallContext.Provider>;

@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { router, useFocusEffect } from 'expo-router';
-import { Rushy, RushyBanner } from '@/components/Rushy';
+import { Rushy, RushyBanner } from '../../../components/Rushy';
 import {
   ActivityIndicator,
   Alert,

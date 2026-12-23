@@ -1,6 +1,7 @@
 import React from "react";
 import Link from "next/link";
-import { Beer, ArrowLeft } from "lucide-react";
+import { ArrowLeft } from "lucide-react";
+import { Brand } from "@/components/Brand";
 import styles from "./privacy.module.css";
 import Footer from "../../components/Footer";
 
@@ -13,14 +14,7 @@ export default function Privacy() {
       {/* Header */}
       <nav className={styles.navbar}>
         <div className={styles.navContainer}>
-          <Link href="/" className={styles.brandLink}>
-            <div className={styles.brandLogo}>
-              <Beer className="w-4.5 h-4.5 text-white" />
-            </div>
-            <span className={styles.brandText}>
-              Pub<span className={styles.brandHighlight}>Rush</span>
-            </span>
-          </Link>
+          <Brand compact href="/" />
           <Link href="/" className={styles.backLink}>
             <ArrowLeft className="w-4 h-4" />
             Retour à l'accueil

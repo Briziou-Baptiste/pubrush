@@ -1,5 +1,35 @@
 @import "tailwindcss";
 
+/* Typographies officielles embarquées localement (SIL OFL 1.1, aucune dépendance réseau) */
+@font-face {
+  font-family: "Baloo 2";
+  font-style: normal;
+  font-weight: 800;
+  font-display: swap;
+  src: url("/fonts/baloo-2-latin-800.woff2") format("woff2");
+}
+@font-face {
+  font-family: "Inter";
+  font-style: normal;
+  font-weight: 400;
+  font-display: swap;
+  src: url("/fonts/inter-latin-400.woff2") format("woff2");
+}
+@font-face {
+  font-family: "Inter";
+  font-style: normal;
+  font-weight: 600;
+  font-display: swap;
+  src: url("/fonts/inter-latin-600.woff2") format("woff2");
+}
+@font-face {
+  font-family: "Inter";
+  font-style: normal;
+  font-weight: 700;
+  font-display: swap;
+  src: url("/fonts/inter-latin-700.woff2") format("woff2");
+}
+
 :root {
   --background: #020617;
   --foreground: #f8fafc;
@@ -102,10 +132,15 @@ body {
   .rushy-anim-bob,
   .rushy-anim-float,
   .rushy-anim-cheer,
-  .rushy-anim-wave {
+  .rushy-anim-wave,
+  .animate-pulse,
+  .animate-spin,
+  .animate-bounce,
+  .animate-ping {
     animation: none !important;
   }
   *, *::before, *::after {
+    transition-duration: 0.01ms !important;
     scroll-behavior: auto !important;
   }
 }

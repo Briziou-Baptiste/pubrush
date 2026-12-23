@@ -11,6 +11,7 @@ import { getSuggestionsPadding } from '../services/mapLayout.service';
 import { selectNearbySuggestions } from '../services/nearbyPlaces.service';
 import { appendSelectedStops, getSearchCenter } from '../services/routePlan.service';
 import RoutingAttribution from '../components/RoutingAttribution';
+import { Rushy } from '../../../components/Rushy';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
@@ -819,9 +820,9 @@ export default function CreateBarathonMapScreen() {
           elevation: 4,
           zIndex: 999,
         }}>
-          <ActivityIndicator size="small" color="#3B82F6" style={{ marginRight: 8 }} />
+          <Rushy state="searching" size={28} decorative style={{ marginRight: 6 }} />
           <Text style={{ fontSize: 13, color: '#1F2937', fontWeight: '700' }}>
-            Recherche en cours...
+            Rushy cherche des bars…
           </Text>
         </View>
       )}

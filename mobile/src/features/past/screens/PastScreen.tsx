@@ -1,6 +1,6 @@
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { router, useFocusEffect } from 'expo-router';
-import { Rushy, RushyBanner } from '@/components/Rushy';
+import { Rushy, RushyBanner } from '../../../components/Rushy';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   ActivityIndicator,

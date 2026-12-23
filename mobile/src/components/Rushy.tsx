@@ -1,4 +1,4 @@
-import { useEffect, useRef } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   AccessibilityInfo,
   Animated,
@@ -12,7 +12,7 @@ import {
   View,
   type ViewStyle,
 } from 'react-native';
-import { BrandColors } from '@/constants/theme';
+import { BRAND_COLORS, RUSHY_TOKEN_STATES } from '../generated/brandTokens';
 
 export type RushyState =
   | 'hero'
@@ -46,46 +46,7 @@ export const RUSHY_META: Record<RushyState, { alt: string; copy: string }> = {
     alt: 'Rushy, la mascotte officielle de PubRush',
     copy: 'Organise • Vis • Partage tes barathons',
   },
-  loading: {
-    alt: 'Rushy court en regardant sa montre',
-    copy: 'Rushy prépare la suite…',
-  },
-  searching: {
-    alt: 'Rushy consulte une carte avec un repère rose',
-    copy: 'On repère les meilleurs spots autour de toi.',
-  },
-  upcoming: {
-    alt: 'Rushy porte sa casquette rose et son sac violet',
-    copy: 'Tout est prêt pour le départ !',
-  },
-  active: {
-    alt: 'Rushy court à toute allure avec ses lunettes de soleil',
-    copy: 'C’est parti ! Profite de chaque étape.',
-  },
-  completed: {
-    alt: 'Rushy saute de joie en levant son verre',
-    copy: 'Bravo, barathon terminé !',
-  },
-  empty: {
-    alt: 'Rushy fait une sieste sur un pouf violet',
-    copy: 'Rushy s’ennuie un peu… Lance un barathon !',
-  },
-  'not-found': {
-    alt: 'Rushy hésite devant un panneau 404',
-    copy: 'Oups, cette étape est introuvable.',
-  },
-  offline: {
-    alt: 'Rushy regarde son téléphone hors ligne',
-    copy: 'Connexion perdue. Rushy garde le cap dès qu’elle revient.',
-  },
-  invite: {
-    alt: 'Rushy fait signe de la main pour inviter ses amis',
-    copy: 'Ramène ta bande, la soirée commence ici !',
-  },
-  expenses: {
-    alt: 'Rushy pointe une calculatrice violette affichant le symbole euro',
-    copy: 'Les comptes sont clairs, sans prise de tête.',
-  },
+  ...RUSHY_TOKEN_STATES,
 };
 
 export type RushyAnimation = 'none' | 'bob' | 'float' | 'cheer';
@@ -104,47 +65,61 @@ export function Rushy({
   style?: StyleProp<ImageStyle>;
 }) {
   const translateY = useRef(new Animated.Value(0)).current;
+  const [reduceMotion, setReduceMotion] = useState(false);
 
   useEffect(() => {
-    if (animate === 'none') {
-      translateY.setValue(0);
-      return;
-    }
     let mounted = true;
-    let loop: Animated.CompositeAnimation | null = null;
-
     AccessibilityInfo.isReduceMotionEnabled()
-      .then((reduced) => {
-        if (!mounted || reduced) return;
-        const distance = animate === 'cheer' ? -8 : animate === 'float' ? -5 : -3;
-        const duration = animate === 'cheer' ? 550 : animate === 'float' ? 1400 : 750;
-        loop = Animated.loop(
-          Animated.sequence([
-            Animated.timing(translateY, {
-              toValue: distance,
-              duration,
-              easing: Easing.inOut(Easing.ease),
-              useNativeDriver: true,
-            }),
-            Animated.timing(translateY, {
-              toValue: 0,
-              duration,
-              easing: Easing.inOut(Easing.ease),
-              useNativeDriver: true,
-            }),
-          ])
-        );
-        loop.start();
+      .then((enabled) => {
+        if (mounted) setReduceMotion(Boolean(enabled));
       })
       .catch(() => {
-        // Leave static if accessibility query fails.
+        // Leave default false if unavailable.
       });
+
+    const subscription = AccessibilityInfo.addEventListener(
+      'reduceMotionChanged',
+      (enabled) => {
+        if (mounted) setReduceMotion(Boolean(enabled));
+      }
+    );
 
     return () => {
       mounted = false;
-      loop?.stop();
+      subscription?.remove();
     };
-  }, [animate, translateY]);
+  }, []);
+
+  useEffect(() => {
+    if (animate === 'none' || reduceMotion) {
+      translateY.setValue(0);
+      return;
+    }
+    const distance = animate === 'cheer' ? -8 : animate === 'float' ? -5 : -3;
+    const duration = animate === 'cheer' ? 550 : animate === 'float' ? 1400 : 750;
+    const loop = Animated.loop(
+      Animated.sequence([
+        Animated.timing(translateY, {
+          toValue: distance,
+          duration,
+          easing: Easing.inOut(Easing.ease),
+          useNativeDriver: true,
+        }),
+        Animated.timing(translateY, {
+          toValue: 0,
+          duration,
+          easing: Easing.inOut(Easing.ease),
+          useNativeDriver: true,
+        }),
+      ])
+    );
+    loop.start();
+
+    return () => {
+      loop.stop();
+      translateY.setValue(0);
+    };
+  }, [animate, reduceMotion, translateY]);
 
   const img = (
     <Image
@@ -156,7 +131,7 @@ export function Rushy({
     />
   );
 
-  if (animate === 'none') return img;
+  if (animate === 'none' || reduceMotion) return img;
   return <Animated.View style={{ transform: [{ translateY }] }}>{img}</Animated.View>;
 }
 
@@ -193,6 +168,6 @@ const styles = StyleSheet.create({
     fontSize: 14,
     lineHeight: 20,
     textAlign: 'center',
-    color: BrandColors.gray,
+    color: BRAND_COLORS.gray,
   },
 });

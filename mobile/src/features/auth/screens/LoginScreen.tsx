@@ -1,6 +1,6 @@
 import { Link, router } from 'expo-router';
 import { replaceRootRoute } from '../../../lib/navigation';
-import { Rushy } from '@/components/Rushy';
+import { Rushy } from '../../../components/Rushy';
 //
 //  HomeScreen.tsx
 //  

@@ -5,6 +5,7 @@ import { router, useNavigation, useLocalSearchParams, usePreventRemove } from 'e
 import type { NavigationProp, ParamListBase } from '@react-navigation/native';
 import { navigateAfterCreation } from '../../../lib/navigation';
 import RoutingAttribution from '../../create_barathon/components/RoutingAttribution';
+import { Rushy } from '../../../components/Rushy';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
@@ -677,9 +678,17 @@ export default function BarathonRecapScreen() {
         {/* Card Dépenses & Compensations */}
         {isDetailsMode && (status === 'completed' || status === 'started') && (
           <View style={styles.card}>
+            {status === 'completed' && (
+              <View style={{ alignItems: 'center', marginBottom: 14 }}>
+                <Rushy state="completed" size={88} animate="cheer" />
+                <Text style={{ fontSize: 16, fontWeight: '800', color: '#020617', marginTop: 4 }}>
+                  Bravo, barathon terminé !
+                </Text>
+              </View>
+            )}
             <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8, marginBottom: 16 }}>
-              <Ionicons name="wallet-outline" size={20} color="#10B981" />
-              <Text style={[styles.sectionTitle, { color: '#10B981', marginBottom: 0 }]}>Comptes du Barathon</Text>
+              <Rushy state="expenses" size={32} decorative />
+              <Text style={[styles.sectionTitle, { color: '#7C3AED', marginBottom: 0 }]}>Comptes du Barathon</Text>
             </View>
 
             {expenses.length === 0 ? (
